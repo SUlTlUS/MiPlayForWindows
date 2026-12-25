@@ -1,0 +1,578 @@
+using System.Buffers.Binary;
+using System.Net;
+using System.Net.Sockets;
+using System.Text;
+using DLNACast.Core.Abstractions;
+using DLNACast.Core.Audio;
+using DLNACast.Core.MiPlay;
+using DLNACast.Core.Models;
+
+namespace DLNACast.Tests;
+
+public sealed class MiPlayRustCoreInteropTests
+{
+    [Fact]
+    public void RustCore_LoadsAndReportsAbiVersion()
+    {
+        Assert.True(MiPlayRustCore.IsAvailable);
+        Assert.Equal(0x0001_0000u, MiPlayRustCore.GetAbiVersion());
+    }
+
+    [Fact]
+    public void RustCore_NegotiatesLegacyLx06AndHyperOsV2Lpcm()
+    {
+        var lx06 = MiPlayRustCore.NegotiateAudioFormat(
+            "wfd_audio_codecs: AAC 00000001 00\r\nwfd_video_formats: none\r\n",
+            MiPlayAudioCodecPreference.AutoPreferLowLatency);
+        Assert.Equal(MiPlayAudioEncodeType.Aac, lx06.EncodeType);
+        Assert.Equal(48_000, lx06.SampleRate);
+        Assert.False(lx06.UseV2Header);
+        Assert.Equal("AAC 00000001 00", lx06.LegacyToken);
+
+        var v2 = MiPlayRustCore.NegotiateAudioFormat(
+            "wfd_audio_codecs_v2: 3 3 0\r\nwfd_video_formats: none\r\n",
+            MiPlayAudioCodecPreference.AutoPreferLowLatency);
+        Assert.Equal(MiPlayAudioEncodeType.Lpcm, v2.EncodeType);
+        Assert.Equal(48_000, v2.SampleRate);
+        Assert.True(v2.UseV2Header);
+        Assert.Equal("wfd_audio_codecs_v2: 0 1", v2.ToHeaderLine());
+    }
+
+    [Fact]
+    public void RustCore_MuxesAacAndLpcmMpegTsMatchingHyperOs2()
+    {
+        var adts = new byte[16];
+        adts[0] = 0xFF;
+        adts[1] = 0xF1;
+        var aacTs = MiPlayRustCore.MuxAdtsToTs(adts, 9_000, 9_000);
+        Assert.Equal(4 * 188, aacTs.Length);
+        Assert.Equal(MiPlayMpegTsAudioMuxer.AacStreamType, aacTs[188 + 5 + 12]);
+
+        var pcm = new byte[16];
+        BinaryPrimitives.WriteInt16LittleEndian(pcm.AsSpan(0, 2), 0x1234);
+        var lpcmTs = MiPlayRustCore.MuxLpcmToTs(pcm, 48_000, 9_000, 9_000);
+        Assert.Equal(4 * 188, lpcmTs.Length);
+        Assert.Equal(MiPlayMpegTsAudioMuxer.LpcmStreamType, lpcmTs[188 + 5 + 12]);
+        Assert.Equal(new byte[] { 0x83, 0x02, 0x46, 0x2F }, lpcmTs.AsSpan(188 + 5 + 17, 4).ToArray());
+
+        var audioPkt = lpcmTs.AsSpan(3 * 188, 188);
+        var pesStart = 5 + audioPkt[4];
+        Assert.Equal(MiPlayMpegTsAudioMuxer.PrivateStream1Id, audioPkt[pesStart + 3]);
+        Assert.Equal(0xA0, audioPkt[pesStart + 16]);
+        Assert.Equal(0x12, audioPkt[pesStart + 20]);
+        Assert.Equal(0x34, audioPkt[pesStart + 21]);
+    }
+
+    [Fact]
+    public void RustCore_ClockSyncTracksDriftOverFfi()
+    {
+        using var sync = new MiPlayRustClockSync(16, 2);
+        for (var sec = 0L; sec < 6; sec++)
+        {
+            var t1 = sec * 1_000_000L;
+            var offset = 4_000L + (sec * 100L);
+            sync.AddSample(t1, t1 + offset + 5_000, t1 + offset + 5_100, t1 + 10_200);
+            sync.AddSample(t1, t1 + offset + 100, t1 + offset + 150, t1 + 250);
+        }
+
+        Assert.InRange(sync.DriftPpm, 95.0, 105.0);
+        var projected = sync.CalculateSyncedTimeUs(10_000_000);
+        Assert.InRange(projected, 10_000_000 + 5_000 - 20, 10_000_000 + 5_000 + 20);
+    }
+
+    [Fact]
+    public async Task RustCore_LiveStreamEngine_NegotiatesV2LpcmAndSendsRtpOverTcp()
+    {
+        using var engine = new MiPlayRustStreamEngine(
+            IPAddress.Loopback,
+            advertiseV2: true,
+            preference: MiPlayAudioCodecPreference.AutoPreferLowLatency,
+            initialTimeOffsetUs: 0);
+        engine.Start();
+
+        using var client = new TcpClient();
+        await client.ConnectAsync(IPAddress.Loopback, engine.ControlPort);
+        await using var stream = client.GetStream();
+        stream.ReadTimeout = 5000;
+        var rxBuf = new List<byte>();
+
+        string ReadNextRtspText()
+        {
+            var tmp = new byte[2048];
+            while (true)
+            {
+                var span = System.Runtime.InteropServices.CollectionsMarshal.AsSpan(rxBuf);
+                var headerEnd = span.IndexOf("\r\n\r\n"u8);
+                if (headerEnd >= 0)
+                {
+                    var head = Encoding.ASCII.GetString(span[..headerEnd]);
+                    var contentLength = 0;
+                    foreach (var line in head.Split("\r\n"))
+                    {
+                        if (line.StartsWith("Content-Length:", StringComparison.OrdinalIgnoreCase))
+                        {
+                            contentLength = int.Parse(line[(line.IndexOf(':') + 1)..].Trim());
+                        }
+                    }
+                    var total = headerEnd + 4 + contentLength;
+                    if (rxBuf.Count >= total)
+                    {
+                        var text = Encoding.ASCII.GetString(span[..total]);
+                        rxBuf.RemoveRange(0, total);
+                        return text;
+                    }
+                }
+                var n = stream.Read(tmp, 0, tmp.Length);
+                Assert.True(n > 0);
+                for (var i = 0; i < n; i++) rxBuf.Add(tmp[i]);
+            }
+        }
+
+        // Complete M1..M7 handshake against Rust engine
+        Assert.StartsWith("OPTIONS * RTSP/1.0", ReadNextRtspText());
+        await stream.WriteAsync("RTSP/1.0 200 OK\r\nCSeq: 1\r\n\r\n"u8.ToArray());
+        await stream.WriteAsync("OPTIONS * RTSP/1.0\r\nCSeq: 1\r\nRequire: org.wfa.wfd1.0\r\nlib_version: 2.0\r\n\r\n"u8.ToArray());
+        _ = ReadNextRtspText();
+        var m3Req = ReadNextRtspText();
+        Assert.Contains("wfd_audio_codecs_v2", m3Req, StringComparison.Ordinal);
+
+        const string m3Body =
+            "wfd_audio_codecs_v2: 3 3 0\r\n" +
+            "wfd_video_formats: none\r\n" +
+            "wfd_client_rtp_ports: RTP/AVP/TCP;interleaved mode=play\r\n";
+        await stream.WriteAsync(Encoding.ASCII.GetBytes(
+            $"RTSP/1.0 200 OK\r\nCSeq: 2\r\nContent-Type: text/parameters\r\nContent-Length: {m3Body.Length}\r\n\r\n{m3Body}"));
+
+        var m4 = ReadNextRtspText();
+        Assert.Contains("wfd_audio_codecs_v2: 0 1", m4, StringComparison.Ordinal);
+        await stream.WriteAsync("RTSP/1.0 200 OK\r\nCSeq: 3\r\n\r\n"u8.ToArray());
+        _ = ReadNextRtspText();
+        await stream.WriteAsync("RTSP/1.0 200 OK\r\nCSeq: 4\r\n\r\n"u8.ToArray());
+        await stream.WriteAsync("SETUP rtsp://127.0.0.1/wfd1.0/streamid=0 RTSP/1.0\r\nCSeq: 2\r\nTransport: RTP/AVP/TCP;interleaved=0-1\r\n\r\n"u8.ToArray());
+        var setupOk = ReadNextRtspText();
+        var session = setupOk.Split("\r\n").First(l => l.StartsWith("Session:", StringComparison.OrdinalIgnoreCase)).Split(':')[1].Split(';')[0].Trim();
+        await stream.WriteAsync(Encoding.ASCII.GetBytes($"PLAY rtsp://127.0.0.1/wfd1.0/streamid=0 RTSP/1.0\r\nCSeq: 3\r\nSession: {session}\r\n\r\n"));
+        _ = ReadNextRtspText();
+        _ = ReadNextRtspText(); // TIME_OFFSET
+        await stream.WriteAsync("RTSP/1.0 200 OK\r\nCSeq: 5\r\n\r\n"u8.ToArray());
+
+        // Wait for Rust engine to report Streaming
+        var deadline = DateTime.UtcNow.AddSeconds(5);
+        while (DateTime.UtcNow < deadline && engine.GetStats().State != (uint)MiPlayRustEngineState.Streaming)
+        {
+            await Task.Delay(10);
+        }
+
+        var stats = engine.GetStats();
+        Assert.Equal((uint)MiPlayRustEngineState.Streaming, stats.State);
+        Assert.Equal((uint)MiPlayAudioEncodeType.Lpcm, stats.NegotiatedEncodeType);
+        Assert.Equal(1u, stats.NegotiatedUseV2);
+
+        var pcm = new byte[16];
+        BinaryPrimitives.WriteInt16LittleEndian(pcm.AsSpan(0, 2), 0x1234);
+        engine.PushPcm16(pcm, 48_000, 0);
+
+        // Read interleaved RTP frame back from Rust engine
+        var tmpBuf = new byte[4096];
+        while (rxBuf.Count < 4)
+        {
+            var n = await stream.ReadAsync(tmpBuf);
+            for (var i = 0; i < n; i++) rxBuf.Add(tmpBuf[i]);
+        }
+        Assert.Equal(0x24, rxBuf[0]);
+        var rtpLen = (rxBuf[2] << 8) | rxBuf[3];
+        while (rxBuf.Count < 4 + rtpLen)
+        {
+            var n = await stream.ReadAsync(tmpBuf);
+            for (var i = 0; i < n; i++) rxBuf.Add(tmpBuf[i]);
+        }
+        Assert.Equal(MiPlayMpegTsAudioMuxer.LpcmStreamType, rxBuf[4 + 12 + 188 + 5 + 12]);
+        Assert.Equal(1UL, engine.GetStats().AccessUnits);
+        engine.Stop();
+    }
+
+    [Fact]
+    public async Task RustSessionRunner_EndToEnd_ControlAndV2LpcmStreamingWithPauseResumeVolume()
+    {
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        using var ctrlListener = new TcpListener(IPAddress.Parse("127.0.0.2"), 0);
+        ctrlListener.Start();
+        var ctrlPort = ((IPEndPoint)ctrlListener.LocalEndpoint).Port;
+
+        var controlCommands = new List<ushort>();
+        byte[]? firstRtp = null;
+
+        var receiverTask = Task.Run(async () =>
+        {
+            using var ctrlClient = await ctrlListener.AcceptTcpClientAsync(timeout.Token);
+            await using var ctrlStream = ctrlClient.GetStream();
+            var cbuf = new List<byte>();
+            var tmp = new byte[1024];
+            var rtspPort = 0;
+
+            while (controlCommands.Count < 4)
+            {
+                var n = await ctrlStream.ReadAsync(tmp, timeout.Token);
+                Assert.True(n > 0);
+                for (var i = 0; i < n; i++) cbuf.Add(tmp[i]);
+                while (MiPlayCommandFrameCodec.TryDecode(cbuf.ToArray(), out var frame, out var consumed) && frame is not null)
+                {
+                    cbuf.RemoveRange(0, consumed);
+                    controlCommands.Add(frame.Command);
+                    if (frame.Command == MiPlayProtocolConstants.OpenDeviceCommand)
+                    {
+                        var text = Encoding.UTF8.GetString(frame.Payload).TrimEnd('\0');
+                        rtspPort = int.Parse(text.Split(':')[2].Split('?')[0]);
+                    }
+                    var ack = MiPlayRustCore.EncodeCommandFrame((ushort)(frame.Command + 1), frame.Sequence);
+                    await ctrlStream.WriteAsync(ack, timeout.Token);
+                }
+            }
+
+            using var rtspClient = new TcpClient();
+            await rtspClient.ConnectAsync(IPAddress.Loopback, rtspPort, timeout.Token);
+            await using var rtspStream = rtspClient.GetStream();
+            rtspStream.ReadTimeout = 5000;
+            var rbuf = new List<byte>();
+            string ReadRtsp()
+            {
+                var b = new byte[2048];
+                while (true)
+                {
+                    var span = System.Runtime.InteropServices.CollectionsMarshal.AsSpan(rbuf);
+                    var end = span.IndexOf("\r\n\r\n"u8);
+                    if (end >= 0)
+                    {
+                        var head = Encoding.ASCII.GetString(span[..end]);
+                        var len = 0;
+                        foreach (var l in head.Split("\r\n"))
+                        {
+                            if (l.StartsWith("Content-Length:", StringComparison.OrdinalIgnoreCase))
+                                len = int.Parse(l[(l.IndexOf(':') + 1)..].Trim());
+                        }
+                        if (rbuf.Count >= end + 4 + len)
+                        {
+                            var s = Encoding.ASCII.GetString(span[..(end + 4 + len)]);
+                            rbuf.RemoveRange(0, end + 4 + len);
+                            return s;
+                        }
+                    }
+                    var r = rtspStream.Read(b, 0, b.Length);
+                    Assert.True(r > 0);
+                    for (var i = 0; i < r; i++) rbuf.Add(b[i]);
+                }
+            }
+
+            _ = ReadRtsp();
+            await rtspStream.WriteAsync("RTSP/1.0 200 OK\r\nCSeq: 1\r\n\r\n"u8.ToArray(), timeout.Token);
+            await rtspStream.WriteAsync("OPTIONS * RTSP/1.0\r\nCSeq: 1\r\nRequire: org.wfa.wfd1.0\r\nlib_version: 2.0\r\n\r\n"u8.ToArray(), timeout.Token);
+            _ = ReadRtsp();
+            _ = ReadRtsp();
+            const string m3Body = "wfd_audio_codecs_v2: 3 3 0\r\nwfd_video_formats: none\r\nwfd_client_rtp_ports: RTP/AVP/TCP;interleaved mode=play\r\n";
+            await rtspStream.WriteAsync(Encoding.ASCII.GetBytes($"RTSP/1.0 200 OK\r\nCSeq: 2\r\nContent-Type: text/parameters\r\nContent-Length: {m3Body.Length}\r\n\r\n{m3Body}"), timeout.Token);
+            _ = ReadRtsp();
+            await rtspStream.WriteAsync("RTSP/1.0 200 OK\r\nCSeq: 3\r\n\r\n"u8.ToArray(), timeout.Token);
+            _ = ReadRtsp();
+            await rtspStream.WriteAsync("RTSP/1.0 200 OK\r\nCSeq: 4\r\n\r\n"u8.ToArray(), timeout.Token);
+            await rtspStream.WriteAsync("SETUP rtsp://127.0.0.1/wfd1.0/streamid=0 RTSP/1.0\r\nCSeq: 2\r\nTransport: RTP/AVP/TCP;interleaved=0-1\r\n\r\n"u8.ToArray(), timeout.Token);
+            var setupOk = ReadRtsp();
+            var session = setupOk.Split("\r\n").First(l => l.StartsWith("Session:", StringComparison.OrdinalIgnoreCase)).Split(':')[1].Split(';')[0].Trim();
+            await rtspStream.WriteAsync(Encoding.ASCII.GetBytes($"PLAY rtsp://127.0.0.1/wfd1.0/streamid=0 RTSP/1.0\r\nCSeq: 3\r\nSession: {session}\r\n\r\n"), timeout.Token);
+            _ = ReadRtsp();
+            _ = ReadRtsp();
+            await rtspStream.WriteAsync("RTSP/1.0 200 OK\r\nCSeq: 5\r\n\r\n"u8.ToArray(), timeout.Token);
+
+            // Read first live interleaved RTP packet (LPCM MPEG-TS)
+            while (rbuf.Count < 4)
+            {
+                var r = await rtspStream.ReadAsync(tmp, timeout.Token);
+                for (var i = 0; i < r; i++) rbuf.Add(tmp[i]);
+            }
+            var rtpLen = (rbuf[2] << 8) | rbuf[3];
+            while (rbuf.Count < 4 + rtpLen)
+            {
+                var r = await rtspStream.ReadAsync(tmp, timeout.Token);
+                for (var i = 0; i < r; i++) rbuf.Add(tmp[i]);
+            }
+            firstRtp = rbuf.Skip(4).Take(rtpLen).ToArray();
+
+            // Drain Pause, Resume, SetVolume, CloseDevice
+            while (controlCommands.Count < 8)
+            {
+                var n = await ctrlStream.ReadAsync(tmp, timeout.Token);
+                if (n == 0) break;
+                for (var i = 0; i < n; i++) cbuf.Add(tmp[i]);
+                while (MiPlayCommandFrameCodec.TryDecode(cbuf.ToArray(), out var frame, out var consumed) && frame is not null)
+                {
+                    cbuf.RemoveRange(0, consumed);
+                    controlCommands.Add(frame.Command);
+                }
+            }
+        }, timeout.Token);
+
+        var runner = new MiPlayRustSessionRunner(
+            new SyntheticToneCatalog(),
+            controlPort: ctrlPort,
+            advertiseV2: true,
+            preference: MiPlayAudioCodecPreference.AutoPreferLowLatency,
+            bindAddressOverride: IPAddress.Loopback);
+        await using var transmitter = new MiPlaySystemAudioTransmitter(runner);
+
+        var uri = new Uri($"http://127.0.0.2:{ctrlPort}/control");
+        var ep = new UpnpServiceEndpoint("urn:schemas-upnp-org:service:AVTransport:1", uri, uri, uri);
+        var device = new RendererDevice("uuid:rust-v2", "Virtual Sound Pro", "Tests", "SoundPro", IPAddress.Parse("127.0.0.2"), uri, ep, ep, ep, "http-get:*:*:*");
+        var req = new MiPlaySystemAudioRequest(
+            device,
+            new CaptureSelection.SystemMix("synthetic", "Synthetic"),
+            MiPlayMediaFoundationAacEncoder.InProcessEncoderSentinel,
+            PlaybackDelayMicroseconds: 0);
+
+        await transmitter.StartAsync(req, timeout.Token);
+        await Task.Delay(200, timeout.Token);
+        await transmitter.PauseReceiverAsync(timeout.Token);
+        await transmitter.ResumeReceiverAsync(timeout.Token);
+        await transmitter.SetReceiverVolumeAsync(55, timeout.Token);
+        await transmitter.StopAsync();
+        await receiverTask;
+
+        Assert.NotNull(firstRtp);
+        Assert.Equal(MiPlayMpegTsAudioMuxer.LpcmStreamType, firstRtp![12 + 188 + 5 + 12]);
+        Assert.Equal(
+            new[]
+            {
+                MiPlayProtocolConstants.NativeSourceVersionCommand,
+                MiPlayProtocolConstants.SetPlaySourceCommand,
+                MiPlayProtocolConstants.SetMediaInfoCommand,
+                MiPlayProtocolConstants.OpenDeviceCommand,
+                MiPlayProtocolConstants.PauseCommand,
+                MiPlayProtocolConstants.ResumeCommand,
+                MiPlayProtocolConstants.SetVolumeCommand,
+                MiPlayProtocolConstants.CloseDeviceCommand,
+            },
+            controlCommands);
+    }
+
+    [Fact]
+    public void RustCore_BuildsValidMdnsPtrQuery()
+    {
+        var query = MiPlayRustCore.BuildMdnsPtrQuery("_miplay._tcp.local");
+        Assert.Equal(0x00, query[4]);
+        Assert.Equal(0x01, query[5]); // QDCOUNT = 1
+        Assert.Equal(new byte[] { 0x00, 0x0C, 0x00, 0x01 }, query.AsSpan(query.Length - 4, 4).ToArray());
+    }
+
+    [Fact]
+    public async Task RustCore_DlnaHttpServer_ServesLiveWavStreamOverFfi()
+    {
+        using var server = new MiPlayRustDlnaServer(IPAddress.Loopback, 48_000, 2, 16);
+        var port = server.Start();
+        using var http = new HttpClient { Timeout = TimeSpan.FromSeconds(5) };
+
+        using var headResp = await http.SendAsync(new HttpRequestMessage(HttpMethod.Head, $"http://127.0.0.1:{port}/stream.wav"));
+        Assert.Equal(HttpStatusCode.OK, headResp.StatusCode);
+        Assert.Equal("audio/wav", headResp.Content.Headers.ContentType?.MediaType);
+
+        using var getResp = await http.GetAsync($"http://127.0.0.1:{port}/stream.wav", HttpCompletionOption.ResponseHeadersRead);
+        Assert.Equal(HttpStatusCode.OK, getResp.StatusCode);
+        await using var stream = await getResp.Content.ReadAsStreamAsync();
+
+        var pcm = new byte[] { 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88 };
+        server.PushPcm(pcm);
+
+        var buf = new byte[44 + pcm.Length];
+        var readTotal = 0;
+        while (readTotal < buf.Length)
+        {
+            var n = await stream.ReadAsync(buf.AsMemory(readTotal));
+            Assert.True(n > 0);
+            readTotal += n;
+        }
+        Assert.Equal("RIFF", Encoding.ASCII.GetString(buf, 0, 4));
+        Assert.Equal("WAVE", Encoding.ASCII.GetString(buf, 8, 4));
+        Assert.Equal(pcm, buf.AsSpan(44, pcm.Length).ToArray());
+        Assert.True(server.GetStats().FramesSent >= 1);
+        server.Stop();
+    }
+
+    [Fact]
+    public async Task RustSessionRunner_EndToEnd_LegacyLx06AacPreWarmHotSwitchAndLatencyProbe()
+    {
+        if (!OperatingSystem.IsWindows()) return;
+
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        using var ctrlListener = new TcpListener(IPAddress.Parse("127.0.0.2"), 0);
+        ctrlListener.Start();
+        var ctrlPort = ((IPEndPoint)ctrlListener.LocalEndpoint).Port;
+
+        byte[]? firstRtp = null;
+        var receiverTask = Task.Run(async () =>
+        {
+            using var ctrlClient = await ctrlListener.AcceptTcpClientAsync(timeout.Token);
+            await using var ctrlStream = ctrlClient.GetStream();
+            var cbuf = new List<byte>();
+            var tmp = new byte[1024];
+            var rtspPort = 0;
+            var cmds = 0;
+            while (cmds < 4)
+            {
+                var n = await ctrlStream.ReadAsync(tmp, timeout.Token);
+                for (var i = 0; i < n; i++) cbuf.Add(tmp[i]);
+                while (MiPlayCommandFrameCodec.TryDecode(cbuf.ToArray(), out var frame, out var consumed) && frame is not null)
+                {
+                    cbuf.RemoveRange(0, consumed);
+                    cmds++;
+                    if (frame.Command == MiPlayProtocolConstants.OpenDeviceCommand)
+                    {
+                        var text = Encoding.UTF8.GetString(frame.Payload).TrimEnd('\0');
+                        rtspPort = int.Parse(text.Split(':')[2].Split('?')[0]);
+                    }
+                    await ctrlStream.WriteAsync(MiPlayRustCore.EncodeCommandFrame((ushort)(frame.Command + 1), frame.Sequence), timeout.Token);
+                }
+            }
+
+            using var rtspClient = new TcpClient();
+            await rtspClient.ConnectAsync(IPAddress.Loopback, rtspPort, timeout.Token);
+            await using var rtspStream = rtspClient.GetStream();
+            rtspStream.ReadTimeout = 5000;
+            var rbuf = new List<byte>();
+            string ReadRtsp()
+            {
+                var b = new byte[2048];
+                while (true)
+                {
+                    var span = System.Runtime.InteropServices.CollectionsMarshal.AsSpan(rbuf);
+                    var end = span.IndexOf("\r\n\r\n"u8);
+                    if (end >= 0)
+                    {
+                        var head = Encoding.ASCII.GetString(span[..end]);
+                        var len = 0;
+                        foreach (var l in head.Split("\r\n"))
+                        {
+                            if (l.StartsWith("Content-Length:", StringComparison.OrdinalIgnoreCase))
+                                len = int.Parse(l[(l.IndexOf(':') + 1)..].Trim());
+                        }
+                        if (rbuf.Count >= end + 4 + len)
+                        {
+                            var s = Encoding.ASCII.GetString(span[..(end + 4 + len)]);
+                            rbuf.RemoveRange(0, end + 4 + len);
+                            return s;
+                        }
+                    }
+                    var r = rtspStream.Read(b, 0, b.Length);
+                    Assert.True(r > 0);
+                    for (var i = 0; i < r; i++) rbuf.Add(b[i]);
+                }
+            }
+
+            _ = ReadRtsp();
+            await rtspStream.WriteAsync("RTSP/1.0 200 OK\r\nCSeq: 1\r\n\r\n"u8.ToArray(), timeout.Token);
+            await rtspStream.WriteAsync("OPTIONS * RTSP/1.0\r\nCSeq: 1\r\nRequire: org.wfa.wfd1.0\r\nlib_version: 2.0\r\n\r\n"u8.ToArray(), timeout.Token);
+            _ = ReadRtsp();
+            _ = ReadRtsp();
+            const string m3Body = "wfd_audio_codecs: AAC 00000001 00\r\nwfd_video_formats: none\r\nwfd_client_rtp_ports: RTP/AVP/TCP;interleaved mode=play\r\n";
+            await rtspStream.WriteAsync(Encoding.ASCII.GetBytes($"RTSP/1.0 200 OK\r\nCSeq: 2\r\nContent-Type: text/parameters\r\nContent-Length: {m3Body.Length}\r\n\r\n{m3Body}"), timeout.Token);
+            var m4 = ReadRtsp();
+            Assert.Contains("wfd_audio_codecs: AAC 00000001 00", m4, StringComparison.Ordinal);
+            await rtspStream.WriteAsync("RTSP/1.0 200 OK\r\nCSeq: 3\r\n\r\n"u8.ToArray(), timeout.Token);
+            _ = ReadRtsp();
+            await rtspStream.WriteAsync("RTSP/1.0 200 OK\r\nCSeq: 4\r\n\r\n"u8.ToArray(), timeout.Token);
+            await rtspStream.WriteAsync("SETUP rtsp://127.0.0.1/wfd1.0/streamid=0 RTSP/1.0\r\nCSeq: 2\r\nTransport: RTP/AVP/TCP;interleaved=0-1\r\n\r\n"u8.ToArray(), timeout.Token);
+            var setupOk = ReadRtsp();
+            var session = setupOk.Split("\r\n").First(l => l.StartsWith("Session:", StringComparison.OrdinalIgnoreCase)).Split(':')[1].Split(';')[0].Trim();
+            await rtspStream.WriteAsync(Encoding.ASCII.GetBytes($"PLAY rtsp://127.0.0.1/wfd1.0/streamid=0 RTSP/1.0\r\nCSeq: 3\r\nSession: {session}\r\n\r\n"), timeout.Token);
+            _ = ReadRtsp();
+            _ = ReadRtsp();
+            await rtspStream.WriteAsync("RTSP/1.0 200 OK\r\nCSeq: 5\r\n\r\n"u8.ToArray(), timeout.Token);
+
+            while (rbuf.Count < 4)
+            {
+                var r = await rtspStream.ReadAsync(tmp, timeout.Token);
+                for (var i = 0; i < r; i++) rbuf.Add(tmp[i]);
+            }
+            var rtpLen = (rbuf[2] << 8) | rbuf[3];
+            while (rbuf.Count < 4 + rtpLen)
+            {
+                var r = await rtspStream.ReadAsync(tmp, timeout.Token);
+                for (var i = 0; i < r; i++) rbuf.Add(tmp[i]);
+            }
+            firstRtp = rbuf.Skip(4).Take(rtpLen).ToArray();
+        }, timeout.Token);
+
+        var runner = new MiPlayRustSessionRunner(
+            new SyntheticToneCatalog(),
+            controlPort: ctrlPort,
+            advertiseV2: false,
+            preference: MiPlayAudioCodecPreference.AacOnly,
+            bindAddressOverride: IPAddress.Loopback);
+        await using var transmitter = new MiPlaySystemAudioTransmitter(runner);
+
+        var uri = new Uri($"http://127.0.0.2:{ctrlPort}/control");
+        var ep = new UpnpServiceEndpoint("urn:schemas-upnp-org:service:AVTransport:1", uri, uri, uri);
+        var device = new RendererDevice("uuid:rust-lx06", "Virtual LX06", "Tests", "LX06", IPAddress.Parse("127.0.0.2"), uri, ep, ep, ep, "http-get:*:*:*");
+        var req = new MiPlaySystemAudioRequest(
+            device,
+            new CaptureSelection.SystemMix("synthetic", "Synthetic A"),
+            MiPlayMediaFoundationAacEncoder.ResolvePreferredEncoderPath(),
+            PlaybackDelayMicroseconds: 0);
+
+        await transmitter.StartAsync(req, timeout.Token);
+        await transmitter.SetCaptureSelectionAsync(new CaptureSelection.SystemMix("synthetic-2", "Synthetic B"), timeout.Token);
+        var probeStart = await transmitter.StartLatencyProbeAsync(timeout.Token);
+        Assert.True(probeStart > 0);
+        await Task.Delay(150, timeout.Token);
+        await transmitter.StopAsync();
+        await receiverTask;
+
+        Assert.NotNull(firstRtp);
+        Assert.Equal(MiPlayMpegTsAudioMuxer.AacStreamType, firstRtp![12 + 188 + 5 + 12]);
+    }
+
+    private sealed class SyntheticToneCatalog : IAudioSourceCatalog
+    {
+        public IReadOnlyList<AudioSourceItem> GetOutputDevices() => [new("synthetic", "Synthetic")];
+        public IReadOnlyList<AudioSourceItem> GetCandidateProcesses() => [];
+        public IAudioCaptureSource CreateCapture(CaptureSelection selection) => new SyntheticToneSource(selection);
+    }
+
+    private sealed class SyntheticToneSource(CaptureSelection selection) : IAudioCaptureSource
+    {
+        private CancellationTokenSource? _cts;
+        private Task? _task;
+        public CaptureSelection Selection { get; } = selection;
+        public bool IsRunning { get; private set; }
+        public CaptureHealth Health { get; } = new(DateTimeOffset.UtcNow, null, null, 0);
+        public event EventHandler<Exception>? CaptureFailed { add { } remove { } }
+
+        public Task StartAsync(PcmFrameBuffer destination, CancellationToken cancellationToken)
+        {
+            _cts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            IsRunning = true;
+            var token = _cts.Token;
+            _task = Task.Run(async () =>
+            {
+                var frame = new byte[PcmFrameFormat.MiPlayAac.BytesPerFrame];
+                long pts = 0;
+                while (!token.IsCancellationRequested)
+                {
+                    destination.Write(frame, (ulong)pts, false);
+                    pts += 21_333;
+                    await Task.Delay(15, token);
+                }
+            }, token);
+            return Task.CompletedTask;
+        }
+
+        public async Task StopAsync()
+        {
+            IsRunning = false;
+            _cts?.Cancel();
+            if (_task is not null) { try { await _task; } catch { } }
+        }
+
+        public async ValueTask DisposeAsync()
+        {
+            await StopAsync();
+            _cts?.Dispose();
+        }
+    }
+}

@@ -11,4 +11,10 @@
     <PackageReference Include="NAudio.Lame" Version="2.1.0" />
     <PackageReference Include="Rssdp" Version="5.0.0" />
   </ItemGroup>
+  <ItemGroup>
+    <None Include="..\..\rust\target\release\miplay_core.dll" Condition="Exists('..\..\rust\target\release\miplay_core.dll')">
+      <Link>miplay_core.dll</Link>
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+    </None>
+  </ItemGroup>
 </Project>

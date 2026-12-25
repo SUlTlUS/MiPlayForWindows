@@ -12,9 +12,12 @@ namespace DLNACast.Core.Engine;
 /// </summary>
 public static class CastEngineFactory
 {
-    public static CastEngine CreateDefault(AppSettingsStore? settingsStore = null)
+    public static CastEngine CreateDefault(
+        AppSettingsStore? settingsStore = null,
+        bool? useRustMiPlayCore = null)
     {
         var store = settingsStore ?? new AppSettingsStore();
+        var enableRust = useRustMiPlayCore ?? store.LoadAsync().GetAwaiter().GetResult().UseRustMiPlayCore;
         var logger = new AppLogger(store.BasePath);
         var audioCatalog = new AudioSourceCatalog();
         var discovery = new RendererDiscoveryService();
@@ -30,7 +33,9 @@ public static class CastEngineFactory
                 new LiveStreamServer(),
                 localOutputs),
             () => new MiPlaySystemAudioTransmitter(
-                new MiPlayLegacySystemAudioSessionRunner(audioCatalog)),
+                enableRust && MiPlayRustCore.IsAvailable
+                    ? new MiPlayRustSessionRunner(audioCatalog)
+                    : new MiPlayLegacySystemAudioSessionRunner(audioCatalog)),
             localOutputs,
             controller,
             store,

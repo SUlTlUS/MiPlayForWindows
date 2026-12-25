@@ -3,6 +3,7 @@
 .vs/
 bin/
 obj/
+rust/target/
 artifacts/
 TestResults/
 __pycache__/
