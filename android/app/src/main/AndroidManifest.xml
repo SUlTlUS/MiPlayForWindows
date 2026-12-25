@@ -1,5 +1,9 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <queries>
+        <!-- Required for optional ColorOS 17 COUI system component loading -->
+        <package android:name="com.android.settings" />
+    </queries>
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
     <uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />
@@ -14,7 +18,9 @@
     <application
         android:allowAudioPlaybackCapture="true"
         android:description="@string/xposed_description"
-        android:icon="@drawable/ic_launcher"
+        android:enableOnBackInvokedCallback="true"
+        android:icon="@mipmap/ic_launcher"
+        android:roundIcon="@mipmap/ic_launcher"
         android:label="MiPlay Cast"
         android:supportsRtl="true"
         android:theme="@style/Theme.DLNACast"

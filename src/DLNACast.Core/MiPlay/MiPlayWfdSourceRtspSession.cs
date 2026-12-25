@@ -37,6 +37,9 @@ public sealed class MiPlayWfdSourceRtspSession
     private readonly string sessionId;
     private readonly bool waitForInitialTimeOffsetAcknowledgement;
     private readonly bool waitForRuntimeTimeOffsetAcknowledgement;
+    private readonly bool advertiseV2AudioCodecs;
+    private readonly MiPlayAudioCodecPreference audioCodecPreference;
+    private readonly MiPlayAudioFormats sourceAudioFormats;
     private bool sourceOptionsAcknowledged;
     private bool receiverOptionsObserved;
     private bool initialTimeOffsetReplaced;
@@ -52,7 +55,9 @@ public sealed class MiPlayWfdSourceRtspSession
         int timerPort,
         string sessionId,
         bool waitForInitialTimeOffsetAcknowledgement = true,
-        bool waitForRuntimeTimeOffsetAcknowledgement = true)
+        bool waitForRuntimeTimeOffsetAcknowledgement = true,
+        bool advertiseV2AudioCodecs = false,
+        MiPlayAudioCodecPreference audioCodecPreference = MiPlayAudioCodecPreference.AacOnly)
     {
         ArgumentNullException.ThrowIfNull(sourceAddress);
         if (sourceAddress.GetAddressBytes().Length != 4)
@@ -74,11 +79,18 @@ public sealed class MiPlayWfdSourceRtspSession
         this.sessionId = sessionId;
         this.waitForInitialTimeOffsetAcknowledgement = waitForInitialTimeOffsetAcknowledgement;
         this.waitForRuntimeTimeOffsetAcknowledgement = waitForRuntimeTimeOffsetAcknowledgement;
+        this.advertiseV2AudioCodecs = advertiseV2AudioCodecs;
+        this.audioCodecPreference = audioCodecPreference;
+        sourceAudioFormats = audioCodecPreference == MiPlayAudioCodecPreference.AacOnly
+            ? MiPlayAudioFormats.CreateAacOnlySourceFormats()
+            : MiPlayAudioFormats.CreateDefaultSourceFormats();
     }
 
     public MiPlayWfdSourceRtspPhase Phase => phase;
     public ulong? TimeOffsetMicroseconds => timeOffsetMicroseconds;
     public bool RuntimeTimeOffsetPending => pendingRuntimeTimeOffsetCSeq is not null;
+    public MiPlayNegotiatedAudioFormat NegotiatedAudioFormat { get; private set; } =
+        MiPlayNegotiatedAudioFormat.LegacyAac48k;
 
     public MiPlayWfdSourceRtspTransition Start(DateTimeOffset timestamp)
     {
@@ -254,7 +266,9 @@ public sealed class MiPlayWfdSourceRtspSession
 
         if (sourceOptionsAcknowledged && receiverOptionsObserved)
         {
-            outbound.Add(MiPlayWfdSourceRtspMessages.EncodeCapabilityQuery(timestamp));
+            outbound.Add(advertiseV2AudioCodecs
+                ? MiPlayWfdSourceRtspMessages.EncodeCapabilityQuery(timestamp, includeV2AudioCodecs: true)
+                : MiPlayWfdSourceRtspMessages.EncodeCapabilityQuery(timestamp));
             phase = MiPlayWfdSourceRtspPhase.AwaitingCapabilities;
             return Accept(outbound, "Both CSeq 1 OPTIONS messages are verified; prepared the capability query.");
         }
@@ -272,17 +286,39 @@ public sealed class MiPlayWfdSourceRtspSession
         }
 
         var body = Encoding.ASCII.GetString(message.Body);
-        if (!body.Contains("wfd_audio_codecs: AAC 00000001 00", StringComparison.Ordinal) ||
-            !body.Contains("wfd_video_formats: none", StringComparison.Ordinal) ||
+        if (!body.Contains("wfd_video_formats: none", StringComparison.Ordinal) ||
             !body.Contains("RTP/AVP/TCP;interleaved mode=play", StringComparison.Ordinal))
         {
-            return Stop("Receiver capabilities do not match the captured AAC-only interleaved profile.");
+            return Stop("Receiver capabilities do not match the audio-only interleaved profile.");
         }
 
+        if (!advertiseV2AudioCodecs && audioCodecPreference == MiPlayAudioCodecPreference.AacOnly)
+        {
+            if (!body.Contains("wfd_audio_codecs: AAC 00000001 00", StringComparison.Ordinal))
+            {
+                return Stop("Receiver capabilities do not match the captured AAC-only interleaved profile.");
+            }
+
+            NegotiatedAudioFormat = MiPlayNegotiatedAudioFormat.LegacyAac48k;
+            phase = MiPlayWfdSourceRtspPhase.AwaitingSelectedParametersAcknowledgement;
+            return Accept(
+                [MiPlayWfdSourceRtspMessages.EncodeSelectedParameters(timestamp, sourceAddress)],
+                "Verified AAC-only capabilities and prepared the selected source parameters.");
+        }
+
+        if (!MiPlayAudioFormats.TryParseFromM3Body(body, out var sinkFormats, out var sinkSupportsV2))
+        {
+            return Stop("Receiver capabilities did not advertise supported wfd_audio_codecs or wfd_audio_codecs_v2.");
+        }
+
+        NegotiatedAudioFormat = sourceAudioFormats.PickBestFormat(
+            sinkFormats,
+            audioCodecPreference,
+            sinkSupportsV2);
         phase = MiPlayWfdSourceRtspPhase.AwaitingSelectedParametersAcknowledgement;
         return Accept(
-            [MiPlayWfdSourceRtspMessages.EncodeSelectedParameters(timestamp, sourceAddress)],
-            "Verified AAC-only capabilities and prepared the selected source parameters.");
+            [MiPlayWfdSourceRtspMessages.EncodeSelectedParameters(timestamp, sourceAddress, NegotiatedAudioFormat)],
+            $"Negotiated audio format {NegotiatedAudioFormat.Summary} and prepared the selected source parameters.");
     }
 
     private MiPlayWfdSourceRtspTransition ProcessEmptyAcknowledgement(

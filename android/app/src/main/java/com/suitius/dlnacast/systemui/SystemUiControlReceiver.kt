@@ -5,12 +5,10 @@ import android.content.Context
 import android.content.Intent
 import androidx.core.content.ContextCompat
 import com.suitius.dlnacast.model.DlnaRenderer
-import com.suitius.dlnacast.service.CastPreferences
 import com.suitius.dlnacast.service.CastService
 
 class SystemUiControlReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
-        val preferences = CastPreferences(context)
         if ((intent.action == ACTION_ROOT_START || intent.action == ACTION_ADD_RENDERER) &&
             !SystemUiCastPreferences(context).load().enabled
         ) {
@@ -22,21 +20,33 @@ class SystemUiControlReceiver : BroadcastReceiver() {
                 systemUiStartIntent(context, it)
             }
             ACTION_ADD_RENDERER -> rendererFrom(intent)?.let {
-                preferences.saveRendererIds((preferences.rendererIds + it.id).distinct())
-                CastService.addRendererIntent(context, it)
+                CastService.addRendererIntent(
+                    context,
+                    it,
+                    intent.getStringExtra(EXTRA_REQUEST_ID)
+                        ?: java.util.UUID.randomUUID().toString(),
+                )
             }
             ACTION_REMOVE_RENDERER -> intent.getStringExtra(EXTRA_RENDERER_ID)?.let {
-                preferences.saveRendererIds(preferences.rendererIds.filterNot { id -> id == it })
-                CastService.removeRendererIntent(context, it)
+                CastService.removeRendererIntent(
+                    context,
+                    it,
+                    intent.getStringExtra(EXTRA_REQUEST_ID)
+                        ?: java.util.UUID.randomUUID().toString(),
+                )
             }
-            ACTION_SET_VOLUME -> CastService.setVolumeIntent(
-                context,
-                intent.getIntExtra(EXTRA_VOLUME, 50),
-                intent.getIntExtra(EXTRA_RECEIVER_INDEX, NO_RECEIVER_INDEX)
-                    .takeUnless { it == NO_RECEIVER_INDEX },
-            )
+            ACTION_SET_VOLUME -> intent.getIntExtra(EXTRA_VOLUME, -1)
+                .takeIf { it in 0..100 }
+                ?.let { volume ->
+                    CastService.setVolumeIntent(
+                        context,
+                        volume,
+                        intent.getStringExtra(EXTRA_RENDERER_ID),
+                        intent.getStringExtra(CastService.EXTRA_REQUEST_ID)
+                            ?: java.util.UUID.randomUUID().toString(),
+                    )
+                }
             ACTION_STOP -> {
-                preferences.saveRendererIds(emptyList())
                 CastService.stopIntent(context)
             }
             else -> null
@@ -73,7 +83,6 @@ class SystemUiControlReceiver : BroadcastReceiver() {
         const val EXTRA_RENDERER_NAME = "system_ui_renderer_name"
         const val EXTRA_RENDERER_HOST = "system_ui_renderer_host"
         const val EXTRA_VOLUME = "system_ui_volume"
-        const val EXTRA_RECEIVER_INDEX = "system_ui_receiver_index"
-        private const val NO_RECEIVER_INDEX = -1
+        const val EXTRA_REQUEST_ID = CastService.EXTRA_REQUEST_ID
     }
 }

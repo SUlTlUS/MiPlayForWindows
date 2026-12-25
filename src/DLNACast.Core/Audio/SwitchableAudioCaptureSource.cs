@@ -11,17 +11,26 @@ public sealed class SwitchableAudioCaptureSource(
     IAudioSourceCatalog audioSources,
     CaptureSelection selection) : IAudioCaptureSource
 {
+    private enum LifecycleState
+    {
+        Stopped,
+        Running,
+        Paused,
+        Disposed,
+    }
+
     private readonly IAudioSourceCatalog _audioSources = audioSources ?? throw new ArgumentNullException(nameof(audioSources));
     private readonly SemaphoreSlim _gate = new(1, 1);
     private IAudioCaptureSource? _active;
     private PcmFrameBuffer? _destination;
     private CaptureSelection _selection = selection ?? throw new ArgumentNullException(nameof(selection));
-    private bool _paused;
-    private int _disposed;
+    private int _state = (int)LifecycleState.Stopped;
+
+    private LifecycleState State => (LifecycleState)Volatile.Read(ref _state);
 
     public CaptureSelection Selection => _active?.Selection ?? _selection;
-    public bool IsRunning => _active?.IsRunning == true;
-    internal bool IsPaused => _paused;
+    public bool IsRunning => State == LifecycleState.Running && _active?.IsRunning == true;
+    internal bool IsPaused => State == LifecycleState.Paused;
     public CaptureHealth Health => _active?.Health ?? new(DateTimeOffset.UtcNow, null, null, 0);
     public event EventHandler<Exception>? CaptureFailed;
 
@@ -32,7 +41,8 @@ public sealed class SwitchableAudioCaptureSource(
         await _gate.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
-            if (_active is not null)
+            ThrowIfDisposed();
+            if (State != LifecycleState.Stopped)
             {
                 throw new InvalidOperationException("Audio capture is already active.");
             }
@@ -52,7 +62,7 @@ public sealed class SwitchableAudioCaptureSource(
 
             _destination = destination;
             _active = capture;
-            _paused = false;
+            Volatile.Write(ref _state, (int)LifecycleState.Running);
         }
         finally
         {
@@ -69,8 +79,9 @@ public sealed class SwitchableAudioCaptureSource(
         await _gate.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
+            ThrowIfDisposed();
             if (Equals(Selection, selection)) return;
-            if (_active is null || _destination is null)
+            if (State != LifecycleState.Running || _active is null || _destination is null)
             {
                 _selection = selection;
                 return;
@@ -120,18 +131,19 @@ public sealed class SwitchableAudioCaptureSource(
         await _gate.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
-            if (_paused)
+            ThrowIfDisposed();
+            if (State == LifecycleState.Paused)
             {
                 return;
             }
-            if (_active is null || _destination is null)
+            if (State != LifecycleState.Running || _active is null || _destination is null)
             {
                 throw new InvalidOperationException("Audio capture has not started.");
             }
 
             var previous = _active;
             _active = null;
-            _paused = true;
+            Volatile.Write(ref _state, (int)LifecycleState.Paused);
             previous.CaptureFailed -= OnCaptureFailed;
             try
             {
@@ -158,7 +170,8 @@ public sealed class SwitchableAudioCaptureSource(
         await _gate.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
-            if (!_paused)
+            ThrowIfDisposed();
+            if (State != LifecycleState.Paused)
             {
                 return;
             }
@@ -181,7 +194,7 @@ public sealed class SwitchableAudioCaptureSource(
             }
 
             _active = replacement;
-            _paused = false;
+            Volatile.Write(ref _state, (int)LifecycleState.Running);
         }
         finally
         {
@@ -191,9 +204,11 @@ public sealed class SwitchableAudioCaptureSource(
 
     public async Task StopAsync()
     {
+        if (State == LifecycleState.Disposed) return;
         await _gate.WaitAsync().ConfigureAwait(false);
         try
         {
+            if (State == LifecycleState.Disposed) return;
             if (_active is not null)
             {
                 var previous = _active;
@@ -208,7 +223,7 @@ public sealed class SwitchableAudioCaptureSource(
                     await previous.DisposeAsync().ConfigureAwait(false);
                 }
             }
-            _paused = false;
+            Volatile.Write(ref _state, (int)LifecycleState.Stopped);
         }
         finally
         {
@@ -218,15 +233,21 @@ public sealed class SwitchableAudioCaptureSource(
 
     private void OnCaptureFailed(object? sender, Exception exception)
     {
-        if (ReferenceEquals(sender, _active)) CaptureFailed?.Invoke(this, exception);
+        if (State == LifecycleState.Running && ReferenceEquals(sender, _active))
+        {
+            CaptureFailed?.Invoke(this, exception);
+        }
     }
 
     private void ThrowIfDisposed() =>
-        ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
+        ObjectDisposedException.ThrowIf(State == LifecycleState.Disposed, this);
 
     public async ValueTask DisposeAsync()
     {
-        if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
+        if (Interlocked.Exchange(ref _state, (int)LifecycleState.Disposed) == (int)LifecycleState.Disposed)
+        {
+            return;
+        }
         await _gate.WaitAsync().ConfigureAwait(false);
         try
         {
@@ -237,7 +258,6 @@ public sealed class SwitchableAudioCaptureSource(
                 _active = null;
             }
             _destination = null;
-            _paused = false;
         }
         finally
         {

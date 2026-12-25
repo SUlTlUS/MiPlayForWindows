@@ -4,8 +4,8 @@ import com.suitius.dlnacast.audio.PcmFrameBuffer
 
 /** Constants and sample clock ported from the Windows shared encoder pipeline. */
 internal object MiPlayAudioPipeline {
-    const val INPUT_WINDOW = 12
-    const val OUTPUT_CAPACITY = 12
+    const val INPUT_WINDOW = 4
+    const val OUTPUT_CAPACITY = 4
     const val STARTUP_ACCESS_UNITS = 14
     const val PCM_BUFFER_FRAMES = 4 // floor(100 ms / (1024 / 48000 seconds))
     const val BIT_RATE = 256_000

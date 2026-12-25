@@ -15,8 +15,8 @@ class MiPlayAudioPipelineTest {
     @Test
     fun matchesWindowsFormatAndBoundedPipelineConstants() {
         assertEquals(4_096, PcmFrameBuffer.MIPLAY_FRAME_BYTES)
-        assertEquals(12, MiPlayAudioPipeline.INPUT_WINDOW)
-        assertEquals(12, MiPlayAudioPipeline.OUTPUT_CAPACITY)
+        assertEquals(4, MiPlayAudioPipeline.INPUT_WINDOW)
+        assertEquals(4, MiPlayAudioPipeline.OUTPUT_CAPACITY)
         assertEquals(14, MiPlayAudioPipeline.STARTUP_ACCESS_UNITS)
         assertEquals(256_000, MiPlayAudioPipeline.BIT_RATE)
     }
@@ -60,11 +60,11 @@ class MiPlayAudioPipelineTest {
             } catch (_: InterruptedException) { }
         }
         try {
-            // No media consumer yet: only 12 frames may enter the codec.
+            // No media consumer yet: only 4 frames may enter the low-latency in-process codec.
             val deadline = System.nanoTime() + 2_000_000_000L
-            while (encoder.bufferedAccessUnits < 12 && System.nanoTime() < deadline) Thread.yield()
-            assertEquals(12, encoder.bufferedAccessUnits)
-            assertEquals(12, codec.inputCount.get())
+            while (encoder.bufferedAccessUnits < MiPlayAudioPipeline.OUTPUT_CAPACITY && System.nanoTime() < deadline) Thread.yield()
+            assertEquals(MiPlayAudioPipeline.OUTPUT_CAPACITY, encoder.bufferedAccessUnits)
+            assertEquals(MiPlayAudioPipeline.INPUT_WINDOW, codec.inputCount.get())
             val runway = MiPlayAudioPipeline.prewarm(encoder::nextAccessUnit)
             val actual = runway.toMutableList()
             repeat(46) { actual += encoder.nextAccessUnit() }

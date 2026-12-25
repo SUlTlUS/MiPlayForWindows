@@ -12,10 +12,13 @@ import android.os.Process
 import android.util.Log
 import com.suitius.dlnacast.model.DlnaRenderer
 import com.suitius.dlnacast.network.MiPlayMdnsDiscovery
-import com.suitius.dlnacast.service.CastPreferences
 import com.suitius.dlnacast.service.CastService
 import com.suitius.dlnacast.service.CastStateStore
 import com.suitius.dlnacast.service.CastStatus
+import com.suitius.dlnacast.service.activeRendererIds
+import com.suitius.dlnacast.service.controlFor
+import com.suitius.dlnacast.service.displayVolume
+import com.suitius.dlnacast.service.receiverControls
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import kotlinx.coroutines.Dispatchers
@@ -24,6 +27,8 @@ import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 
 class SystemUiBridgeProvider : ContentProvider() {
+    // Monotonic process generation: revisions may restart only with a newer provider process.
+    private val stateEpoch = System.nanoTime()
     private val cacheLock = Any()
     private var cachedRenderers: List<DlnaRenderer> = emptyList()
     private var cacheTimeMillis: Long = 0
@@ -43,15 +48,10 @@ class SystemUiBridgeProvider : ContentProvider() {
         }
         val appContext = requireNotNull(context).applicationContext
         val enabled = SystemUiCastPreferences(appContext).load().enabled
-        val preferences = runCatching { CastPreferences(appContext) }.getOrNull()
         val discovered = if (enabled) refreshSpeakers() else synchronized(cacheLock) { cachedRenderers }
         val status = CastStateStore.status.value
-        val activeIds = status.activeRendererIds(preferences?.rendererIds.orEmpty())
+        val activeIds = status.activeRendererIds().toSet()
         val renderers = systemUiRenderers(discovered, status, activeIds, enabled)
-        val receiverVolumes = (status as? CastStatus.Streaming)
-            ?.receiverControls
-            .orEmpty()
-            .associate { it.name to it.volume }
 
         return MatrixCursor(COLUMNS).apply {
             renderers.forEach { renderer ->
@@ -64,9 +64,9 @@ class SystemUiBridgeProvider : ContentProvider() {
                         renderer.avTransportControlUrl,
                         renderer.renderingControlUrl.orEmpty(),
                         renderer.connectionManagerControlUrl.orEmpty(),
-                        if (status.matchesActiveRenderer(renderer.id, renderer.host, activeIds)) 1 else 0,
-                        status.bridgeStateForRenderer(renderer.id, activeIds, renderer.host),
-                        receiverVolumes[renderer.name] ?: -1,
+                         if (status.matchesActiveRenderer(renderer.id, renderer.host, activeIds)) 1 else 0,
+                         status.bridgeStateForRenderer(renderer.id, activeIds, renderer.host),
+                         status.controlFor(renderer.id, renderer.host)?.displayVolume ?: -1,
                     ),
                 )
             }
@@ -91,12 +91,24 @@ class SystemUiBridgeProvider : ContentProvider() {
     private fun currentStatus(): Bundle {
         val appContext = requireNotNull(context).applicationContext
         val status = CastStateStore.status.value
-        val activeIds = status.activeRendererIds(CastPreferences(appContext).rendererIds)
+        val controls = status.receiverControls()
+        val activeControls = controls.filter {
+            it.connectionState != "disconnected" && it.rendererId.isNotBlank()
+        }
+        val activeIds = activeControls.map { it.rendererId }
         return Bundle().apply {
             putBoolean(KEY_ENABLED, SystemUiCastPreferences(appContext).load().enabled)
             putString(KEY_STATE, status.bridgeState)
+            putLong(KEY_REVISION, status.revision)
+            putLong(KEY_EPOCH, stateEpoch)
+            putString(KEY_SESSION_ID, status.sessionId)
             putStringArrayList(KEY_RENDERER_IDS, ArrayList(activeIds))
-            putStringArrayList(KEY_RENDERER_HOSTS, ArrayList(status.activeRendererHosts()))
+            putStringArrayList(KEY_RENDERER_HOSTS, ArrayList(activeControls.map { it.rendererHost }))
+            putStringArrayList(KEY_RENDERER_STATES, ArrayList(activeControls.map {
+                status.bridgeStateForRenderer(it.rendererId, activeIds.toSet(), it.rendererHost)
+            }))
+            putIntegerArrayList(KEY_RENDERER_VOLUMES, ArrayList(activeControls.map { it.volume ?: -1 }))
+            putIntegerArrayList(KEY_RENDERER_PENDING_VOLUMES, ArrayList(activeControls.map { it.pendingVolume ?: -1 }))
         }
     }
 
@@ -134,7 +146,9 @@ class SystemUiBridgeProvider : ContentProvider() {
         }.getOrDefault(emptyList())
         Log.i(LOG_TAG, "MiPlay mDNS discovery returned ${discovered.size} speaker(s)")
         synchronized(cacheLock) {
-            if (discovered.isNotEmpty()) cachedRenderers = discovered
+            if (discovered.isNotEmpty()) {
+                cachedRenderers = stableRendererOrder(cachedRenderers, discovered)
+            }
             cacheTimeMillis = now
             return cachedRenderers
         }
@@ -178,6 +192,12 @@ class SystemUiBridgeProvider : ContentProvider() {
         const val KEY_ENABLED = "enabled"
         const val KEY_RENDERER_IDS = "rendererIds"
         const val KEY_RENDERER_HOSTS = "rendererHosts"
+        const val KEY_RENDERER_STATES = "rendererStates"
+        const val KEY_RENDERER_VOLUMES = "rendererVolumes"
+        const val KEY_RENDERER_PENDING_VOLUMES = "rendererPendingVolumes"
+        const val KEY_REVISION = "revision"
+        const val KEY_EPOCH = "epoch"
+        const val KEY_SESSION_ID = "sessionId"
         val SPEAKERS_URI: Uri = Uri.parse("content://$AUTHORITY/speakers")
 
         private const val SYSTEM_UI_PACKAGE = "com.android.systemui"
@@ -209,6 +229,16 @@ class SystemUiBridgeProvider : ContentProvider() {
     }
 }
 
+internal fun stableRendererOrder(
+    previous: List<DlnaRenderer>,
+    discovered: List<DlnaRenderer>,
+): List<DlnaRenderer> = CastUiSync.stableOrder(
+    previous, discovered,
+    { it.host.ifBlank { it.id } },
+    { old, fresh -> fresh.copy(id = old.id) },
+    { false },
+)
+
 internal fun systemUiRenderers(
     discovered: List<DlnaRenderer>,
     status: CastStatus,
@@ -216,7 +246,7 @@ internal fun systemUiRenderers(
     enabled: Boolean,
 ): List<DlnaRenderer> {
     val renderers = discovered.toMutableList()
-    (status as? CastStatus.Streaming)?.receiverControls.orEmpty().forEach { receiver ->
+    status.receiverControls().forEach { receiver ->
         if (receiver.rendererId.isNotBlank() && receiver.rendererHost.isNotBlank() &&
             renderers.none { it.id == receiver.rendererId || it.host == receiver.rendererHost }
         ) {
@@ -231,32 +261,41 @@ internal fun systemUiRenderers(
     }
 }
 
-internal fun CastStatus.activeRendererIds(savedIds: Collection<String>): Set<String> =
-    when (this) {
-        is CastStatus.Preparing -> savedIds.toSet()
-        is CastStatus.Streaming -> receiverControls.map { it.rendererId }.toSet()
-        else -> emptySet()
-    }
-
-internal fun CastStatus.activeRendererHosts(): List<String> =
-    (this as? CastStatus.Streaming)?.receiverControls?.map { it.rendererHost }.orEmpty()
-
 internal fun CastStatus.matchesActiveRenderer(
     rendererId: String,
     rendererHost: String,
     activeIds: Set<String>,
 ): Boolean = rendererId in activeIds ||
-    (rendererHost.isNotBlank() && rendererHost in activeRendererHosts())
+    (rendererHost.isNotBlank() && receiverControls().any {
+        it.rendererHost == rendererHost && it.connectionState != "disconnected"
+    })
 
 internal fun CastStatus.bridgeStateForRenderer(
     rendererId: String,
     activeIds: Set<String>,
     rendererHost: String = "",
-): String = if (matchesActiveRenderer(rendererId, rendererHost, activeIds)) bridgeState else "idle"
+): String = if (!matchesActiveRenderer(rendererId, rendererHost, activeIds)) {
+    "idle"
+} else {
+    controlFor(rendererId, rendererHost)?.let { control ->
+        when (control.connectionState) {
+            "connecting" -> if (this is CastStatus.Preparing) "preparing" else "connecting"
+            "error" -> "error"
+            "disconnected" -> "idle"
+            else -> if (control.paused || (this as? CastStatus.Streaming)?.receiverPaused == true) {
+                "paused"
+            } else if (this is CastStatus.Preparing) {
+                "preparing"
+            } else {
+                "streaming"
+            }
+        }
+    } ?: bridgeState
+}
 
 private val CastStatus.bridgeState: String
     get() = when (this) {
-        CastStatus.Idle -> "idle"
+        is CastStatus.Idle -> "idle"
         is CastStatus.Preparing -> "preparing"
         is CastStatus.Streaming -> if (receiverPaused) "paused" else "streaming"
         is CastStatus.Error -> "error"

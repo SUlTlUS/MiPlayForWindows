@@ -54,6 +54,13 @@ class MiPlayCommandCodecTest {
     }
 
     @Test
+    fun getVolumeUsesValidatedTaggedFiveBytePayloadAndDoesNotAcceptSetShape() {
+        assertEquals(24, decodeMiPlayVolumePayload(byteArrayOf(0, 0, 0, 0, 24)))
+        assertEquals(null, decodeMiPlayVolumePayload(encodeRawVolume(24)))
+        assertEquals(null, decodeMiPlayVolumePayload(byteArrayOf(0, 0, 0, 0, 101)))
+    }
+
+    @Test
     fun runtimeAcknowledgementRequiresCommandSequenceAndPayloadMatch() {
         val expectedPayload = encodeRawVolume(36)
         val expected = MiPlayCommandFrame(0x000d, 0x0010, expectedPayload)

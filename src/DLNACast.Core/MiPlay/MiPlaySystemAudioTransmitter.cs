@@ -8,9 +8,11 @@ public sealed class MiPlaySystemAudioTransmitter : IAsyncDisposable
 {
     private readonly IMiPlaySystemAudioSessionRunner runner;
     private readonly SemaphoreSlim gate = new(1, 1);
+    private readonly Lock stateGate = new();
     private CancellationTokenSource? lifetime;
     private Task? sessionTask;
     private TaskCompletionSource? ready;
+    private long sessionId;
     private MiPlayCastDiagnostics diagnostics = new(
         MiPlayCastState.Idle,
         SystemLanguage.Select("空闲", "Idle"));
@@ -24,8 +26,25 @@ public sealed class MiPlaySystemAudioTransmitter : IAsyncDisposable
         }
     }
 
-    public MiPlayCastDiagnostics Diagnostics => diagnostics;
-    public bool IsActive => diagnostics.State is not (MiPlayCastState.Idle or MiPlayCastState.Error);
+    public MiPlayCastDiagnostics Diagnostics
+    {
+        get
+        {
+            lock (stateGate) return diagnostics;
+        }
+    }
+
+    public bool IsActive
+    {
+        get
+        {
+            lock (stateGate)
+            {
+                return diagnostics.State is not (MiPlayCastState.Idle or MiPlayCastState.Error);
+            }
+        }
+    }
+
     public int? ReceiverVolume =>
         (runner as IMiPlayReceiverVolumeController)?.ReceiverVolume;
     public bool ReceiverPaused =>
@@ -56,13 +75,14 @@ public sealed class MiPlaySystemAudioTransmitter : IAsyncDisposable
                     "A MiPlay cast session is already active."));
             }
 
-            lifetime?.Dispose();
-            lifetime = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            var currentSessionId = Interlocked.Increment(ref sessionId);
+            var sessionLifetime = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            lifetime = sessionLifetime;
             ready = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-            Update(new MiPlayCastDiagnostics(
+            TryUpdate(currentSessionId, new MiPlayCastDiagnostics(
                 MiPlayCastState.Connecting,
                 SystemLanguage.Select("正在连接 MiPlay 音箱…", "Connecting to the MiPlay speaker…")));
-            sessionTask = RunManagedAsync(request, lifetime.Token);
+            sessionTask = RunManagedAsync(currentSessionId, request, sessionLifetime);
         }
         finally
         {
@@ -78,22 +98,27 @@ public sealed class MiPlaySystemAudioTransmitter : IAsyncDisposable
         await gate.WaitAsync().ConfigureAwait(false);
         try
         {
+            var currentSessionId = Volatile.Read(ref sessionId);
             if (sessionTask is null)
             {
-                Update(new MiPlayCastDiagnostics(MiPlayCastState.Idle, SystemLanguage.Select("空闲", "Idle")));
+                TryUpdate(currentSessionId, new MiPlayCastDiagnostics(
+                    MiPlayCastState.Idle,
+                    SystemLanguage.Select("空闲", "Idle")));
                 return;
             }
 
             if (sessionTask.IsCompleted)
             {
                 sessionTask = null;
-                lifetime?.Dispose();
                 lifetime = null;
-                Update(new MiPlayCastDiagnostics(MiPlayCastState.Idle, SystemLanguage.Select("空闲", "Idle")));
+                TryUpdate(currentSessionId, new MiPlayCastDiagnostics(
+                    MiPlayCastState.Idle,
+                    SystemLanguage.Select("空闲", "Idle")));
                 return;
             }
 
-            Update(diagnostics with
+            var snapshot = Diagnostics;
+            TryUpdate(currentSessionId, snapshot with
             {
                 State = MiPlayCastState.Stopping,
                 Message = SystemLanguage.Select("正在停止 MiPlay…", "Stopping MiPlay…")
@@ -120,7 +145,15 @@ public sealed class MiPlaySystemAudioTransmitter : IAsyncDisposable
                 // Local cancellation below still releases all owned endpoints.
             }
         }
-        activeLifetime?.Cancel();
+
+        try
+        {
+            activeLifetime?.Cancel();
+        }
+        catch (ObjectDisposedException)
+        {
+            // Session already finished and disposed its token source.
+        }
 
         try
         {
@@ -159,7 +192,7 @@ public sealed class MiPlaySystemAudioTransmitter : IAsyncDisposable
         await gate.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
-            if (diagnostics.State != MiPlayCastState.Streaming)
+            if (Diagnostics.State != MiPlayCastState.Streaming)
             {
                 throw new InvalidOperationException(SystemLanguage.Select(
                     "只能在 MiPlay 正在投送时控制播放。",
@@ -190,7 +223,7 @@ public sealed class MiPlaySystemAudioTransmitter : IAsyncDisposable
         await gate.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
-            if (diagnostics.State != MiPlayCastState.Streaming)
+            if (Diagnostics.State != MiPlayCastState.Streaming)
             {
                 throw new InvalidOperationException(
                     SystemLanguage.Select(
@@ -219,7 +252,7 @@ public sealed class MiPlaySystemAudioTransmitter : IAsyncDisposable
         await gate.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
-            if (!IsActive)
+            if (!IsActive || Diagnostics.State == MiPlayCastState.Stopping)
             {
                 throw new InvalidOperationException(SystemLanguage.Select(
                     "只能在 MiPlay 投送期间切换音频捕获。",
@@ -246,7 +279,7 @@ public sealed class MiPlaySystemAudioTransmitter : IAsyncDisposable
         await gate.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
-            if (diagnostics.State != MiPlayCastState.Streaming)
+            if (Diagnostics.State != MiPlayCastState.Streaming)
             {
                 throw new InvalidOperationException(SystemLanguage.Select(
                     "只能在 MiPlay 正在投送时测试延迟。",
@@ -273,7 +306,7 @@ public sealed class MiPlaySystemAudioTransmitter : IAsyncDisposable
         await gate.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
-            if (diagnostics.State != MiPlayCastState.Streaming)
+            if (Diagnostics.State != MiPlayCastState.Streaming)
             {
                 throw new InvalidOperationException(SystemLanguage.Select(
                     "只能在 MiPlay 正在投送时准备延迟测试。",
@@ -294,16 +327,19 @@ public sealed class MiPlaySystemAudioTransmitter : IAsyncDisposable
     }
 
     private async Task RunManagedAsync(
+        long currentSessionId,
         MiPlaySystemAudioRequest request,
-        CancellationToken cancellationToken)
+        CancellationTokenSource sessionLifetime)
     {
+        var cancellationToken = sessionLifetime.Token;
         try
         {
             await runner.RunAsync(
                 request,
                 () =>
                 {
-                    Update(diagnostics with
+                    var snapshot = Diagnostics;
+                    TryUpdate(currentSessionId, snapshot with
                     {
                         State = MiPlayCastState.Streaming,
                         Message = SystemLanguage.Select(
@@ -312,27 +348,28 @@ public sealed class MiPlaySystemAudioTransmitter : IAsyncDisposable
                     });
                     ready?.TrySetResult();
                 },
-                Update,
+                value => TryUpdate(currentSessionId, value),
                 cancellationToken).ConfigureAwait(false);
             ready?.TrySetResult();
-            Update(new MiPlayCastDiagnostics(
+            TryUpdate(currentSessionId, new MiPlayCastDiagnostics(
                 MiPlayCastState.Idle,
                 SystemLanguage.Select("MiPlay 会话已结束", "The MiPlay session has ended")));
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
             ready?.TrySetCanceled(cancellationToken);
-            Update(new MiPlayCastDiagnostics(
+            TryUpdate(currentSessionId, new MiPlayCastDiagnostics(
                 MiPlayCastState.Idle,
                 SystemLanguage.Select("MiPlay 已停止", "MiPlay stopped")));
         }
         catch (Exception exception)
         {
+            var snapshot = Diagnostics;
             var failureKind = ClassifyFailure(
                 exception,
-                wasStreaming: diagnostics.State == MiPlayCastState.Streaming);
+                wasStreaming: snapshot.State == MiPlayCastState.Streaming);
             ready?.TrySetException(exception);
-            Update(diagnostics with
+            TryUpdate(currentSessionId, snapshot with
             {
                 State = MiPlayCastState.Error,
                 Message = SystemLanguage.Select("MiPlay 会话失败", "MiPlay session failed"),
@@ -341,6 +378,11 @@ public sealed class MiPlaySystemAudioTransmitter : IAsyncDisposable
                     : DescribeFailure(exception),
                 FailureKind = failureKind,
             });
+        }
+        finally
+        {
+            Interlocked.CompareExchange(ref lifetime, null, sessionLifetime);
+            sessionLifetime.Dispose();
         }
     }
 
@@ -397,10 +439,37 @@ public sealed class MiPlaySystemAudioTransmitter : IAsyncDisposable
             : MiPlayCastFailureKind.None;
     }
 
-    private void Update(MiPlayCastDiagnostics value)
+    internal static bool IsValidTransition(MiPlayCastState current, MiPlayCastState next) =>
+        current == next || (current, next) switch
+        {
+            (MiPlayCastState.Idle, MiPlayCastState.Connecting or MiPlayCastState.Error) => true,
+            (MiPlayCastState.Connecting, MiPlayCastState.Bootstrapping or MiPlayCastState.AwaitingReceiver or MiPlayCastState.Streaming or MiPlayCastState.Stopping or MiPlayCastState.Idle or MiPlayCastState.Error) => true,
+            (MiPlayCastState.Bootstrapping, MiPlayCastState.AwaitingReceiver or MiPlayCastState.Streaming or MiPlayCastState.Stopping or MiPlayCastState.Idle or MiPlayCastState.Error) => true,
+            (MiPlayCastState.AwaitingReceiver, MiPlayCastState.Streaming or MiPlayCastState.Stopping or MiPlayCastState.Idle or MiPlayCastState.Error) => true,
+            (MiPlayCastState.Streaming, MiPlayCastState.Stopping or MiPlayCastState.Idle or MiPlayCastState.Error) => true,
+            (MiPlayCastState.Stopping, MiPlayCastState.Idle or MiPlayCastState.Error) => true,
+            (MiPlayCastState.Error, MiPlayCastState.Idle or MiPlayCastState.Connecting or MiPlayCastState.Stopping) => true,
+            _ => false,
+        };
+
+    private bool TryUpdate(long expectedSessionId, MiPlayCastDiagnostics value)
     {
-        diagnostics = value;
+        lock (stateGate)
+        {
+            if (expectedSessionId != Volatile.Read(ref sessionId))
+            {
+                return false;
+            }
+            if (!IsValidTransition(diagnostics.State, value.State))
+            {
+                return false;
+            }
+
+            diagnostics = value;
+        }
+
         DiagnosticsChanged?.Invoke(this, value);
+        return true;
     }
 
     private void OnReceiverVolumeChanged(
@@ -415,7 +484,6 @@ public sealed class MiPlaySystemAudioTransmitter : IAsyncDisposable
         {
             volumeController.ReceiverVolumeChanged -= OnReceiverVolumeChanged;
         }
-        lifetime?.Dispose();
         gate.Dispose();
     }
 }

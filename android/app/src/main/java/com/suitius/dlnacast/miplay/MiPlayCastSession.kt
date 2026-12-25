@@ -12,7 +12,10 @@ import com.suitius.dlnacast.audio.RoutedPcmOutput
 import com.suitius.dlnacast.audio.applyToStereoPcm16
 import com.suitius.dlnacast.model.DlnaRenderer
 import com.suitius.dlnacast.service.CastSession
+import com.suitius.dlnacast.service.ReceiverConnectionState
 import com.suitius.dlnacast.service.ReceiverControlState
+import com.suitius.dlnacast.service.ReceiverVolumeCoordinator
+import com.suitius.dlnacast.service.ReceiverVolumeDispatch
 import java.io.BufferedOutputStream
 import java.net.DatagramSocket
 import java.net.ServerSocket
@@ -25,6 +28,7 @@ import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.locks.LockSupport
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
@@ -33,11 +37,14 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.isActive
+import kotlinx.coroutines.joinAll
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.supervisorScope
 import kotlinx.coroutines.withTimeout
 
 class MiPlayCastSession(
     context: Context,
+    private val sessionId: String,
     private val renderers: List<DlnaRenderer>,
     projection: MediaProjection?,
     private val onProjectionStopped: () -> Unit,
@@ -46,6 +53,7 @@ class MiPlayCastSession(
     private val playbackDelayMicroseconds: Int = 1_000_000,
     rootCapture: Boolean = false,
     private val report: (String) -> Unit,
+    private val onStateChanged: () -> Unit = {},
 ) : CastSession {
     init {
         require(renderers.isNotEmpty()) { "至少需要选择一台 MiPlay 音箱" }
@@ -89,6 +97,7 @@ class MiPlayCastSession(
     private val sharedSendCompletion = MiPlaySharedSendCompletionCoordinator(MAX_RECEIVERS)
     private val outputTimeline = MiPlaySharedOutputTimeline()
     private val firstMedia = CompletableDeferred<Unit>()
+    private val volumeCoordinator = ReceiverVolumeCoordinator(sessionId)
     @Volatile private var failure: String? = null
     private val encoders = mutableMapOf<AudioChannelRoute, MiPlayAacEncoder>()
     private var mediaJob: Job? = null
@@ -99,17 +108,30 @@ class MiPlayCastSession(
     override val supportsPlaybackControl: Boolean get() = true
     override val supportsCaptureSwitch: Boolean get() = capture.supportsUidFilter
     override val receiverPaused: Boolean
-        get() = receivers.isNotEmpty() && receivers.all { it.control.receiverPaused }
-    override val receiverVolume: Int? get() = receivers.firstOrNull()?.control?.receiverVolume
+        get() = receiverControls.filter { it.connectionState == ReceiverConnectionState.CONNECTED }
+            .let { ready -> ready.isNotEmpty() && ready.all { it.paused } }
+    override val receiverVolume: Int?
+        get() = receiverControls
+            .filter { it.connectionState == ReceiverConnectionState.CONNECTED }
+            .mapNotNull { it.volume }
+            .maxOrNull()
     override val receiverControls: List<ReceiverControlState>
-        get() = receivers.map { receiver ->
-            ReceiverControlState(
-                receiver.renderer.name,
-                receiver.control.receiverPaused,
-                receiver.control.receiverVolume,
-                receiver.renderer.id,
-                receiver.renderer.host,
-            )
+        get() {
+            val volumeSnapshots = volumeCoordinator.snapshots().associateBy { it.rendererId }
+            return receivers.map { receiver ->
+                val volume = volumeSnapshots[receiver.volumeKey]
+                val connected = receiver.connectionState == ReceiverConnectionState.CONNECTED
+                ReceiverControlState(
+                    name = receiver.renderer.name,
+                    paused = connected && receiver.isControlReady && receiver.control.receiverPaused,
+                    volume = volume?.confirmedVolume?.takeIf { connected },
+                    rendererId = receiver.renderer.id,
+                    rendererHost = receiver.renderer.host,
+                    connectionState = receiver.connectionState,
+                    pendingVolume = volume?.pendingVolume?.takeIf { connected },
+                    error = receiver.error ?: volume?.error,
+                )
+            }
         }
     override val failureMessage: String? get() = failure ?: capture.failureMessage
 
@@ -195,24 +217,59 @@ class MiPlayCastSession(
         receivers.forEach { it.receiverState = "继续请求已发送" }
     }
 
-    override suspend fun setReceiverVolume(volume: Int, receiverIndex: Int?) {
+    override suspend fun setReceiverVolume(volume: Int, rendererId: String?) {
+        require(volume in 0..100) { "MiPlay 音量必须在 0 到 100 之间" }
         check(receivers.isNotEmpty()) { "MiPlay 控制连接尚未就绪" }
-        val targets = receiverIndex?.let { index ->
-            listOf(receivers.getOrNull(index) ?: error("找不到第 ${index + 1} 台 MiPlay 音箱"))
-        } ?: receivers
-        coroutineScope {
-            targets.map { receiver ->
-                async(Dispatchers.IO) {
-                    receiver.control.setReceiverVolume(volume)
-                    receiver.receiverState = "音量 $volume"
-                }
-            }.awaitAll()
+        val dispatches = if (rendererId != null) {
+            val receiver = receivers.firstOrNull { it.renderer.id == rendererId }
+                ?: error("找不到目标 MiPlay 音箱：$rendererId")
+            check(receiver.connectionState == ReceiverConnectionState.CONNECTED) {
+                "目标 MiPlay 音箱尚未 CONNECTED"
+            }
+            volumeCoordinator.requestDevice(receiver.volumeKey, volume)
+        } else {
+            check(receivers.any { it.connectionState == ReceiverConnectionState.CONNECTED }) {
+                "没有已 CONNECTED 的 MiPlay 音箱"
+            }
+            volumeCoordinator.requestGroup(volume)
+        }
+        // requestGroup/requestDevice is synchronized, so every receiver observes the same
+        // pending snapshot before any of the independent socket commands starts.
+        onStateChanged()
+        supervisorScope {
+            dispatches.map { dispatch ->
+                launch(Dispatchers.IO) { executeVolumeDispatch(dispatch) }
+            }.joinAll()
+        }
+    }
+
+    private suspend fun executeVolumeDispatch(dispatch: ReceiverVolumeDispatch) {
+        val receiver = receivers.firstOrNull { it.volumeKey == dispatch.rendererId } ?: return
+        try {
+            check(receiver.connectionState == ReceiverConnectionState.CONNECTED) {
+                "目标 MiPlay 音箱已不再 CONNECTED"
+            }
+            receiver.control.setReceiverVolume(dispatch.volume)
+            val acknowledged = receiver.control.receiverVolume
+                ?: error("MiPlay 音量 ACK 未返回可确认数值")
+            receiver.receiverState = "音量 $acknowledged"
+            val next = volumeCoordinator.acknowledge(dispatch, acknowledged)
+            onStateChanged()
+            for (nextDispatch in next) executeVolumeDispatch(nextDispatch)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (throwable: Throwable) {
+            val message = throwable.message ?: throwable.javaClass.simpleName
+            receiver.receiverState = "音量失败：$message"
+            val next = volumeCoordinator.fail(dispatch, message)
+            onStateChanged()
+            for (nextDispatch in next) executeVolumeDispatch(nextDispatch)
         }
     }
 
     suspend fun addReceiver(renderer: DlnaRenderer) {
         check(!closed.get()) { "MiPlay session is closed" }
-        if (receivers.any { it.renderer.id == renderer.id }) return
+        if (receivers.any { it.renderer.matchesIdentity(renderer) }) return
         check(receivers.size < MAX_RECEIVERS) { "MiPlay 音箱数量超过协议组上限" }
         check(firstMedia.isCompleted) { "MiPlay 媒体时间线尚未开始，不能动态加入" }
         val route = receivers.firstOrNull()?.channelRoute
@@ -224,13 +281,16 @@ class MiPlayCastSession(
             route,
             timeOffsetProvider = { sharedTimeOffset.current() },
         )
-        phaseReport("正在加入第 ${receivers.size + 1} 台音箱：${renderer.name}")
+        receivers += receiver
+        onStateChanged()
+        phaseReport("正在加入第 ${receivers.size} 台音箱：${renderer.name}")
         try {
             receiver.start()
-            receivers += receiver
             phaseReport("${renderer.name} 已加入当前 MiPlay 会话")
         } catch (error: Throwable) {
+            receivers.remove(receiver)
             receiver.close()
+            onStateChanged()
             throw error
         }
     }
@@ -240,6 +300,8 @@ class MiPlayCastSession(
         check(receivers.size > 1) { "最后一台音箱应通过停止投送断开" }
         receivers.remove(receiver)
         receiver.close()
+        volumeCoordinator.unregister(receiver.volumeKey)
+        onStateChanged()
         phaseReport("${receiver.renderer.name} 已退出当前 MiPlay 会话")
     }
 
@@ -362,8 +424,18 @@ class MiPlayCastSession(
         val channelRoute: AudioChannelRoute,
         private val timeOffsetProvider: suspend () -> Long,
     ) : AutoCloseable {
+        val volumeKey: String = renderer.volumeKey()
+
+        init {
+            volumeCoordinator.register(volumeKey, renderer.host)
+        }
+
         lateinit var control: MiPlayControlConnection
             private set
+        val isControlReady: Boolean
+            get() = ::control.isInitialized
+        @Volatile var connectionState = ReceiverConnectionState.CONNECTING
+        @Volatile var error: String? = null
         lateinit var audioOutput: BufferedOutputStream
             private set
         @Volatile var receiverState = "等待音箱"
@@ -381,11 +453,12 @@ class MiPlayCastSession(
         private var mediaSenderJob: Job? = null
 
         suspend fun start() {
-            val target = java.net.InetAddress.getByName(renderer.host)
-            reportReceiver("连接 ${renderer.host}:8899")
-            control = MiPlayControlConnection(target, ::reportReceiver)
-            control.connectAndBootstrap()
-            control.preparePlayback()
+            try {
+                val target = java.net.InetAddress.getByName(renderer.host)
+                reportReceiver("连接 ${renderer.host}:8899")
+                control = MiPlayControlConnection(target, ::reportReceiver, ::notifyStateChanged)
+                control.connectAndBootstrap()
+                control.preparePlayback()
 
             val localAddress = control.localAddress
             val listener = ServerSocket(0, 3, localAddress).apply { soTimeout = 10_000 }
@@ -433,9 +506,18 @@ class MiPlayCastSession(
             withTimeout(10_000) { rtspReady.await() }
             control.startRuntime(
                 scope,
-                onReceiverState = { state -> receiverState = state },
+                onReceiverState = { state ->
+                    receiverState = state
+                    notifyStateChanged()
+                },
                 onFailure = { error ->
-                    if (!closed.get()) markFailure("${renderer.name} 运行期控制", error)
+                    if (!closed.get()) {
+                        connectionState = ReceiverConnectionState.ERROR
+                        this.error = error.message ?: error.javaClass.simpleName
+                        volumeCoordinator.setConnected(volumeKey, false)
+                        markFailure("${renderer.name} 运行期控制", error)
+                        notifyStateChanged()
+                    }
                 },
             )
             mediaSubscription = sharedMedia.register(channelRoute)
@@ -451,8 +533,18 @@ class MiPlayCastSession(
                             close()
                         }
                     }
+                }
+                receiverState = "媒体链路已就绪"
+                connectionState = ReceiverConnectionState.CONNECTED
+                volumeCoordinator.setConnected(volumeKey, true, control.receiverVolume)
+                onStateChanged()
+            } catch (throwable: Throwable) {
+                connectionState = ReceiverConnectionState.ERROR
+                error = throwable.message ?: throwable.javaClass.simpleName
+                volumeCoordinator.setConnected(volumeKey, false)
+                onStateChanged()
+                throw throwable
             }
-            receiverState = "媒体链路已就绪"
         }
 
         private fun accept(listener: ServerSocket, label: String): Socket = try {
@@ -463,7 +555,16 @@ class MiPlayCastSession(
 
         private fun reportReceiver(message: String) = phaseReport("${renderer.name}：$message")
 
+        private fun notifyStateChanged() {
+            if (isControlReady && connectionState == ReceiverConnectionState.CONNECTED) {
+                control.receiverVolume?.let { volumeCoordinator.observeConfirmed(volumeKey, it) }
+            }
+            this@MiPlayCastSession.onStateChanged()
+        }
+
         override fun close() {
+            connectionState = ReceiverConnectionState.DISCONNECTED
+            volumeCoordinator.setConnected(volumeKey, false)
             if (::control.isInitialized) runCatching { control.close() }
             runCatching { reverseListener?.close() }
             runCatching { timerSocket?.close() }
@@ -487,6 +588,13 @@ class MiPlayCastSession(
         const val MAX_RECEIVERS = 63
     }
 }
+
+private fun DlnaRenderer.matchesIdentity(other: DlnaRenderer): Boolean =
+    (id.isNotBlank() && id == other.id) ||
+        (host.isNotBlank() && host.equals(other.host, ignoreCase = true))
+
+private fun DlnaRenderer.volumeKey(): String =
+    id.takeIf(String::isNotBlank) ?: "host:${host.trim().lowercase()}"
 
 private class TimeOffsetBarrier(
     private val participantCount: Int,

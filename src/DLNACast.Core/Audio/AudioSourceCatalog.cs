@@ -17,10 +17,29 @@ public sealed class AudioSourceCatalog : IAudioSourceCatalog
     public IReadOnlyList<AudioSourceItem> GetOutputDevices()
     {
         using var enumerator = new MMDeviceEnumerator();
-        return [.. enumerator
-            .EnumerateAudioEndPoints(DataFlow.Render, DeviceState.Active)
-            .Select(device => new AudioSourceItem(device.ID, device.FriendlyName))
-            .OrderBy(device => device.DisplayName, StringComparer.CurrentCultureIgnoreCase)];
+        string? defaultEndpointId = null;
+        try
+        {
+            using var defaultDevice = enumerator.GetDefaultAudioEndpoint(DataFlow.Render, Role.Multimedia);
+            defaultEndpointId = defaultDevice.ID;
+        }
+        catch
+        {
+            // No default multimedia render endpoint is currently available.
+        }
+
+        var devices = new List<AudioSourceItem>();
+        foreach (var device in enumerator.EnumerateAudioEndPoints(DataFlow.Render, DeviceState.Active))
+        {
+            using (device)
+            {
+                devices.Add(new AudioSourceItem(device.ID, device.FriendlyName));
+            }
+        }
+
+        return [.. devices
+            .OrderByDescending(device => string.Equals(device.Id, defaultEndpointId, StringComparison.OrdinalIgnoreCase))
+            .ThenBy(device => device.DisplayName, StringComparer.CurrentCultureIgnoreCase)];
     }
 
     public IReadOnlyList<AudioSourceItem> GetCandidateProcesses()

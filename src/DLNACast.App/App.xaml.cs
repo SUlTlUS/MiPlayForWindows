@@ -1,10 +1,5 @@
 using DLNACast.App.ViewModels;
-using DLNACast.Core.Audio;
-using DLNACast.Core.Casting;
-using DLNACast.Core.Dlna;
-using DLNACast.Core.MiPlay;
-using DLNACast.Core.Storage;
-using DLNACast.Core.Streaming;
+using DLNACast.Core.Engine;
 using Microsoft.UI.Dispatching;
 using Microsoft.UI.Xaml;
 using WinRT.Interop;
@@ -18,8 +13,7 @@ public partial class App : Microsoft.UI.Xaml.Application
     private QuickSpeakerWindow? _quickSpeakerWindow;
     private MainViewModel? _viewModel;
     private MainWindow? _mainWindow;
-    private RendererDiscoveryService? _discovery;
-    private RendererController? _controller;
+    private ICastEngine? _engine;
 
     public bool IsExiting { get; private set; }
 
@@ -34,30 +28,11 @@ public partial class App : Microsoft.UI.Xaml.Application
     protected override void OnLaunched(LaunchActivatedEventArgs args)
     {
         StartupTrace.Write("OnLaunched: begin");
-        var settingsStore = new AppSettingsStore();
-        var logger = new AppLogger(settingsStore.BasePath);
-        var audioCatalog = new AudioSourceCatalog();
-        _discovery = new RendererDiscoveryService();
-        _controller = new RendererController();
-        var localOutputs = new SharedLocalOutputManager(new WindowsLocalOutputManager());
-        CastCoordinator CreateCoordinator() => new(
-            audioCatalog,
-            new RendererController(),
-            new LiveStreamServer(),
-            localOutputs);
-        MiPlaySystemAudioTransmitter CreateMiPlayTransmitter() => new(
-            new MiPlayLegacySystemAudioSessionRunner(audioCatalog));
+        _engine = CastEngineFactory.CreateDefault();
         _viewModel = new MainViewModel(
-            audioCatalog,
-            _discovery,
-            CreateCoordinator,
-            CreateMiPlayTransmitter,
-            localOutputs,
-            _controller,
-            settingsStore,
-            logger,
+            _engine,
             DispatcherQueue.GetForCurrentThread());
-        StartupTrace.Write("OnLaunched: services and view model created");
+        StartupTrace.Write("OnLaunched: headless engine and view model created");
 
         _mainWindow = new MainWindow(_viewModel, this);
         StartupTrace.Write("OnLaunched: main window created");
@@ -90,8 +65,7 @@ public partial class App : Microsoft.UI.Xaml.Application
         try
         {
             if (_viewModel is not null) await _viewModel.DisposeAsync();
-            if (_discovery is not null) await _discovery.DisposeAsync();
-            _controller?.Dispose();
+            if (_engine is not null) await _engine.DisposeAsync();
         }
         finally
         {

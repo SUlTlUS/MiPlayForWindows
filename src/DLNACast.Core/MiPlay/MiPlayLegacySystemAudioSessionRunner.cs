@@ -20,7 +20,7 @@ namespace DLNACast.Core.MiPlay;
 /// tablet's native addMirror/deleteMirror behavior instead of inventing an
 /// unsupported receiver command.
 /// </summary>
-public sealed class MiPlayLegacySystemAudioSessionRunner(IAudioSourceCatalog audioSources) :
+public sealed class MiPlayLegacySystemAudioSessionRunner :
     IMiPlaySystemAudioSessionRunner,
     IMiPlayReceiverVolumeController,
     IMiPlayAudioCaptureController,
@@ -33,7 +33,22 @@ public sealed class MiPlayLegacySystemAudioSessionRunner(IAudioSourceCatalog aud
     public const MiPlayLegacyStatusQueryOrder ValidatedStatusQueryOrder =
         MiPlayLegacyStatusQueryOrder.VolumeStateMediaInfo;
 
-    private readonly IAudioSourceCatalog audioSources = audioSources ?? throw new ArgumentNullException(nameof(audioSources));
+    private readonly IAudioSourceCatalog audioSources;
+    private readonly int controlPort;
+
+    public MiPlayLegacySystemAudioSessionRunner(IAudioSourceCatalog audioSources)
+        : this(audioSources, MiPlayProtocolConstants.DefaultControlPort)
+    {
+    }
+
+    internal MiPlayLegacySystemAudioSessionRunner(IAudioSourceCatalog audioSources, int controlPort)
+    {
+        this.audioSources = audioSources ?? throw new ArgumentNullException(nameof(audioSources));
+        this.controlPort = controlPort is > 0 and <= 65535
+            ? controlPort
+            : throw new ArgumentOutOfRangeException(nameof(controlPort));
+    }
+
     private readonly Lock volumeSync = new();
     private readonly Lock playbackSync = new();
     private readonly SemaphoreSlim captureGate = new(1, 1);
@@ -262,11 +277,11 @@ public sealed class MiPlayLegacySystemAudioSessionRunner(IAudioSourceCatalog aud
         await WaitForStartupPhaseAsync(
                 controlClient.ConnectAsync(
                         targetAddress,
-                        MiPlayProtocolConstants.DefaultControlPort,
+                        controlPort,
                         cancellationToken)
                     .AsTask(),
                 TimeSpan.FromSeconds(5),
-                "The MiPlay control connection to port 8899 was not established within five seconds.",
+                $"The MiPlay control connection to port {controlPort} was not established within five seconds.",
                 cancellationToken)
             .ConfigureAwait(false);
         await using var controlStream = controlClient.GetStream();
@@ -395,7 +410,6 @@ public sealed class MiPlayLegacySystemAudioSessionRunner(IAudioSourceCatalog aud
         await using var activeCaptureRegistration = localCapture is null
             ? null
             : new ActiveCaptureRegistration(this, localCapture, pcmBuffer);
-        await pcmBuffer.PrepareForPlaybackAsync(cancellationToken: cancellationToken).ConfigureAwait(false);
         // Shared groups own one encoder per channel route. No receiver owns the
         // encoder, so removing a native multiAudioSender-style member cannot
         // tear down the AAC source used by the remaining speakers.
@@ -407,14 +421,22 @@ public sealed class MiPlayLegacySystemAudioSessionRunner(IAudioSourceCatalog aud
             ? new MiPlayExplicitPlaybackGate()
             : null;
         await using var encoder = ownsEncoder
-            ? MiPlayFfmpegAacEncoder.Start(
+            ? MiPlayAacEncoderFactory.Start(
                 request.FfmpegPath,
-                MiPlayProtocolConstants.AacBitRate,
-                "aac_mf")
+                MiPlayProtocolConstants.AacBitRate)
             : null;
+        var useLowLatencyStartup = encoder is { IsLowLatencyInProcess: true };
+        var prebufferMilliseconds = useLowLatencyStartup
+            ? (int)Math.Ceiling(PcmFrameFormat.MiPlayAac.FrameDurationMilliseconds)
+            : PcmFrameBuffer.TargetBufferMilliseconds;
+        await pcmBuffer.PrepareForPlaybackAsync(
+                targetMilliseconds: prebufferMilliseconds,
+                cancellationToken: cancellationToken)
+            .ConfigureAwait(false);
         var encodedAccessUnits = encoder is null
             ? null
-            : new MiPlayOrderedAccessUnitBuffer();
+            : new MiPlayOrderedAccessUnitBuffer(
+                useLowLatencyStartup ? 4 : MiPlayOrderedAccessUnitBuffer.DefaultCapacity);
         var encoderInputPresentationTimes = encoder is null
             ? null
             : Channel.CreateUnbounded<MiPlayEncoderInputTiming>(new UnboundedChannelOptions
@@ -536,6 +558,19 @@ public sealed class MiPlayLegacySystemAudioSessionRunner(IAudioSourceCatalog aud
         else if (request.PairSynchronization is not null)
         {
             await request.PairSynchronization.SynchronizeOpenAsync(cancellationToken).ConfigureAwait(false);
+        }
+        if (useLowLatencyStartup && encodedAccessUnits is not null)
+        {
+            // Ensure 3-4 encoded AAC access units (~64-85 ms) are already queued
+            // before Open/TIME_OFFSET so the initial burst fills the receiver
+            // jitter buffer immediately instead of arriving late at TIME_OFFSET=0.
+            var warmDeadline = Stopwatch.GetTimestamp() + Stopwatch.Frequency;
+            while (encodedAccessUnits.BufferedCount < 3 &&
+                   Stopwatch.GetTimestamp() < warmDeadline &&
+                   !cancellationToken.IsCancellationRequested)
+            {
+                await Task.Delay(5, cancellationToken).ConfigureAwait(false);
+            }
         }
         var acceptControlTask = reverseListener.AcceptTcpClientAsync(cancellationToken).AsTask();
         var open = playback.PrepareOpen(new(

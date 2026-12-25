@@ -116,8 +116,13 @@ public sealed class MiPlaySharedAudioSession : IAsyncDisposable
         var routeEncoders = new Dictionary<AudioChannelRoute, MiPlaySharedRouteEncoder>();
         try
         {
+            var prebufferMilliseconds = MiPlayMediaFoundationAacEncoder.IsAvailable
+                ? (int)Math.Ceiling(PcmFrameFormat.MiPlayAac.FrameDurationMilliseconds)
+                : PcmFrameBuffer.TargetBufferMilliseconds;
             await capture.StartAsync(sourceBuffer, cancellationToken).ConfigureAwait(false);
-            await sourceBuffer.PrepareForPlaybackAsync(cancellationToken: cancellationToken)
+            await sourceBuffer.PrepareForPlaybackAsync(
+                    targetMilliseconds: prebufferMilliseconds,
+                    cancellationToken: cancellationToken)
                 .ConfigureAwait(false);
             foreach (var route in participantRoutes.Distinct())
             {

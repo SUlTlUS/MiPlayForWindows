@@ -84,7 +84,7 @@ class PcmWaveServer private constructor(
                 if (method == "HEAD") return
 
                 clientConnected.complete(Unit)
-                frames.trimToLatest()
+                frames.trimToLatest(DLNA_STARTUP_FRAMES)
                 output.write(PcmWaveHeader.createIndefinite())
                 while (!closed.get() && !client.isClosed) {
                     output.write(frames.readFrameOrSilence())
@@ -132,6 +132,8 @@ class PcmWaveServer private constructor(
     }
 
     companion object {
+        private const val DLNA_STARTUP_FRAMES = 2
+
         fun create(rendererHost: String, frames: PcmFrameBuffer): PcmWaveServer {
             val rendererAddress = InetAddress.getByName(rendererHost)
             val localAddress = DatagramSocket().use { socket ->

@@ -5,6 +5,7 @@ namespace DLNACast.Core.Audio;
 internal static class ProcessLoopbackInterop
 {
     public const uint AudioClientStreamFlagsLoopback = 0x0002_0000;
+    public const uint AudioClientStreamFlagsEventCallback = 0x0004_0000;
     private const ushort VariantTypeBlob = 65;
     private const string VirtualAudioDeviceProcessLoopback = "VAD\\Process_Loopback";
 

@@ -17,3 +17,7 @@ drivers/**/x64/
 drivers/**/RC[0-9A-Fa-f]*
 
 .playwright-cli/
+
+# Reverse-engineering scratch inputs and extracted SystemUI files.
+/$dest/
+/android/.tmp-systemui/

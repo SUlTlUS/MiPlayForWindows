@@ -153,6 +153,7 @@ public sealed class PcmFrameBuffer : IAsyncDisposable
                 Interlocked.Increment(ref _overruns);
             }
             _queue.Enqueue(frame);
+            _frameAvailable.TrySetResult();
         }
     }
 
@@ -278,14 +279,40 @@ public sealed class PcmFrameBuffer : IAsyncDisposable
             (int)Math.Ceiling(targetMilliseconds / FrameDurationMilliseconds),
             1,
             _capacityFrames);
-        var startedAt = Stopwatch.GetTimestamp();
-        var maximumWaitTicks = Stopwatch.Frequency * Math.Max(0, maximumWaitMilliseconds) / 1000;
+        var deadline = Stopwatch.GetTimestamp() +
+            Stopwatch.Frequency * Math.Max(0, maximumWaitMilliseconds) / 1000;
 
-        while (GetQueuedFrames() < targetFrames &&
-               Stopwatch.GetTimestamp() - startedAt < maximumWaitTicks &&
-               !IsCompleted())
+        while (true)
         {
-            await Task.Delay(2, cancellationToken).ConfigureAwait(false);
+            Task available;
+            lock (_queueGate)
+            {
+                if (_queue.Count >= targetFrames || _completed)
+                {
+                    break;
+                }
+                if (_frameAvailable.Task.IsCompleted)
+                {
+                    _frameAvailable = new(TaskCreationOptions.RunContinuationsAsynchronously);
+                }
+                available = _frameAvailable.Task;
+            }
+
+            var remainingTicks = deadline - Stopwatch.GetTimestamp();
+            if (remainingTicks <= 0)
+            {
+                break;
+            }
+
+            var remaining = TimeSpan.FromSeconds(remainingTicks / (double)Stopwatch.Frequency);
+            try
+            {
+                await available.WaitAsync(remaining, cancellationToken).ConfigureAwait(false);
+            }
+            catch (TimeoutException)
+            {
+                break;
+            }
         }
 
         Interlocked.Exchange(ref _nextReadTimestamp, 0);
@@ -356,7 +383,7 @@ public sealed class PcmFrameBuffer : IAsyncDisposable
             }
             else if (next > now)
             {
-                await Task.Delay(
+                await HighResolutionDelay.DelayAsync(
                     TimeSpan.FromSeconds((next - now) / (double)Stopwatch.Frequency),
                     cancellationToken).ConfigureAwait(false);
                 now = Stopwatch.GetTimestamp();

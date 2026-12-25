@@ -10,6 +10,7 @@ import android.content.pm.ServiceInfo
 import android.media.projection.MediaProjectionManager
 import android.os.Build
 import android.os.IBinder
+import android.os.Looper
 import android.os.PowerManager
 import android.util.Log
 import androidx.core.app.NotificationCompat
@@ -30,12 +31,18 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import java.util.UUID
 
 class CastService : Service() {
     private val scope = CoroutineScope(Job() + Dispatchers.Main.immediate)
     private var session: CastSession? = null
     private var castingJob: Job? = null
     private var castWakeLock: PowerManager.WakeLock? = null
+    private val sessionMutationMutex = Mutex()
+    private val playbackControlMutex = Mutex()
+    private var activeSessionId: String? = null
 
     override fun onCreate() {
         super.onCreate()
@@ -46,35 +53,38 @@ class CastService : Service() {
         when (intent?.action) {
             ACTION_START, ACTION_ROOT_START -> startCasting(intent)
             ACTION_STOP -> scope.launch { stopCasting(); stopSelf() }
-            ACTION_PAUSE -> controlSession { it.pauseReceiver() }
-            ACTION_RESUME -> controlSession { it.resumeReceiver() }
+            ACTION_PAUSE -> controlSession(intent.requestId()) { it.pauseReceiver() }
+            ACTION_RESUME -> controlSession(intent.requestId()) { it.resumeReceiver() }
             ACTION_SET_VOLUME -> {
                 val volume = intent.getIntExtra(EXTRA_VOLUME, -1)
-                val receiverIndex = intent.getIntExtra(EXTRA_RECEIVER_INDEX, NO_RECEIVER_INDEX)
-                    .takeUnless { it == NO_RECEIVER_INDEX }
-                if (volume in 0..100) controlSession { it.setReceiverVolume(volume, receiverIndex) }
+                val rendererId = intent.getStringExtra(EXTRA_RENDERER_ID)
+                if (volume in 0..100) {
+                    controlVolume(intent.requestId(), volume, rendererId)
+                }
             }
             ACTION_SET_CAPTURE_UID -> {
                 val uid = intent.getIntExtra(EXTRA_CAPTURE_UID, NO_CAPTURE_UID)
                     .takeUnless { it == NO_CAPTURE_UID }
-                controlSession { it.setCaptureUid(uid) }
+                controlSession(intent.requestId()) { it.setCaptureUid(uid) }
             }
             ACTION_ADD_RENDERER -> {
                 val renderer = intent.singleRendererOrNull() ?: return START_NOT_STICKY
-                controlMiPlaySession { it.addReceiver(renderer) }
+                controlMiPlaySession(intent.requestId()) { it.addReceiver(renderer) }
             }
             ACTION_REMOVE_RENDERER -> {
                 val rendererId = intent.getStringExtra(EXTRA_SINGLE_RENDERER_ID) ?: return START_NOT_STICKY
-                controlMiPlaySession { it.removeReceiver(rendererId) }
+                controlMiPlaySession(intent.requestId()) { it.removeReceiver(rendererId) }
             }
         }
         return START_NOT_STICKY
     }
 
     private fun startCasting(intent: Intent) {
-        val renderers = intent.renderers()
-        val renderer = renderers.firstOrNull()
         val protocol = intent.protocolOrDefault()
+        val renderers = intent.renderers().let { loaded ->
+            if (protocol == CastProtocol.MIPLAY) loaded.deduplicatedRenderers() else loaded
+        }
+        val renderer = renderers.firstOrNull()
         val rootCapture = intent.getBooleanExtra(EXTRA_ROOT_CAPTURE, false)
         val projectionData = intent.projectionDataOrNull()
         val captureUid = intent.getIntExtra(EXTRA_CAPTURE_UID, NO_CAPTURE_UID).takeUnless { it == NO_CAPTURE_UID }
@@ -91,6 +101,10 @@ class CastService : Service() {
             return
         }
 
+        val sessionId = UUID.randomUUID().toString()
+        activeSessionId = sessionId
+        castingJob?.cancel()
+
         ServiceCompat.startForeground(
             this,
             NOTIFICATION_ID,
@@ -102,10 +116,13 @@ class CastService : Service() {
             },
         )
         acquireCastWakeLock()
-        CastStateStore.update(
-            CastStatus.Preparing(if (rootCapture) "正在启动 Root 系统内录…" else "正在准备系统音频捕获…"),
+        CastStateStore.beginSession(
+            sessionId,
+            CastStatus.Preparing(
+                if (rootCapture) "正在启动 Root 系统内录…" else "正在准备系统音频捕获…",
+                renderers.map { it.toConnectingControl() },
+            ),
         )
-        castingJob?.cancel()
         castingJob = scope.launch {
             var candidate: CastSession? = null
             try {
@@ -120,7 +137,11 @@ class CastService : Service() {
                 candidate = withContext(Dispatchers.IO) {
                     val projectionStopped: () -> Unit = {
                         scope.launch {
-                            CastStateStore.update(CastStatus.Error("系统已结束音频捕获授权"))
+                            if (activeSessionId != sessionId) return@launch
+                            CastStateStore.updateForSession(
+                                sessionId,
+                                CastStatus.Error("系统已结束音频捕获授权"),
+                            )
                             stopCasting(resetStatus = false)
                             stopSelf()
                         }
@@ -137,21 +158,38 @@ class CastService : Service() {
                             rootCapture,
                         )
                         CastProtocol.MIPLAY -> MiPlayCastSession(
-                            applicationContext,
-                            renderers,
-                            projection,
-                            projectionStopped,
-                            captureUid,
-                            channelRoutes,
-                            playbackDelayMicroseconds,
-                            rootCapture,
-                        ) { phase ->
-                            scope.launch {
-                                CastStateStore.update(CastStatus.Preparing(phase))
-                                updateNotification(phase)
-                            }
-                            Unit
-                        }
+                            context = applicationContext,
+                            sessionId = sessionId,
+                            renderers = renderers,
+                            projection = projection,
+                            onProjectionStopped = projectionStopped,
+                            matchingUid = captureUid,
+                            channelRoutes = channelRoutes,
+                            playbackDelayMicroseconds = playbackDelayMicroseconds,
+                            rootCapture = rootCapture,
+                            report = { phase ->
+                                scope.launch {
+                                    if (activeSessionId != sessionId) return@launch
+                                    val current = CastStateStore.status.value
+                                    if (current is CastStatus.Error) return@launch
+                                    if (current is CastStatus.Streaming) {
+                                        candidate?.let { publishSessionState(sessionId, it, phase) }
+                                    } else {
+                                        CastStateStore.updateForSession(
+                                            sessionId,
+                                            CastStatus.Preparing(phase, candidate?.receiverControls.orEmpty()),
+                                        )
+                                    }
+                                    updateNotification(phase)
+                                }
+                            },
+                             onStateChanged = {
+                                 scope.launch {
+                                     if (activeSessionId != sessionId || session !== candidate) return@launch
+                                     candidate?.let { publishSessionState(sessionId, it) }
+                                 }
+                             },
+                        )
                     }
                 }
                 val newSession = candidate
@@ -159,20 +197,20 @@ class CastService : Service() {
                 session = newSession
                 val rendererNames = renderers.joinToString { it.name }
                 updateNotification("正在投送到 $rendererNames")
+                publishSessionState(sessionId, newSession)
+                var lastFailure: String? = null
                 while (isActive && session === newSession) {
-                    newSession.failureMessage?.let { error(it) }
+                    val failure = newSession.failureMessage
+                    if (failure != null && failure != lastFailure) {
+                        lastFailure = failure
+                        publishSessionState(
+                            sessionId,
+                            newSession,
+                            detail = "${newSession.streamDetail} · $failure",
+                            operationError = failure,
+                        )
+                    }
                     Log.i(LOG_TAG, newSession.streamDetail)
-                    CastStateStore.update(
-                        CastStatus.Streaming(
-                            rendererNames,
-                            newSession.streamDetail,
-                            newSession.supportsPlaybackControl,
-                            newSession.receiverPaused,
-                            newSession.receiverVolume,
-                            newSession.receiverControls,
-                            newSession.supportsCaptureSwitch,
-                        ),
-                    )
                     if (newSession.supportsPlaybackControl) {
                         updateNotification(
                             "正在投送到 $rendererNames · ${if (newSession.receiverPaused) "已暂停" else "播放中"}",
@@ -189,7 +227,14 @@ class CastService : Service() {
                 Log.e(LOG_TAG, "Cast startup failed", exception)
                 withContext(Dispatchers.IO) { candidate?.close() }
                 session = null
-                CastStateStore.update(CastStatus.Error(exception.message ?: exception.javaClass.simpleName))
+                if (activeSessionId == sessionId) activeSessionId = null
+                CastStateStore.finishSession(
+                    sessionId,
+                    CastStatus.Error(
+                        exception.message ?: exception.javaClass.simpleName,
+                        candidate?.receiverControls.orEmpty(),
+                    ),
+                )
                 ServiceCompat.stopForeground(this@CastService, ServiceCompat.STOP_FOREGROUND_REMOVE)
                 releaseCastWakeLock()
                 stopSelf()
@@ -197,31 +242,174 @@ class CastService : Service() {
         }
     }
 
-    private fun controlSession(operation: suspend (CastSession) -> Unit) {
+    private fun controlSession(requestId: String, operation: suspend (CastSession) -> Unit) {
+        controlWithMutex(
+            requestId = requestId,
+            mutex = playbackControlMutex,
+            operation = operation,
+            failureFallback = "MiPlay 控制失败",
+        )
+    }
+
+    private fun controlWithMutex(
+        requestId: String,
+        mutex: Mutex,
+        operation: suspend (CastSession) -> Unit,
+        failureFallback: String,
+    ) {
         scope.launch {
-            val active = session
-            if (active == null) {
-                CastStateStore.update(CastStatus.Error("当前没有正在运行的投送会话"))
-                return@launch
+            val capturedSessionId = activeSessionId ?: return@launch
+            val active = session ?: return@launch
+            mutex.withLock {
+                if (!isCurrentSession(capturedSessionId, active)) return@withLock
+                runCatching { withContext(Dispatchers.IO) { operation(active) } }
+                    .onSuccess {
+                        if (isCurrentSession(capturedSessionId, active)) {
+                            publishSessionState(capturedSessionId, active, requestId = requestId)
+                        }
+                    }
+                    .onFailure {
+                        if (isCurrentSession(capturedSessionId, active)) {
+                            publishOperationFailure(
+                                capturedSessionId,
+                                active,
+                                it.message ?: failureFallback,
+                                requestId,
+                            )
+                        }
+                    }
             }
-            runCatching { withContext(Dispatchers.IO) { operation(active) } }
-                .onFailure { CastStateStore.update(CastStatus.Error(it.message ?: "MiPlay 控制失败")) }
         }
     }
 
-    private fun controlMiPlaySession(operation: suspend (MiPlayCastSession) -> Unit) {
+    private fun controlMiPlaySession(requestId: String, operation: suspend (MiPlayCastSession) -> Unit) {
         scope.launch {
-            val active = session as? MiPlayCastSession
-            if (active == null) {
-                CastStateStore.update(CastStatus.Error("当前没有正在运行的 MiPlay 会话"))
-                return@launch
+            val capturedSessionId = activeSessionId ?: return@launch
+            val active = session as? MiPlayCastSession ?: return@launch
+            sessionMutationMutex.withLock {
+                if (!isCurrentSession(capturedSessionId, active)) return@withLock
+                runCatching { withContext(Dispatchers.IO) { operation(active) } }
+                    .onSuccess {
+                        if (isCurrentSession(capturedSessionId, active)) {
+                            publishSessionState(capturedSessionId, active, requestId = requestId)
+                        }
+                    }
+                    .onFailure {
+                        if (isCurrentSession(capturedSessionId, active)) {
+                            publishOperationFailure(
+                                capturedSessionId,
+                                active,
+                                it.message ?: "MiPlay 设备切换失败",
+                                requestId,
+                            )
+                        }
+                    }
             }
-            runCatching { withContext(Dispatchers.IO) { operation(active) } }
-                .onFailure { CastStateStore.update(CastStatus.Error(it.message ?: "MiPlay 设备切换失败")) }
         }
+    }
+
+    private fun controlVolume(requestId: String, volume: Int, rendererId: String?) {
+        scope.launch {
+            val capturedSessionId = activeSessionId ?: return@launch
+            val active = session ?: return@launch
+            // Volume must not wait behind a slow dynamic add/remove handshake.
+            if (!isCurrentSession(capturedSessionId, active)) return@launch
+            runCatching {
+                if (active is com.suitius.dlnacast.miplay.MiPlayCastSession) {
+                    // MiPlay enqueues on Main so a burst of UI requests keeps receipt order;
+                    // its per-receiver ACK workers do the socket IO on Dispatchers.IO.
+                    active.setReceiverVolume(volume, rendererId)
+                } else {
+                    withContext(Dispatchers.IO) { active.setReceiverVolume(volume, rendererId) }
+                }
+            }.onSuccess {
+                if (isCurrentSession(capturedSessionId, active)) {
+                    publishSessionState(capturedSessionId, active, requestId = requestId)
+                }
+            }.onFailure {
+                if (isCurrentSession(capturedSessionId, active)) {
+                    publishOperationFailure(
+                        capturedSessionId,
+                        active,
+                        it.message ?: "MiPlay 音量控制失败",
+                        requestId,
+                    )
+                }
+            }
+        }
+    }
+
+    private fun isCurrentSession(sessionId: String, active: CastSession): Boolean =
+        activeSessionId == sessionId && session === active
+
+    private fun publishSessionState(
+        sessionId: String?,
+        active: CastSession,
+        detail: String = active.streamDetail,
+        operationError: String? = null,
+        requestId: String? = null,
+    ) {
+        if (Looper.myLooper() != Looper.getMainLooper()) {
+            scope.launch {
+                publishSessionState(sessionId, active, detail, operationError, requestId)
+            }
+            return
+        }
+        if (sessionId == null || activeSessionId != sessionId) return
+        if (session != null && session !== active) return
+        val controls = active.receiverControls
+        val connectedControls = controls.filter {
+            it.connectionState == ReceiverConnectionState.CONNECTED
+        }
+        // Build all published fields from this one control snapshot. MiPlay ACK and
+        // NOTIFY callbacks can arrive between property getters; re-reading the session
+        // would otherwise publish a mixed revision to App and SystemUI.
+        val receiverPaused = if (controls.isEmpty()) {
+            active.receiverPaused
+        } else {
+            connectedControls.isNotEmpty() && connectedControls.all { it.paused }
+        }
+        val receiverVolume = if (controls.isEmpty()) {
+            active.receiverVolume
+        } else {
+            connectedControls.mapNotNull { it.volume }.maxOrNull()
+        }
+        CastStateStore.updateForSession(
+            sessionId,
+            CastStatus.Streaming(
+                rendererName = controls.joinToString { it.name }.ifEmpty { "MiPlay" },
+                detail = detail,
+                supportsPlaybackControl = active.supportsPlaybackControl,
+                receiverPaused = receiverPaused,
+                receiverVolume = receiverVolume,
+                receiverControls = controls,
+                supportsCaptureSwitch = active.supportsCaptureSwitch,
+                operationError = operationError,
+                lastRequestId = requestId
+                    ?: (CastStateStore.status.value as? CastStatus.Streaming)?.lastRequestId,
+            ),
+        )
+    }
+
+    private fun publishOperationFailure(
+        sessionId: String,
+        active: CastSession,
+        message: String,
+        requestId: String,
+    ) {
+        Log.w(LOG_TAG, "request $requestId failed: $message")
+        publishSessionState(
+            sessionId,
+            active,
+            detail = "${active.streamDetail} · $message",
+            operationError = message,
+            requestId = requestId,
+        )
     }
 
     private suspend fun stopCasting(resetStatus: Boolean = true) {
+        val sessionId = activeSessionId
+        activeSessionId = null
         val job = castingJob
         castingJob = null
         job?.cancelAndJoin()
@@ -230,7 +418,8 @@ class CastService : Service() {
         withContext(Dispatchers.IO) { active?.close() }
         ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
         releaseCastWakeLock()
-        if (resetStatus) CastStateStore.update(CastStatus.Idle)
+        if (resetStatus && sessionId != null) CastStateStore.finishSession(sessionId)
+        else if (resetStatus) CastStateStore.update(CastStatus.Idle())
     }
 
     private fun acquireCastWakeLock() {
@@ -298,9 +487,12 @@ class CastService : Service() {
 
     override fun onDestroy() {
         val active = session
+        val sessionId = activeSessionId
         session = null
+        activeSessionId = null
         scope.cancel()
         if (active != null) CoroutineScope(Dispatchers.IO).launch { active.close() }
+        if (sessionId != null) CastStateStore.finishSession(sessionId)
         releaseCastWakeLock()
         super.onDestroy()
     }
@@ -349,7 +541,7 @@ class CastService : Service() {
         private const val ACTION_ADD_RENDERER = "com.suitius.dlnacast.action.ADD_RENDERER"
         private const val ACTION_REMOVE_RENDERER = "com.suitius.dlnacast.action.REMOVE_RENDERER"
         private const val EXTRA_VOLUME = "receiver_volume"
-        private const val EXTRA_RECEIVER_INDEX = "receiver_index"
+        const val EXTRA_REQUEST_ID = "request_id"
         private const val EXTRA_CAPTURE_UID = "capture_uid"
         private const val EXTRA_CHANNEL_ROUTE = "channel_route"
         private const val EXTRA_PLAYBACK_DELAY_MICROSECONDS = "playback_delay_microseconds"
@@ -458,12 +650,18 @@ class CastService : Service() {
 
         fun resumeIntent(context: Context) = Intent(context, CastService::class.java).apply { action = ACTION_RESUME }
 
-        fun setVolumeIntent(context: Context, volume: Int, receiverIndex: Int? = null) =
+        fun setVolumeIntent(
+            context: Context,
+            volume: Int,
+            rendererId: String? = null,
+            requestId: String = UUID.randomUUID().toString(),
+        ) =
             Intent(context, CastService::class.java).apply {
-            action = ACTION_SET_VOLUME
-            putExtra(EXTRA_VOLUME, volume.coerceIn(0, 100))
-            receiverIndex?.let { putExtra(EXTRA_RECEIVER_INDEX, it) }
-        }
+                action = ACTION_SET_VOLUME
+                putExtra(EXTRA_VOLUME, volume.coerceIn(0, 100))
+                rendererId?.takeIf(String::isNotBlank)?.let { putExtra(EXTRA_RENDERER_ID, it) }
+                putExtra(EXTRA_REQUEST_ID, requestId)
+            }
 
         fun setCaptureUidIntent(context: Context, captureUid: Int?) =
             Intent(context, CastService::class.java).apply {
@@ -471,18 +669,28 @@ class CastService : Service() {
                 putExtra(EXTRA_CAPTURE_UID, captureUid ?: NO_CAPTURE_UID)
             }
 
-        fun addRendererIntent(context: Context, renderer: DlnaRenderer) =
+        fun addRendererIntent(
+            context: Context,
+            renderer: DlnaRenderer,
+            requestId: String = UUID.randomUUID().toString(),
+        ) =
             Intent(context, CastService::class.java).apply {
                 action = ACTION_ADD_RENDERER
                 putExtra(EXTRA_SINGLE_RENDERER_ID, renderer.id)
                 putExtra(EXTRA_SINGLE_RENDERER_NAME, renderer.name)
                 putExtra(EXTRA_SINGLE_RENDERER_HOST, renderer.host)
+                putExtra(EXTRA_REQUEST_ID, requestId)
             }
 
-        fun removeRendererIntent(context: Context, rendererId: String) =
+        fun removeRendererIntent(
+            context: Context,
+            rendererId: String,
+            requestId: String = UUID.randomUUID().toString(),
+        ) =
             Intent(context, CastService::class.java).apply {
                 action = ACTION_REMOVE_RENDERER
                 putExtra(EXTRA_SINGLE_RENDERER_ID, rendererId)
+                putExtra(EXTRA_REQUEST_ID, requestId)
             }
     }
 
@@ -498,6 +706,9 @@ class CastService : Service() {
             ?: List(rendererCount) { AudioChannelRoute.Stereo }
     }
 
+    private fun Intent.requestId(): String =
+        getStringExtra(EXTRA_REQUEST_ID)?.takeIf(String::isNotBlank) ?: UUID.randomUUID().toString()
+
     private fun Intent.singleRendererOrNull(): DlnaRenderer? {
         val id = getStringExtra(EXTRA_SINGLE_RENDERER_ID) ?: return null
         val name = getStringExtra(EXTRA_SINGLE_RENDERER_NAME) ?: return null
@@ -505,3 +716,25 @@ class CastService : Service() {
         return DlnaRenderer(id, name, "miplay://$host", host, "", null, null)
     }
 }
+
+private fun List<DlnaRenderer>.deduplicatedRenderers(): List<DlnaRenderer> {
+    val result = ArrayList<DlnaRenderer>(size)
+    for (renderer in this) {
+        if (result.none { existing ->
+                (renderer.id.isNotBlank() && renderer.id == existing.id) ||
+                    (renderer.host.isNotBlank() && renderer.host.equals(existing.host, ignoreCase = true))
+            }) {
+            result += renderer
+        }
+    }
+    return result
+}
+
+private fun DlnaRenderer.toConnectingControl() = ReceiverControlState(
+    name = name,
+    paused = false,
+    volume = null,
+    rendererId = id,
+    rendererHost = host,
+    connectionState = ReceiverConnectionState.CONNECTING,
+)

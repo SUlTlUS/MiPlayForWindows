@@ -10,9 +10,9 @@ namespace DLNACast.Core.MiPlay;
 /// </summary>
 internal sealed class MiPlaySharedRouteEncoder : IAsyncDisposable
 {
-    private readonly MiPlayFfmpegAacEncoder encoder;
-    private readonly MiPlayOrderedAccessUnitBuffer accessUnits = new();
-    private readonly MiPlayEncoderInputWindow inputWindow = new();
+    private readonly IMiPlayAacEncoder encoder;
+    private readonly MiPlayOrderedAccessUnitBuffer accessUnits;
+    private readonly MiPlayEncoderInputWindow inputWindow;
     private readonly Channel<MiPlayEncoderInputTiming> inputTimings =
         Channel.CreateUnbounded<MiPlayEncoderInputTiming>(new UnboundedChannelOptions
         {
@@ -36,10 +36,14 @@ internal sealed class MiPlaySharedRouteEncoder : IAsyncDisposable
             PcmFrameFormat.MiPlayAac,
             maximumMilliseconds: PcmFrameBuffer.MaximumBufferMilliseconds,
             preserveFrameSequence: true);
-        encoder = MiPlayFfmpegAacEncoder.Start(
+        encoder = MiPlayAacEncoderFactory.Start(
             ffmpegPath,
-            MiPlayProtocolConstants.AacBitRate,
-            "aac_mf");
+            MiPlayProtocolConstants.AacBitRate);
+        var queueCapacity = encoder.IsLowLatencyInProcess
+            ? 4
+            : MiPlayEncoderInputWindow.DefaultCapacity;
+        accessUnits = new MiPlayOrderedAccessUnitBuffer(queueCapacity);
+        inputWindow = new MiPlayEncoderInputWindow(queueCapacity);
         lifetime = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         writerTask = Task.Run(() => RunWriterAsync(lifetime.Token), lifetime.Token);
         readerTask = Task.Run(() => RunReaderAsync(lifetime.Token), lifetime.Token);

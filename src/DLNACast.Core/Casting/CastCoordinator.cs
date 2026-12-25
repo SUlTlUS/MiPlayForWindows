@@ -18,8 +18,10 @@ public sealed class CastCoordinator(
     private readonly ILiveStreamServer _streamServer = streamServer;
     private readonly ILocalOutputManager _localOutputs = localOutputs;
     private readonly SemaphoreSlim _gate = new(1, 1);
+    private readonly Lock _stateGate = new();
     private CancellationTokenSource? _lifetime;
     private SwitchableAudioCaptureSource? _capture;
+    private EventHandler<Exception>? _captureFailedHandler;
     private ILocalOutputLease? _localOutputLease;
     private PcmFrameBuffer? _frames;
     private LiveStreamSession? _streamSession;
@@ -28,15 +30,33 @@ public sealed class CastCoordinator(
     private StreamProfile? _profile;
     private CaptureSelection? _selection;
     private bool _muteLocalOutput;
+    private long _sessionGeneration;
     private CastDiagnostics _diagnostics = new(
         CastSessionState.Idle,
         Message: SystemLanguage.Select("空闲", "Idle"));
 
-    public CastDiagnostics Diagnostics => _diagnostics;
-    public bool IsCasting => _diagnostics.State is CastSessionState.Preparing
-        or CastSessionState.Connecting
-        or CastSessionState.Streaming
-        or CastSessionState.Recovering;
+    public CastDiagnostics Diagnostics
+    {
+        get
+        {
+            lock (_stateGate) return _diagnostics;
+        }
+    }
+
+    public bool IsCasting
+    {
+        get
+        {
+            lock (_stateGate)
+            {
+                return _diagnostics.State is CastSessionState.Preparing
+                    or CastSessionState.Connecting
+                    or CastSessionState.Streaming
+                    or CastSessionState.Recovering;
+            }
+        }
+    }
+
     public event EventHandler<CastDiagnostics>? DiagnosticsChanged;
 
     public async Task StartAsync(
@@ -65,9 +85,10 @@ public sealed class CastCoordinator(
     {
         await _gate.WaitAsync(cancellationToken).ConfigureAwait(false);
         var ownsNewSession = false;
+        long generation = 0;
         try
         {
-            if (IsCasting)
+            if (IsCasting || Diagnostics.State == CastSessionState.Stopping)
             {
                 throw new InvalidOperationException(SystemLanguage.Select(
                     "已有投送会话正在运行。",
@@ -75,6 +96,7 @@ public sealed class CastCoordinator(
             }
 
             ownsNewSession = true;
+            generation = Interlocked.Increment(ref _sessionGeneration);
             _muteLocalOutput = muteLocalOutput;
             _selection = selection;
             _lifetime = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
@@ -86,25 +108,33 @@ public sealed class CastCoordinator(
                     .RouteForCastAsync(selection, _lifetime.Token)
                     .ConfigureAwait(false);
                 captureSelection = _localOutputLease.CaptureSelection;
-                Update(CastSessionState.Preparing, null, SystemLanguage.Select(
-                    "音频已切换到 DLNA Cast 虚拟扬声器，正在启动捕获…",
-                    "Audio is routed to the DLNA Cast virtual speaker. Starting capture…"));
+                TryUpdate(generation, CastSessionState.Preparing, null, !Equals(captureSelection, selection)
+                    ? SystemLanguage.Select(
+                        "音频已切换到 DLNA Cast 虚拟扬声器，正在启动捕获…",
+                        "Audio is routed to the DLNA Cast virtual speaker. Starting capture…")
+                    : selection is CaptureSelection.Process
+                        ? SystemLanguage.Select(
+                            "应用音频已切换到 DLNA Cast 虚拟扬声器，正在启动捕获…",
+                            "App audio is routed to the DLNA Cast virtual speaker. Starting capture…")
+                        : SystemLanguage.Select(
+                            "本机输出已静音，正在启动捕获…",
+                            "Local output is muted. Starting capture…"));
             }
 
             _frames = new PcmFrameBuffer(channelRoute);
             _capture = new SwitchableAudioCaptureSource(_audioSources, captureSelection);
-            _capture.CaptureFailed += OnCaptureFailed;
-            Update(CastSessionState.Preparing, null, SystemLanguage.Select(
+            _captureFailedHandler = (_, ex) => OnCaptureFailed(generation, ex);
+            _capture.CaptureFailed += _captureFailedHandler;
+            TryUpdate(generation, CastSessionState.Preparing, null, SystemLanguage.Select(
                 "正在启动音频捕获…",
                 "Starting audio capture…"));
             await _capture.StartAsync(_frames, _lifetime.Token).ConfigureAwait(false);
             if (!muteLocalOutput)
             {
-                Update(CastSessionState.Preparing, null, SystemLanguage.Select(
+                TryUpdate(generation, CastSessionState.Preparing, null, SystemLanguage.Select(
                     "本机声音保持播放，正在准备直播…",
                     "PC audio remains on. Preparing the live stream…"));
             }
-            await Task.Delay(PcmFrameBuffer.FrameMilliseconds, _lifetime.Token).ConfigureAwait(false);
 
             var profiles = ProtocolInfoMatcher.SelectProfiles(renderer.SinkProtocolInfo, allowMp3Fallback);
             Exception? lastFailure = null;
@@ -112,8 +142,8 @@ public sealed class CastCoordinator(
             {
                 try
                 {
-                    await StartProfileAsync(profile, _lifetime.Token).ConfigureAwait(false);
-                    _monitorTask = MonitorAsync(_lifetime.Token);
+                    await StartProfileAsync(generation, profile, _lifetime.Token).ConfigureAwait(false);
+                    _monitorTask = MonitorAsync(generation, _lifetime.Token);
                     return;
                 }
                 catch (Exception ex) when (profile == StreamProfile.PcmWave && allowMp3Fallback &&
@@ -121,7 +151,7 @@ public sealed class CastCoordinator(
                 {
                     lastFailure = ex;
                     await DisposeStreamSessionAsync().ConfigureAwait(false);
-                    Update(CastSessionState.Recovering, StreamProfile.Mp3Cbr320, SystemLanguage.Select(
+                    TryUpdate(generation, CastSessionState.Recovering, StreamProfile.Mp3Cbr320, SystemLanguage.Select(
                         "PCM 未建立播放，正在回退到 MP3…",
                         "PCM playback did not start. Falling back to MP3…"), ex.Message);
                 }
@@ -133,7 +163,7 @@ public sealed class CastCoordinator(
         }
         catch (Exception ex) when (ownsNewSession)
         {
-            Update(CastSessionState.Error, _profile, SystemLanguage.Select(
+            TryUpdate(generation, CastSessionState.Error, _profile, SystemLanguage.Select(
                 "投送启动失败",
                 "Failed to start casting"), ex.Message);
             await CleanupCoreAsync(sendStop: true).ConfigureAwait(false);
@@ -145,10 +175,10 @@ public sealed class CastCoordinator(
         }
     }
 
-    private async Task StartProfileAsync(StreamProfile profile, CancellationToken cancellationToken)
+    private async Task StartProfileAsync(long generation, StreamProfile profile, CancellationToken cancellationToken)
     {
         _profile = profile;
-        Update(CastSessionState.Connecting, profile, profile == StreamProfile.PcmWave
+        TryUpdate(generation, CastSessionState.Connecting, profile, profile == StreamProfile.PcmWave
             ? SystemLanguage.Select("正在连接 PCM/WAV 直播…", "Connecting the PCM/WAV live stream…")
             : SystemLanguage.Select("正在连接 320 kbps MP3 直播…", "Connecting the 320 kbps MP3 live stream…"));
         _streamSession = await _streamServer.StartSessionAsync(
@@ -169,7 +199,7 @@ public sealed class CastCoordinator(
         var localOutput = _muteLocalOutput
             ? SystemLanguage.Select("本机已静音", "PC muted")
             : SystemLanguage.Select("本机保持播放", "PC audio on");
-        Update(CastSessionState.Streaming, profile, profile == StreamProfile.PcmWave
+        TryUpdate(generation, CastSessionState.Streaming, profile, profile == StreamProfile.PcmWave
             ? SystemLanguage.Select(
                 $"正在以低延迟 PCM/WAV 投送（{localOutput}）",
                 $"Casting low-latency PCM/WAV ({localOutput})")
@@ -178,35 +208,43 @@ public sealed class CastCoordinator(
                 $"Casting compatible MP3 ({localOutput})"));
     }
 
-    private async Task MonitorAsync(CancellationToken cancellationToken)
+    private async Task MonitorAsync(long generation, CancellationToken cancellationToken)
     {
         var consecutiveFailures = 0;
         try
         {
-            while (!cancellationToken.IsCancellationRequested)
+            while (!cancellationToken.IsCancellationRequested &&
+                   Volatile.Read(ref _sessionGeneration) == generation)
             {
                 await Task.Delay(TimeSpan.FromSeconds(2), cancellationToken).ConfigureAwait(false);
+                if (Volatile.Read(ref _sessionGeneration) != generation)
+                {
+                    return;
+                }
+
                 try
                 {
-                    var status = await _controller.GetTransportStatusAsync(_renderer!, cancellationToken).ConfigureAwait(false);
+                    var renderer = _renderer;
+                    if (renderer is null) return;
+                    var status = await _controller.GetTransportStatusAsync(renderer, cancellationToken).ConfigureAwait(false);
                     consecutiveFailures = 0;
                     if (string.Equals(status.State, "STOPPED", StringComparison.OrdinalIgnoreCase))
                     {
-                        await RecoverAsync(SystemLanguage.Select(
+                        await RecoverAsync(generation, SystemLanguage.Select(
                             "音箱意外停止播放",
                             "The speaker stopped playback unexpectedly"), cancellationToken).ConfigureAwait(false);
                     }
                     else if (_streamSession is { EarlyDisconnects: >= 2 } && _profile == StreamProfile.PcmWave)
                     {
-                        Update(CastSessionState.Recovering, _profile, SystemLanguage.Select(
+                        TryUpdate(generation, CastSessionState.Recovering, _profile, SystemLanguage.Select(
                             "PCM 连接连续中断，正在切换 MP3…",
                             "The PCM connection keeps dropping. Switching to MP3…"));
                         await DisposeStreamSessionAsync().ConfigureAwait(false);
-                        await StartProfileAsync(StreamProfile.Mp3Cbr320, cancellationToken).ConfigureAwait(false);
+                        await StartProfileAsync(generation, StreamProfile.Mp3Cbr320, cancellationToken).ConfigureAwait(false);
                     }
                     else
                     {
-                        RefreshBufferDiagnostics();
+                        RefreshBufferDiagnostics(generation);
                     }
                 }
                 catch (Exception ex) when (ex is HttpRequestException or IOException or UpnpException or TimeoutException)
@@ -214,7 +252,7 @@ public sealed class CastCoordinator(
                     consecutiveFailures++;
                     if (consecutiveFailures >= 3)
                     {
-                        await RecoverAsync(SystemLanguage.Select(
+                        await RecoverAsync(generation, SystemLanguage.Select(
                             "与音箱的连接中断",
                             "The speaker connection was interrupted"), cancellationToken).ConfigureAwait(false);
                         consecutiveFailures = 0;
@@ -227,16 +265,16 @@ public sealed class CastCoordinator(
         }
         catch (Exception ex)
         {
-            Update(CastSessionState.Error, _profile, SystemLanguage.Select(
-                "投送已中断",
-                "Casting was interrupted"), ex.Message);
-            _ = StopAsync();
+            await FailSessionAsync(
+                generation,
+                SystemLanguage.Select("投送已中断", "Casting was interrupted"),
+                ex.Message).ConfigureAwait(false);
         }
     }
 
-    private async Task RecoverAsync(string reason, CancellationToken cancellationToken)
+    private async Task RecoverAsync(long generation, string reason, CancellationToken cancellationToken)
     {
-        Update(CastSessionState.Recovering, _profile, reason);
+        TryUpdate(generation, CastSessionState.Recovering, _profile, reason);
         Exception? lastFailure = null;
         var delays = new[] { 500, 1_000, 2_000 };
         foreach (var delay in delays)
@@ -244,8 +282,9 @@ public sealed class CastCoordinator(
             try
             {
                 await Task.Delay(delay, cancellationToken).ConfigureAwait(false);
+                if (Volatile.Read(ref _sessionGeneration) != generation) return;
                 await DisposeStreamSessionAsync().ConfigureAwait(false);
-                await StartProfileAsync(_profile ?? StreamProfile.PcmWave, cancellationToken).ConfigureAwait(false);
+                await StartProfileAsync(generation, _profile ?? StreamProfile.PcmWave, cancellationToken).ConfigureAwait(false);
                 return;
             }
             catch (Exception ex) when (ex is HttpRequestException or IOException or UpnpException or TimeoutException)
@@ -259,29 +298,63 @@ public sealed class CastCoordinator(
             "All three reconnection attempts failed."), lastFailure);
     }
 
-    private void RefreshBufferDiagnostics()
+    private void RefreshBufferDiagnostics(long generation)
     {
-        if (_frames is null)
+        if (_frames is null || Volatile.Read(ref _sessionGeneration) != generation)
         {
             return;
         }
 
-        var message = _diagnostics.Message;
+        var current = Diagnostics;
+        if (current.State != CastSessionState.Streaming)
+        {
+            return;
+        }
+
+        var message = current.Message;
         if (_capture?.Health.IsContinuouslySilent(TimeSpan.FromSeconds(5)) == true)
         {
             message = SystemLanguage.Select(
                 "正在投送，但捕获已持续静音；内容可能暂停，或受 DRM 保护而无法捕获",
                 "Casting is active, but capture has remained silent. Playback may be paused or protected by DRM.");
         }
-        Update(CastSessionState.Streaming, _profile, message, _diagnostics.LastError);
+        TryUpdate(generation, CastSessionState.Streaming, _profile, message, current.LastError);
     }
 
-    private void OnCaptureFailed(object? sender, Exception exception)
+    private void OnCaptureFailed(long generation, Exception exception)
     {
-        Update(CastSessionState.Error, _profile, SystemLanguage.Select(
-            "音频捕获已停止",
-            "Audio capture stopped"), exception.Message);
-        _ = StopAsync();
+        if (Volatile.Read(ref _sessionGeneration) != generation) return;
+        _ = FailSessionAsync(
+            generation,
+            SystemLanguage.Select("音频捕获已停止", "Audio capture stopped"),
+            exception.Message);
+    }
+
+    private async Task FailSessionAsync(long generation, string message, string error)
+    {
+        try
+        {
+            await _gate.WaitAsync().ConfigureAwait(false);
+        }
+        catch (ObjectDisposedException)
+        {
+            return;
+        }
+
+        try
+        {
+            if (Volatile.Read(ref _sessionGeneration) != generation)
+            {
+                return;
+            }
+
+            TryUpdate(generation, CastSessionState.Error, _profile, message, error);
+            await CleanupCoreAsync(sendStop: true).ConfigureAwait(false);
+        }
+        finally
+        {
+            _gate.Release();
+        }
     }
 
     public async Task SetMuteLocalOutputAsync(
@@ -299,6 +372,7 @@ public sealed class CastCoordinator(
                     "Speaker-only playback can be changed only while casting."));
             }
 
+            var generation = Volatile.Read(ref _sessionGeneration);
             using var linked = CancellationTokenSource.CreateLinkedTokenSource(
                 cancellationToken,
                 _lifetime.Token);
@@ -328,7 +402,7 @@ public sealed class CastCoordinator(
                 _muteLocalOutput = false;
             }
 
-            Update(_diagnostics.State, _profile, muteLocalOutput
+            TryUpdate(generation, Diagnostics.State, _profile, muteLocalOutput
                 ? SystemLanguage.Select("仅音箱播放已开启。", "Speaker-only playback is on.")
                 : SystemLanguage.Select("电脑声音已恢复。", "PC playback is restored."));
         }
@@ -355,12 +429,13 @@ public sealed class CastCoordinator(
                     "The audio source can be changed only while casting."));
             }
 
+            var generation = Volatile.Read(ref _sessionGeneration);
             using var linked = CancellationTokenSource.CreateLinkedTokenSource(
                 cancellationToken,
                 _lifetime.Token);
             await _capture.SwitchAsync(captureSelection, linked.Token).ConfigureAwait(false);
             _selection = selection;
-            Update(_diagnostics.State, _profile, SystemLanguage.Select(
+            TryUpdate(generation, Diagnostics.State, _profile, SystemLanguage.Select(
                 "音频来源已切换。",
                 "The audio source has been changed."));
         }
@@ -414,15 +489,16 @@ public sealed class CastCoordinator(
         await _gate.WaitAsync().ConfigureAwait(false);
         try
         {
+            var generation = Volatile.Read(ref _sessionGeneration);
             if (_lifetime is null && _capture is null)
             {
-                Update(CastSessionState.Idle, null, SystemLanguage.Select("空闲", "Idle"));
+                TryUpdate(generation, CastSessionState.Idle, null, SystemLanguage.Select("空闲", "Idle"));
                 return;
             }
 
-            Update(CastSessionState.Stopping, _profile, SystemLanguage.Select("正在停止投送…", "Stopping the cast…"));
+            TryUpdate(generation, CastSessionState.Stopping, _profile, SystemLanguage.Select("正在停止投送…", "Stopping the cast…"));
             await CleanupCoreAsync(sendStop: true).ConfigureAwait(false);
-            Update(CastSessionState.Idle, null, SystemLanguage.Select("空闲", "Idle"));
+            TryUpdate(generation, CastSessionState.Idle, null, SystemLanguage.Select("空闲", "Idle"));
         }
         finally
         {
@@ -447,7 +523,11 @@ public sealed class CastCoordinator(
             await DisposeStreamSessionAsync().ConfigureAwait(false);
             if (_capture is not null)
             {
-                _capture.CaptureFailed -= OnCaptureFailed;
+                if (_captureFailedHandler is not null)
+                {
+                    _capture.CaptureFailed -= _captureFailedHandler;
+                    _captureFailedHandler = null;
+                }
                 await _capture.DisposeAsync().ConfigureAwait(false);
                 _capture = null;
             }
@@ -483,19 +563,53 @@ public sealed class CastCoordinator(
         }
     }
 
-    private void Update(CastSessionState state, StreamProfile? profile, string message, string? error = null)
+    private bool TryUpdate(
+        long generation,
+        CastSessionState state,
+        StreamProfile? profile,
+        string message,
+        string? error = null)
     {
-        var frames = _frames;
-        _diagnostics = new CastDiagnostics(
-            state,
-            profile,
-            frames?.BufferedMilliseconds ?? 0,
-            frames?.Overruns ?? 0,
-            frames?.Underruns ?? 0,
-            message,
-            error);
-        DiagnosticsChanged?.Invoke(this, _diagnostics);
+        CastDiagnostics updated;
+        lock (_stateGate)
+        {
+            if (generation != Volatile.Read(ref _sessionGeneration))
+            {
+                return false;
+            }
+            if (!IsValidTransition(_diagnostics.State, state))
+            {
+                return false;
+            }
+
+            var frames = _frames;
+            updated = new CastDiagnostics(
+                state,
+                profile,
+                frames?.BufferedMilliseconds ?? 0,
+                frames?.Overruns ?? 0,
+                frames?.Underruns ?? 0,
+                message,
+                error);
+            _diagnostics = updated;
+        }
+
+        DiagnosticsChanged?.Invoke(this, updated);
+        return true;
     }
+
+    internal static bool IsValidTransition(CastSessionState current, CastSessionState next) =>
+        current == next || (current, next) switch
+        {
+            (CastSessionState.Idle, CastSessionState.Preparing or CastSessionState.Connecting or CastSessionState.Error) => true,
+            (CastSessionState.Preparing, CastSessionState.Connecting or CastSessionState.Recovering or CastSessionState.Stopping or CastSessionState.Error) => true,
+            (CastSessionState.Connecting, CastSessionState.Streaming or CastSessionState.Recovering or CastSessionState.Stopping or CastSessionState.Error) => true,
+            (CastSessionState.Streaming, CastSessionState.Recovering or CastSessionState.Stopping or CastSessionState.Error) => true,
+            (CastSessionState.Recovering, CastSessionState.Connecting or CastSessionState.Streaming or CastSessionState.Stopping or CastSessionState.Error) => true,
+            (CastSessionState.Stopping, CastSessionState.Idle or CastSessionState.Error) => true,
+            (CastSessionState.Error, CastSessionState.Idle or CastSessionState.Preparing or CastSessionState.Connecting or CastSessionState.Stopping) => true,
+            _ => false,
+        };
 
     public async ValueTask DisposeAsync()
     {

@@ -1,0 +1,9 @@
+LiquidGlass components ported from the Tianyin Wallpaper project.
+Source checkout: C:\IDE\Android\tianyinwallpaper
+Source revision: e67b07adebcb5e0d8d0fb2bf1924070109c372d9
+License: Apache License, Version 2.0 (included alongside this notice).
+
+The package prefix was changed to com.suitius.dlnacast.liquidglass.
+DLNA Cast adaptations add disabled/selection semantics to buttons and tabs,
+avoid repeated selection callbacks, and use horizontal drag recognition for sliders.
+Rendering algorithms, shaders and animation implementations retain their source structure.

@@ -26,13 +26,21 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
-import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.withTimeoutOrNull
 
 internal data class MiPlayCommandFrame(
     val command: Int,
     val sequence: Int,
     val payload: ByteArray,
 )
+
+internal suspend fun awaitMiPlayAcknowledgement(
+    completion: CompletableDeferred<MiPlayCommandFrame>,
+    timeoutMilliseconds: Long,
+): MiPlayCommandFrame = withTimeoutOrNull(timeoutMilliseconds) { completion.await() }
+    // Only this command's deadline is an operation failure. Parent/session cancellation
+    // must still propagate, but a missing ACK must release the receiver's next queued value.
+    ?: throw TimeoutException("MiPlay 命令在 ${timeoutMilliseconds} ms 内未收到匹配的 ACK")
 
 private data class PendingRuntimeAcknowledgement(
     val command: Int,
@@ -127,6 +135,7 @@ internal object MiPlayCommandCodec {
 internal class MiPlayControlConnection(
     private val target: InetAddress,
     private val report: (String) -> Unit,
+    private val onStateChanged: () -> Unit = {},
 ) : AutoCloseable {
     private val socket = Socket()
     private lateinit var input: BufferedInputStream
@@ -197,7 +206,7 @@ internal class MiPlayControlConnection(
                 }
                 frame.command == MiPlayCommands.GET_MIRROR_MODE_ACK && frame.sequence == 4 -> mirrorReady = true
                 frame.command == MiPlayCommands.GET_VOLUME_ACK && frame.sequence == 5 -> {
-                    receiverVolume = decodeStatusScalar(frame.payload)?.takeIf { it in 0..100 }
+                    receiverVolume = decodeMiPlayVolumePayload(frame.payload)
                     volumeReady = true
                 }
                 frame.command == MiPlayCommands.GET_STATE_ACK && frame.sequence == 7 -> {
@@ -297,13 +306,14 @@ internal class MiPlayControlConnection(
                                         )
                                     }
                                 }
-                                MiPlayCommands.NOTIFY -> decodeNotify(frame.payload)?.let { state ->
-                                    when (state) {
-                                        "state=2" -> receiverPaused = false
-                                        "state=3" -> receiverPaused = true
-                                    }
-                                    onReceiverState(state)
-                                }
+                MiPlayCommands.NOTIFY -> decodeNotify(frame.payload)?.let { state ->
+                    when (state) {
+                        "state=2" -> receiverPaused = false
+                        "state=3" -> receiverPaused = true
+                    }
+                    onStateChanged()
+                    onReceiverState(state)
+                }
                                 else -> {
                                     val matched = synchronized(pendingLock) {
                                         pendingAcknowledgement?.let { pending ->
@@ -317,7 +327,10 @@ internal class MiPlayControlConnection(
                                         } ?: false
                                     }
                                     if (!matched) {
-                                        report("MiPlay 运行期收到未匹配的 ${frame.describe()}")
+                                        val volumePayload = if (frame.command == MiPlayCommands.SET_VOLUME_ACK ||
+                                            frame.command == MiPlayCommands.GET_VOLUME_ACK
+                                        ) " payload=${frame.payload.volumeHex()}" else ""
+                                        report("MiPlay 运行期收到未匹配的 ${frame.describe()}$volumePayload")
                                     }
                                 }
                             }
@@ -363,8 +376,11 @@ internal class MiPlayControlConnection(
             acknowledgementCommand = MiPlayCommands.SET_VOLUME_ACK,
             payload = encodeRawVolume(volume),
         )
+        report("MiPlay 音量 RX ${acknowledgement.describe()} payload=${acknowledgement.payload.volumeHex()}")
         receiverVolume = decodeRawVolume(acknowledgement.payload)
             ?: error("MiPlay 音量 ACK 载荷无效")
+        report("MiPlay 音量 ACK=$receiverVolume")
+        onStateChanged()
     }
 
     private suspend fun sendRuntimeAndAwaitAcknowledgement(
@@ -391,11 +407,12 @@ internal class MiPlayControlConnection(
             }
             output.write(MiPlayCommandCodec.encode(command, sequence, payload))
             output.flush()
+            if (command == MiPlayCommands.SET_VOLUME) {
+                report("MiPlay 音量 TX seq=$sequence payload=${payload.volumeHex()} value=${decodeRawVolume(payload) ?: -1}")
+            }
         }
         try {
-            withTimeout(COMMAND_ACKNOWLEDGEMENT_TIMEOUT_MILLISECONDS) {
-                completion.await()
-            }
+            awaitMiPlayAcknowledgement(completion, COMMAND_ACKNOWLEDGEMENT_TIMEOUT_MILLISECONDS)
         } finally {
             synchronized(pendingLock) {
                 if (pendingAcknowledgement?.completion === completion) {
@@ -498,6 +515,11 @@ internal class MiPlayControlConnection(
     private fun MiPlayCommandFrame.describe() =
         "0x${command.toString(16).padStart(4, '0')} seq=$sequence len=${payload.size}"
 
+    // Volume frames contain only a scalar; never dump media/account payloads into diagnostics.
+    private fun ByteArray.volumeHex(): String = take(8).joinToString("") {
+        (it.toInt() and 0xff).toString(16).padStart(2, '0')
+    }
+
     private companion object {
         const val CAPTURED_RESUME_REPEAT_DELAY_MILLISECONDS = 29L
         const val HEARTBEAT_CHECK_INTERVAL_MILLISECONDS = 1_000L
@@ -536,6 +558,10 @@ private fun decodeRawVolume(payload: ByteArray): Int? {
     if (payload.size != 4) return null
     return ByteBuffer.wrap(payload).order(ByteOrder.BIG_ENDIAN).int.takeIf { it in 0..100 }
 }
+
+/** GET_VOLUME uses the tagged five-byte form documented by the validated legacy path. */
+internal fun decodeMiPlayVolumePayload(payload: ByteArray): Int? =
+    decodeStatusScalar(payload)?.takeIf { it in 0..100 }
 
 internal fun encodeRawVolume(volume: Int): ByteArray {
     require(volume in 0..100)

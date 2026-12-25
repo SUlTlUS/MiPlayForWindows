@@ -4,6 +4,7 @@ import com.suitius.dlnacast.audio.AudioChannelRoute
 import com.suitius.dlnacast.model.DlnaRenderer
 import com.suitius.dlnacast.service.CastStatus
 import com.suitius.dlnacast.service.ReceiverControlState
+import com.suitius.dlnacast.service.activeRendererIds
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -45,7 +46,7 @@ class SystemUiCastConfigTest {
 
     @Test
     fun disabledAndIdleHidesAllDiscoveredSpeakers() {
-        assertTrue(systemUiRenderers(listOf(speaker), CastStatus.Idle, emptySet(), false).isEmpty())
+        assertTrue(systemUiRenderers(listOf(speaker), CastStatus.Idle(), emptySet(), false).isEmpty())
     }
 
     @Test
@@ -53,7 +54,7 @@ class SystemUiCastConfigTest {
         val status = CastStatus.Streaming("speaker", "playing", receiverControls = listOf(
             ReceiverControlState("speaker", false, 20, "live-id", "192.168.1.2"),
         ))
-        val visible = systemUiRenderers(emptyList(), status, status.activeRendererIds(emptyList()), false)
+        val visible = systemUiRenderers(emptyList(), status, status.activeRendererIds().toSet(), false)
         assertEquals(listOf("live-id"), visible.map { it.id })
     }
 
@@ -62,7 +63,7 @@ class SystemUiCastConfigTest {
         val status = CastStatus.Streaming("speaker", "playing", receiverControls = listOf(
             ReceiverControlState("speaker", false, 20, "live-id", speaker.host),
         ))
-        val visible = systemUiRenderers(listOf(speaker), status, status.activeRendererIds(emptyList()), false)
+        val visible = systemUiRenderers(listOf(speaker), status, status.activeRendererIds().toSet(), false)
         assertEquals(listOf(speaker), visible)
     }
 
@@ -74,7 +75,7 @@ class SystemUiCastConfigTest {
 
     @Test
     fun enabledPanelShowsIdleSpeakersAgain() {
-        assertEquals(listOf(speaker), systemUiRenderers(listOf(speaker), CastStatus.Idle, emptySet(), true))
+        assertEquals(listOf(speaker), systemUiRenderers(listOf(speaker), CastStatus.Idle(), emptySet(), true))
     }
 
     private val speaker = DlnaRenderer("mdns-id", "speaker", "miplay://192.168.1.2",

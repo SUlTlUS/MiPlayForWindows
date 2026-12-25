@@ -27,6 +27,11 @@ public interface ILocalOutputManager
         CancellationToken cancellationToken);
 }
 
+public interface ILocalOutputCapabilities
+{
+    bool IsVirtualSpeakerAvailable { get; }
+}
+
 public interface ISwitchableLocalOutputManager : ILocalOutputManager
 {
     ValueTask<CaptureSelection> SwitchActiveRouteAsync(

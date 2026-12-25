@@ -7,11 +7,16 @@ namespace DLNACast.Core.Audio;
 
 public sealed class ProcessLoopbackCaptureSource(CaptureSelection.Process selection) : IAudioCaptureSource
 {
+    private const int ProcessLivenessCheckIntervalMilliseconds = 250;
+    private const int EventWaitTimeoutMilliseconds = 100;
+    private static readonly TimeSpan FallbackPollInterval = TimeSpan.FromMilliseconds(5);
+
     private readonly CaptureSelection.Process _selection = selection;
     private CancellationTokenSource? _lifetime;
     private Task? _captureLoop;
     private IAudioClientNative? _audioClient;
     private IAudioCaptureClientNative? _captureClient;
+    private AutoResetEvent? _sampleReadyEvent;
     private readonly CaptureHealthTracker _health = new();
 
     public CaptureSelection Selection => _selection;
@@ -40,16 +45,43 @@ public sealed class ProcessLoopbackCaptureSource(CaptureSelection.Process select
 
         var format = WaveFormatEx.CreateFloatStereo(destination.Format.SampleRate);
         var formatPointer = Marshal.AllocCoTaskMem(Marshal.SizeOf<WaveFormatEx>());
+        var useEventCallback = false;
         try
         {
             Marshal.StructureToPtr(format, formatPointer, false);
-            Marshal.ThrowExceptionForHR(_audioClient.Initialize(
+            var eventInitHr = _audioClient.Initialize(
                 0,
-                ProcessLoopbackInterop.AudioClientStreamFlagsLoopback,
+                ProcessLoopbackInterop.AudioClientStreamFlagsLoopback |
+                ProcessLoopbackInterop.AudioClientStreamFlagsEventCallback,
                 200_000,
                 0,
                 formatPointer,
-                IntPtr.Zero));
+                IntPtr.Zero);
+            if (eventInitHr >= 0)
+            {
+                var readyEvent = new AutoResetEvent(false);
+                var setEventHr = _audioClient.SetEventHandle(readyEvent.SafeWaitHandle.DangerousGetHandle());
+                if (setEventHr >= 0)
+                {
+                    _sampleReadyEvent = readyEvent;
+                    useEventCallback = true;
+                }
+                else
+                {
+                    readyEvent.Dispose();
+                }
+            }
+
+            if (!useEventCallback)
+            {
+                Marshal.ThrowExceptionForHR(_audioClient.Initialize(
+                    0,
+                    ProcessLoopbackInterop.AudioClientStreamFlagsLoopback,
+                    200_000,
+                    0,
+                    formatPointer,
+                    IntPtr.Zero));
+            }
         }
         finally
         {
@@ -62,40 +94,45 @@ public sealed class ProcessLoopbackCaptureSource(CaptureSelection.Process select
         Marshal.ThrowExceptionForHR(_audioClient.Start());
 
         var assembler = new PcmFrameAssembler(destination);
-        _captureLoop = Task.Run(() => CaptureLoopAsync(assembler, _lifetime.Token), _lifetime.Token);
+        _captureLoop = useEventCallback
+            ? Task.Factory.StartNew(
+                () => CaptureLoopEventDriven(assembler, _lifetime.Token),
+                _lifetime.Token,
+                TaskCreationOptions.LongRunning,
+                TaskScheduler.Default)
+            : Task.Run(
+                () => CaptureLoopPollingAsync(assembler, _lifetime.Token),
+                _lifetime.Token);
     }
 
-    private async Task CaptureLoopAsync(PcmFrameAssembler assembler, CancellationToken cancellationToken)
+    private void CaptureLoopEventDriven(
+        PcmFrameAssembler assembler,
+        CancellationToken cancellationToken)
     {
+        using var _ = AudioThreadPriorityScope.TryEnterProAudio();
+        var floatScratch = Array.Empty<float>();
+        var pcmScratch = Array.Empty<byte>();
+        var lastLivenessCheck = Stopwatch.GetTimestamp();
+        var livenessIntervalTicks =
+            Stopwatch.Frequency * ProcessLivenessCheckIntervalMilliseconds / 1_000;
+        var readyEvent = _sampleReadyEvent!;
+        using var cancelRegistration = cancellationToken.Register(static state =>
+        {
+            try { ((AutoResetEvent)state!).Set(); }
+            catch (ObjectDisposedException) { }
+        }, readyEvent);
+
         try
         {
             while (!cancellationToken.IsCancellationRequested)
             {
-                EnsureProcessStillExists();
-                Marshal.ThrowExceptionForHR(_captureClient!.GetNextPacketSize(out var packetFrames));
-                while (packetFrames > 0)
-                {
-                    Marshal.ThrowExceptionForHR(_captureClient.GetBuffer(
-                        out var data,
-                        out var frameCount,
-                        out var flags,
-                        out _,
-                        out _));
-                    try
-                    {
-                        var pcm = ConvertFloatPacketToPcm(data, frameCount, (flags & 0x2) != 0);
-                        _health.Record(pcm);
-                        assembler.Push(pcm);
-                    }
-                    finally
-                    {
-                        Marshal.ThrowExceptionForHR(_captureClient.ReleaseBuffer(frameCount));
-                    }
-
-                    Marshal.ThrowExceptionForHR(_captureClient.GetNextPacketSize(out packetFrames));
-                }
-
-                await Task.Delay(5, cancellationToken).ConfigureAwait(false);
+                DrainAvailablePackets(
+                    assembler,
+                    ref floatScratch,
+                    ref pcmScratch,
+                    ref lastLivenessCheck,
+                    livenessIntervalTicks);
+                readyEvent.WaitOne(EventWaitTimeoutMilliseconds);
             }
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
@@ -104,6 +141,83 @@ public sealed class ProcessLoopbackCaptureSource(CaptureSelection.Process select
         catch (Exception ex)
         {
             CaptureFailed?.Invoke(this, ex);
+        }
+    }
+
+    private async Task CaptureLoopPollingAsync(
+        PcmFrameAssembler assembler,
+        CancellationToken cancellationToken)
+    {
+        var floatScratch = Array.Empty<float>();
+        var pcmScratch = Array.Empty<byte>();
+        var lastLivenessCheck = Stopwatch.GetTimestamp();
+        var livenessIntervalTicks =
+            Stopwatch.Frequency * ProcessLivenessCheckIntervalMilliseconds / 1_000;
+
+        try
+        {
+            while (!cancellationToken.IsCancellationRequested)
+            {
+                DrainAvailablePackets(
+                    assembler,
+                    ref floatScratch,
+                    ref pcmScratch,
+                    ref lastLivenessCheck,
+                    livenessIntervalTicks);
+                await HighResolutionDelay.DelayAsync(FallbackPollInterval, cancellationToken)
+                    .ConfigureAwait(false);
+            }
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+        }
+        catch (Exception ex)
+        {
+            CaptureFailed?.Invoke(this, ex);
+        }
+    }
+
+    private void DrainAvailablePackets(
+        PcmFrameAssembler assembler,
+        ref float[] floatScratch,
+        ref byte[] pcmScratch,
+        ref long lastLivenessCheck,
+        long livenessIntervalTicks)
+    {
+        var now = Stopwatch.GetTimestamp();
+        if (now - lastLivenessCheck >= livenessIntervalTicks)
+        {
+            EnsureProcessStillExists();
+            lastLivenessCheck = now;
+        }
+
+        Marshal.ThrowExceptionForHR(_captureClient!.GetNextPacketSize(out var packetFrames));
+        while (packetFrames > 0)
+        {
+            Marshal.ThrowExceptionForHR(_captureClient.GetBuffer(
+                out var data,
+                out var frameCount,
+                out var flags,
+                out _,
+                out _));
+            try
+            {
+                var byteCount = ConvertFloatPacketToPcm(
+                    data,
+                    frameCount,
+                    (flags & 0x2) != 0,
+                    ref floatScratch,
+                    ref pcmScratch);
+                var pcm = pcmScratch.AsSpan(0, byteCount);
+                _health.Record(pcm);
+                assembler.Push(pcm);
+            }
+            finally
+            {
+                Marshal.ThrowExceptionForHR(_captureClient.ReleaseBuffer(frameCount));
+            }
+
+            Marshal.ThrowExceptionForHR(_captureClient.GetNextPacketSize(out packetFrames));
         }
     }
 
@@ -116,25 +230,40 @@ public sealed class ProcessLoopbackCaptureSource(CaptureSelection.Process select
         }
     }
 
-    private static byte[] ConvertFloatPacketToPcm(IntPtr data, uint frameCount, bool silent)
+    private static int ConvertFloatPacketToPcm(
+        IntPtr data,
+        uint frameCount,
+        bool silent,
+        ref float[] floatScratch,
+        ref byte[] pcmScratch)
     {
         var sampleCount = checked((int)frameCount * PcmFrameBuffer.Channels);
-        var pcm = new byte[sampleCount * sizeof(short)];
-        if (silent || data == IntPtr.Zero)
+        var byteCount = sampleCount * sizeof(short);
+        if (pcmScratch.Length < byteCount)
         {
-            return pcm;
+            pcmScratch = new byte[byteCount];
         }
 
-        var samples = new float[sampleCount];
-        Marshal.Copy(data, samples, 0, samples.Length);
-        Span<short> output = MemoryMarshal.Cast<byte, short>(pcm.AsSpan());
-        for (var i = 0; i < samples.Length; i++)
+        if (silent || data == IntPtr.Zero)
         {
-            var clamped = Math.Clamp(samples[i], -1f, 1f);
+            pcmScratch.AsSpan(0, byteCount).Clear();
+            return byteCount;
+        }
+
+        if (floatScratch.Length < sampleCount)
+        {
+            floatScratch = new float[sampleCount];
+        }
+
+        Marshal.Copy(data, floatScratch, 0, sampleCount);
+        Span<short> output = MemoryMarshal.Cast<byte, short>(pcmScratch.AsSpan(0, byteCount));
+        for (var i = 0; i < sampleCount; i++)
+        {
+            var clamped = Math.Clamp(floatScratch[i], -1f, 1f);
             output[i] = (short)Math.Round(clamped * short.MaxValue);
         }
 
-        return pcm;
+        return byteCount;
     }
 
     public async Task StopAsync()
@@ -152,6 +281,8 @@ public sealed class ProcessLoopbackCaptureSource(CaptureSelection.Process select
 
         ReleaseComObject(ref _captureClient);
         ReleaseComObject(ref _audioClient);
+        var readyEvent = Interlocked.Exchange(ref _sampleReadyEvent, null);
+        readyEvent?.Dispose();
         lifetime?.Dispose();
     }
 

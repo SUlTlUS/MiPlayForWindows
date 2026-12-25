@@ -1,99 +1,131 @@
 package com.suitius.dlnacast
 
 import android.content.Intent
+import android.os.Build
 import android.os.Bundle
+import android.os.SystemClock
+import android.view.HapticFeedbackConstants
+import android.view.View
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
-import androidx.activity.enableEdgeToEdge
-import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.safeDrawing
-import androidx.compose.foundation.layout.widthIn
-import androidx.compose.foundation.layout.windowInsetsPadding
-import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.items
-import androidx.compose.material3.Button
-import androidx.compose.material3.Card
-import androidx.compose.material3.CardDefaults
-import androidx.compose.material3.Checkbox
-import androidx.compose.material3.CircularProgressIndicator
-import androidx.compose.material3.DropdownMenu
-import androidx.compose.material3.DropdownMenuItem
-import androidx.compose.material3.HorizontalDivider
-import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedButton
-import androidx.compose.material3.RadioButton
-import androidx.compose.material3.Slider
-import androidx.compose.material3.Surface
-import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.foundation.isSystemInDarkTheme
+import androidx.compose.material.CircularProgressIndicator
+import androidx.compose.material.Icon
+import androidx.compose.material.Text
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.Check
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
-import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.semantics.Role
-import androidx.compose.ui.semantics.role
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Rect
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.layout.positionInWindow
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
-import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
-import com.suitius.dlnacast.model.DlnaRenderer
-import com.suitius.dlnacast.audio.CaptureSourceCatalog
 import com.suitius.dlnacast.audio.AudioChannelRoute
+import com.suitius.dlnacast.audio.CaptureSourceCatalog
+import com.suitius.dlnacast.model.DlnaRenderer
 import com.suitius.dlnacast.network.SsdpDiscovery
-import com.suitius.dlnacast.service.CastService
-import com.suitius.dlnacast.service.CastProtocol
 import com.suitius.dlnacast.service.CastPreferences
+import com.suitius.dlnacast.service.CastProtocol
+import com.suitius.dlnacast.service.CastService
 import com.suitius.dlnacast.service.CastStateStore
 import com.suitius.dlnacast.service.CastStatus
+import com.suitius.dlnacast.service.activeRendererIds
+import com.suitius.dlnacast.service.controlFor
+import com.suitius.dlnacast.service.displayVolume
+import com.suitius.dlnacast.service.receiverControls
+import com.suitius.dlnacast.systemui.CastUiSync
 import com.suitius.dlnacast.systemui.SystemUiBridgeProvider
+import com.suitius.dlnacast.systemui.SystemUiCastPreferences
+import com.suitius.dlnacast.systemui.stableRendererOrder
+import com.suitius.dlnacast.systemui.systemUiRenderers
 import com.suitius.dlnacast.systemui.systemUiStartIntent
-import com.suitius.dlnacast.ui.theme.DLNACastTheme
+import com.suitius.dlnacast.ui.template.AppAppearanceHost
+import com.suitius.dlnacast.ui.template.AppListTypography
+import com.suitius.dlnacast.ui.template.AppPageTheme
+import com.suitius.dlnacast.ui.template.AppTab
+import com.suitius.dlnacast.ui.template.ConfigureSystemBars
+import com.suitius.dlnacast.ui.template.LocalAppAppearance
+import com.suitius.dlnacast.ui.template.MaterialStyle
+import com.suitius.dlnacast.ui.template.NativeOptionPopupMenu
+import com.suitius.dlnacast.ui.template.OptionPopupRow
+import com.suitius.dlnacast.ui.template.OptionPopupValue
+import com.suitius.dlnacast.ui.template.TemplateInspectorSheet
+import com.suitius.dlnacast.ui.template.TemplateListRows
+import com.suitius.dlnacast.ui.template.TemplatePageScaffold
+import com.suitius.dlnacast.ui.template.TemplateSlider
+import com.suitius.dlnacast.ui.template.TemplateSwitchRow
+import com.suitius.dlnacast.ui.template.TemplateTabPageTransition
+import dev.liquidglass.GlassBackdropProvider
+import dev.liquidglass.GlassMenuAction
+import dev.liquidglass.GlassMenuMaterialScope
+import dev.liquidglass.GlassMorphMenu
+import dev.liquidglass.currentGlassHighlight
+import dev.liquidglass.ios27.Ios27ListRow
+import dev.liquidglass.ios27.Ios27ListSection
+import dev.liquidglass.ios27.Ios27PageContent
+import dev.liquidglass.ios27.Ios27PageHeader
+import dev.liquidglass.ios27.Ios27Tokens
+import dev.liquidglass.ios27.LocalIos27ListTypography
+import dev.liquidglass.ios27.LocalIos27PageColors
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        enableEdgeToEdge()
+        window.decorView.isForceDarkAllowed = false
         setContent {
-            DLNACastTheme {
-                CastScreen(
-                    onStartCast = ::requestCastPermissions,
-                    onStopCast = { startService(CastService.stopIntent(this)) },
-                    onPauseCast = { startService(CastService.pauseIntent(this)) },
-                    onResumeCast = { startService(CastService.resumeIntent(this)) },
-                    onSetVolume = { volume, receiverIndex ->
-                        startService(CastService.setVolumeIntent(this, volume, receiverIndex))
-                    },
-                    onAddRenderer = { renderer ->
-                        startService(CastService.addRendererIntent(this, renderer))
-                    },
-                    onRemoveRenderer = { rendererId ->
-                        startService(CastService.removeRendererIntent(this, rendererId))
-                    },
-                    onSetCaptureUid = { uid ->
-                        startService(CastService.setCaptureUidIntent(this, uid))
-                    },
-                    onOpenSettings = { startActivity(Intent(this, SystemUiSettingsActivity::class.java)) },
-                )
+            AppAppearanceHost(this) {
+                CompositionLocalProvider(LocalIos27ListTypography provides AppListTypography) {
+                    CastMainScreen(
+                        activity = this,
+                        onStartCast = ::requestCastPermissions,
+                        onStopCast = { startService(CastService.stopIntent(this)) },
+                        onPauseCast = { startService(CastService.pauseIntent(this)) },
+                        onResumeCast = { startService(CastService.resumeIntent(this)) },
+                        onSetVolume = { volume, rendererId ->
+                            startService(CastService.setVolumeIntent(this, volume, rendererId))
+                        },
+                        onAddRenderer = { renderer ->
+                            startService(CastService.addRendererIntent(this, renderer))
+                        },
+                        onRemoveRenderer = { rendererId ->
+                            startService(CastService.removeRendererIntent(this, rendererId))
+                        },
+                        onSetCaptureUid = { uid ->
+                            startService(CastService.setCaptureUidIntent(this, uid))
+                        },
+                        onOpenSettings = {
+                            startActivity(Intent(this, SystemUiSettingsActivity::class.java))
+                        },
+                    )
+                }
             }
         }
         handleSystemUiSelection(intent)
@@ -149,23 +181,30 @@ class MainActivity : ComponentActivity() {
     }
 }
 
+private const val MAX_MIPLAY_RECEIVERS = 63
+
 @Composable
-private fun CastScreen(
+private fun CastMainScreen(
+    activity: MainActivity,
     onStartCast: (List<DlnaRenderer>, CastProtocol, Int?, List<AudioChannelRoute>, Int) -> Unit,
     onStopCast: () -> Unit,
     onPauseCast: () -> Unit,
     onResumeCast: () -> Unit,
-    onSetVolume: (Int, Int?) -> Unit,
+    onSetVolume: (Int, String?) -> Unit,
     onAddRenderer: (DlnaRenderer) -> Unit,
     onRemoveRenderer: (String) -> Unit,
     onSetCaptureUid: (Int?) -> Unit,
     onOpenSettings: () -> Unit,
 ) {
-    val context = androidx.compose.ui.platform.LocalContext.current
+    val context = LocalContext.current
+    val dark = isSystemInDarkTheme()
+    val appearance = LocalAppAppearance.current
     val scope = rememberCoroutineScope()
     val discovery = remember(context) { SsdpDiscovery(context) }
     val preferences = remember(context) { CastPreferences(context) }
+    val systemUiPrefs = remember(context) { SystemUiCastPreferences(context) }
     val castStatus by CastStateStore.status.collectAsStateWithLifecycle()
+
     var renderers by remember { mutableStateOf<List<DlnaRenderer>>(emptyList()) }
     var selectedRendererIds by rememberSaveable {
         mutableStateOf(
@@ -183,12 +222,35 @@ private fun CastScreen(
     var protocol by rememberSaveable { mutableStateOf(preferences.protocol) }
     val captureSources = remember(context) { CaptureSourceCatalog.load(context) }
     var selectedCaptureUid by rememberSaveable { mutableStateOf(preferences.captureUid) }
-    var captureMenuExpanded by remember { mutableStateOf(false) }
     var channelRoute by rememberSaveable { mutableStateOf(preferences.channelRoute) }
     var stereoSplit by rememberSaveable { mutableStateOf(preferences.stereoSplit) }
     var playbackDelayMilliseconds by rememberSaveable {
         mutableFloatStateOf(preferences.playbackDelayMilliseconds)
     }
+
+    var tab by rememberSaveable { mutableIntStateOf(0) }
+    val activeTab = tab.coerceIn(0, AppTab.entries.lastIndex)
+
+    var captureSheetVisible by rememberSaveable { mutableStateOf(false) }
+    var materialMenuOpen by remember { mutableStateOf(false) }
+    var materialMenuMounted by remember { mutableStateOf(false) }
+    var anchorRect by remember { mutableStateOf(Rect.Zero) }
+    var anchorView by remember { mutableStateOf<View?>(null) }
+    var modalOrigin by remember { mutableStateOf(Offset.Zero) }
+
+    val castScroll = rememberScrollState()
+    val audioScroll = rememberScrollState()
+    val settingsScroll = rememberScrollState()
+
+    val selectTab = rememberUpdatedState<(Int) -> Unit> { index ->
+        materialMenuOpen = false
+        materialMenuMounted = false
+        if (index != tab) {
+            tab = index
+            activity.window.decorView.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+        }
+    }
+    val onTabSelected = remember { { index: Int -> selectTab.value(index) } }
 
     fun discover() {
         if (scanning) return
@@ -197,9 +259,15 @@ private fun CastScreen(
         scope.launch {
             runCatching { discovery.discover() }
                 .onSuccess { found ->
-                    renderers = found
-                    val foundIds = found.map(DlnaRenderer::id).toSet()
-                    selectedRendererIds = selectedRendererIds.filter { it in foundIds }
+                    renderers = stableRendererOrder(
+                        renderers,
+                        systemUiRenderers(
+                            found,
+                            castStatus,
+                            castStatus.activeRendererIds().toSet(),
+                            true,
+                        ),
+                    )
                 }
                 .onFailure { discoveryError = it.message ?: "搜索失败，请确认手机已连接 Wi-Fi" }
             if (renderers.isEmpty() && discoveryError == null) discoveryError = discovery.lastDiagnostics
@@ -211,11 +279,22 @@ private fun CastScreen(
     LaunchedEffect(captureSources) {
         if (captureSources.none { it.uid == selectedCaptureUid }) selectedCaptureUid = null
     }
-    LaunchedEffect(castStatus) {
-        if (castStatus is CastStatus.Idle || castStatus is CastStatus.Error) {
+    LaunchedEffect(appearance.native) {
+        if (appearance.native != null) materialMenuMounted = false
+    }
+    LaunchedEffect(castStatus, renderers) {
+        if (castStatus is CastStatus.Idle) {
             selectedRendererIds = emptyList()
-        } else if (selectedRendererIds.isEmpty()) {
-            selectedRendererIds = preferences.rendererIds
+        } else {
+            val activeIds = castStatus.activeRendererIds()
+            if (activeIds.isNotEmpty()) {
+                selectedRendererIds = activeIds.map { id ->
+                    val host = castStatus.receiverControls().firstOrNull { it.rendererId == id }?.rendererHost
+                    renderers.firstOrNull { it.id == id || (!host.isNullOrBlank() && it.host == host) }?.id ?: id
+                }
+            } else if (castStatus is CastStatus.Error) {
+                selectedRendererIds = emptyList()
+            }
         }
     }
     LaunchedEffect(
@@ -265,7 +344,7 @@ private fun CastScreen(
                     onStopCast()
                 } else {
                     selectedRendererIds = selectedRendererIds - renderer.id
-                    onRemoveRenderer(renderer.id)
+                    onRemoveRenderer(castStatus.controlFor(renderer.id, renderer.host)?.rendererId ?: renderer.id)
                 }
             } else {
                 selectedRendererIds += renderer.id
@@ -283,459 +362,571 @@ private fun CastScreen(
         startSelection(updated)
     }
 
-    Surface(modifier = Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
-        Box(
-            modifier = Modifier
-                .fillMaxSize()
-                .windowInsetsPadding(WindowInsets.safeDrawing)
-                .padding(horizontal = 16.dp),
-            contentAlignment = Alignment.TopCenter,
-        ) {
-            LazyColumn(
-                modifier = Modifier.fillMaxWidth().widthIn(max = 720.dp),
-                verticalArrangement = Arrangement.spacedBy(16.dp),
-            ) {
-                item {
-                    Spacer(Modifier.height(8.dp))
-                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                        Text("MiPlay Cast", modifier = Modifier.weight(1f),
-                            style = MaterialTheme.typography.headlineLarge, fontWeight = FontWeight.Bold)
-                        TextButton(onClick = onOpenSettings, modifier = Modifier.heightIn(min = 48.dp)) {
-                            Text("设置")
-                        }
-                    }
-                    Text(
-                        "把手机正在播放的声音投到同一 Wi-Fi 下的小爱音箱",
-                        style = MaterialTheme.typography.bodyLarge,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                }
+    val selectedSource = captureSources.firstOrNull { it.uid == selectedCaptureUid }
+        ?: CaptureSourceCatalog.systemWide
+    val sessionActive = castStatus is CastStatus.Streaming || castStatus is CastStatus.Preparing
 
-                item {
-                    StatusCard(
-                        status = castStatus,
-                        protocol = protocol,
-                    )
-                }
-
-                item {
-                    Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)) {
-                        Column(
-                            modifier = Modifier.fillMaxWidth().padding(16.dp),
-                            verticalArrangement = Arrangement.spacedBy(12.dp),
-                        ) {
-                            Text("传输方式", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
-                            Text(
-                                "选择音箱使用的投送协议",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            )
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                            ) {
-                                ProtocolButton(
-                                    label = "DLNA",
-                                    selected = protocol == CastProtocol.DLNA,
-                                    modifier = Modifier.weight(1f),
-                                    enabled = castStatus !is CastStatus.Streaming && castStatus !is CastStatus.Preparing,
-                                ) {
-                                    protocol = CastProtocol.DLNA
-                                    selectedRendererIds = emptyList()
-                                }
-                                ProtocolButton(
-                                    label = "MiPlay",
-                                    selected = protocol == CastProtocol.MIPLAY,
-                                    modifier = Modifier.weight(1f),
-                                    enabled = castStatus !is CastStatus.Streaming && castStatus !is CastStatus.Preparing,
-                                ) {
-                                    protocol = CastProtocol.MIPLAY
-                                    selectedRendererIds = emptyList()
-                                }
-                            }
-                            Text(
-                                if (protocol == CastProtocol.MIPLAY) {
-                                    "小米原生 8899 + WFD 音频链路"
-                                } else {
-                                    "UPnP PCM/WAV 兼容链路"
+    AppPageTheme(dark) {
+        ConfigureSystemBars(activity, dark)
+        TemplatePageScaffold(
+            scrollState = when (activeTab) {
+                0 -> castScroll
+                1 -> audioScroll
+                else -> settingsScroll
+            },
+            dark = dark,
+            selectedTabIndex = activeTab,
+            onTabSelected = onTabSelected,
+            onQuickAction = ::discover,
+            modalContent = { backdrop ->
+                TemplateInspectorSheet(
+                    title = "音频来源",
+                    visible = captureSheetVisible,
+                    dark = dark,
+                    backdrop = backdrop,
+                    onDismiss = { captureSheetVisible = false },
+                ) {
+                    val colors = LocalIos27PageColors.current
+                    Ios27ListSection {
+                        TemplateListRows(captureSources) { source ->
+                            val checked = source.uid == selectedCaptureUid
+                            Ios27ListRow(
+                                title = source.label,
+                                detail = source.packageName,
+                                modifier = Modifier.semantics { selected = checked },
+                                disclosure = false,
+                                onClick = {
+                                    selectedCaptureUid = source.uid
+                                    if ((castStatus as? CastStatus.Streaming)?.supportsCaptureSwitch == true) {
+                                        onSetCaptureUid(source.uid)
+                                    }
+                                    captureSheetVisible = false
                                 },
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            )
-
-                            if (protocol == CastProtocol.MIPLAY) {
-                                HorizontalDivider()
-                                Text("MiPlay 播放提前量", fontWeight = FontWeight.SemiBold)
-                                Text(
-                                    "${playbackDelayMilliseconds.toInt()} ms",
-                                    style = MaterialTheme.typography.labelLarge,
-                                )
-                                Slider(
-                                    value = playbackDelayMilliseconds,
-                                    onValueChange = { playbackDelayMilliseconds = it },
-                                    enabled = castStatus !is CastStatus.Streaming && castStatus !is CastStatus.Preparing,
-                                    valueRange = 0f..2_000f,
-                                    steps = 39,
-                                    modifier = Modifier.fillMaxWidth().height(40.dp),
-                                )
-                                Text(
-                                    "默认 1000 ms；双音箱使用同一时间基准。",
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                )
-                            }
-                        }
-                    }
-                }
-
-                item {
-                    val selectedSource = captureSources.firstOrNull { it.uid == selectedCaptureUid }
-                        ?: CaptureSourceCatalog.systemWide
-                    Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)) {
-                        Column(
-                            modifier = Modifier.fillMaxWidth().padding(16.dp),
-                            verticalArrangement = Arrangement.spacedBy(10.dp),
-                        ) {
-                            Text("音频来源", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
-                            Text(
-                                "投送全部可捕获音频，或只捕获一个应用",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            )
-                            Box {
-                                OutlinedButton(
-                                    onClick = { captureMenuExpanded = true },
-                                    modifier = Modifier.fillMaxWidth().height(48.dp),
-                                ) {
-                                    Text(selectedSource.label, maxLines = 1)
-                                }
-                                DropdownMenu(
-                                    expanded = captureMenuExpanded,
-                                    onDismissRequest = { captureMenuExpanded = false },
-                                    modifier = Modifier.heightIn(max = 420.dp),
-                                ) {
-                                    captureSources.forEach { source ->
-                                        DropdownMenuItem(
-                                            text = {
-                                                Column {
-                                                    Text(source.label)
-                                                    source.packageName?.let {
-                                                        Text(
-                                                            it,
-                                                            style = MaterialTheme.typography.bodySmall,
-                                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                                        )
-                                                    }
-                                                }
-                                            },
-                                            onClick = {
-                                                selectedCaptureUid = source.uid
-                                                if ((castStatus as? CastStatus.Streaming)?.supportsCaptureSwitch == true) {
-                                                    onSetCaptureUid(source.uid)
-                                                }
-                                                captureMenuExpanded = false
-                                            },
+                                trailing = {
+                                    if (checked) {
+                                        Icon(
+                                            Icons.Rounded.Check,
+                                            contentDescription = "已选择",
+                                            tint = colors.accent,
+                                            modifier = Modifier.size(22.dp),
                                         )
                                     }
-                                }
-                            }
-                        }
-                    }
-                }
-
-                item {
-                    val visibleRenderers = if (protocol == CastProtocol.MIPLAY) {
-                        renderers
-                    } else {
-                        renderers.filter { it.avTransportControlUrl.isNotBlank() }
-                    }
-                    val streaming = castStatus as? CastStatus.Streaming
-                    Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)) {
-                        Column(
-                            modifier = Modifier.fillMaxWidth().padding(16.dp),
-                            verticalArrangement = Arrangement.spacedBy(12.dp),
-                        ) {
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.SpaceBetween,
-                                verticalAlignment = Alignment.CenterVertically,
-                            ) {
-                                Column(Modifier.weight(1f)) {
-                                    Text("播放设备", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
-                                    Text(
-                                        if (protocol == CastProtocol.MIPLAY) "勾选音箱即可开始；最多选择两台"
-                                        else "勾选一台 DLNA 音箱即可开始",
-                                        style = MaterialTheme.typography.bodySmall,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                    )
-                                }
-                                OutlinedButton(onClick = ::discover, enabled = !scanning) {
-                                    if (scanning) {
-                                        CircularProgressIndicator(modifier = Modifier.height(20.dp), strokeWidth = 2.dp)
-                                    } else {
-                                        Text("刷新")
-                                    }
-                                }
-                            }
-
-                            if (protocol == CastProtocol.MIPLAY) {
-                                ProtocolButton(
-                                    label = if (stereoSplit) "立体声拆分：第一台左，第二台右" else "立体声拆分",
-                                    selected = stereoSplit,
-                                    modifier = Modifier.fillMaxWidth(),
-                                    enabled = castStatus !is CastStatus.Streaming && castStatus !is CastStatus.Preparing,
-                                ) { stereoSplit = !stereoSplit }
-                                if (!stereoSplit) {
-                                    Row(
-                                        modifier = Modifier.fillMaxWidth(),
-                                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                    ) {
-                                        listOf(
-                                            AudioChannelRoute.Stereo to "立体声",
-                                            AudioChannelRoute.LeftAsMono to "左声道",
-                                            AudioChannelRoute.RightAsMono to "右声道",
-                                        ).forEach { (route, label) ->
-                                            ProtocolButton(
-                                                label = label,
-                                                selected = channelRoute == route,
-                                                modifier = Modifier.weight(1f),
-                                                enabled = castStatus !is CastStatus.Streaming && castStatus !is CastStatus.Preparing,
-                                            ) { channelRoute = route }
-                                        }
-                                    }
-                                }
-                            }
-
-                            if (streaming != null) {
-                                Row(
-                                    modifier = Modifier.fillMaxWidth(),
-                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                ) {
-                                    if (streaming.supportsPlaybackControl) {
-                                        OutlinedButton(
-                                            onClick = if (streaming.receiverPaused) onResumeCast else onPauseCast,
-                                            modifier = Modifier.weight(1f),
-                                        ) {
-                                            Text(if (streaming.receiverPaused) "继续播放" else "暂停音箱")
-                                        }
-                                    }
-                                    OutlinedButton(onClick = onStopCast, modifier = Modifier.weight(1f)) {
-                                        Text("停止投送")
-                                    }
-                                }
-                            } else if (castStatus is CastStatus.Preparing) {
-                                OutlinedButton(onClick = onStopCast, modifier = Modifier.fillMaxWidth()) {
-                                    Text("取消连接")
-                                }
-                            }
-
-                            streaming?.receiverVolume?.let { currentVolume ->
-                                if (streaming.receiverControls.size > 1) {
-                                    var groupVolume by remember(currentVolume) {
-                                        mutableFloatStateOf(currentVolume.toFloat())
-                                    }
-                                    Text("全部音箱音量 ${groupVolume.toInt()}", style = MaterialTheme.typography.labelLarge)
-                                    Slider(
-                                        value = groupVolume,
-                                        onValueChange = { groupVolume = it },
-                                        onValueChangeFinished = { onSetVolume(groupVolume.toInt(), null) },
-                                        valueRange = 0f..100f,
-                                        steps = 99,
-                                        modifier = Modifier.fillMaxWidth().height(40.dp),
-                                    )
-                                }
-                            }
-
-                            discoveryError?.let { message ->
-                                MessageCard(message, isError = true)
-                            }
-                            if (!scanning && visibleRenderers.isEmpty() && discoveryError == null) {
-                                MessageCard("没有找到音箱。请确认手机和音箱在同一 Wi-Fi，并关闭访客网络隔离。")
-                            }
-                            visibleRenderers.forEach { renderer ->
-                                val selected = renderer.id in selectedRendererIds
-                                val selectedIndex = selectedRendererIds.indexOf(renderer.id)
-                                val receiver = streaming?.receiverControls?.getOrNull(selectedIndex)
-                                DeviceCard(
-                                    renderer = renderer,
-                                    selected = selected,
-                                    allowsMultiple = protocol == CastProtocol.MIPLAY,
-                                    enabled = castStatus !is CastStatus.Preparing,
-                                    channelLabel = if (stereoSplit && selectedIndex >= 0) {
-                                        if (selectedIndex == 0) "左声道" else "右声道"
-                                    } else {
-                                        null
-                                    },
-                                    receiverVolume = receiver?.volume,
-                                    onSetVolume = if (receiver?.volume != null) {
-                                        { volume -> onSetVolume(volume, selectedIndex) }
-                                    } else {
-                                        null
-                                    },
-                                ) { toggleRenderer(renderer) }
-                            }
-
-                            Text(
-                                if (castStatus is CastStatus.Streaming) {
-                                    if (protocol == CastProtocol.MIPLAY) {
-                                        "MiPlay 播放中更改勾选会在当前会话加入或移除音箱。"
-                                    } else {
-                                        "更改勾选会重新请求 Android 音频捕获授权，并按新设备组合重启投送。"
-                                    }
-                                } else {
-                                    "首次勾选时，Android 会依次请求录音权限和系统音频捕获授权。"
                                 },
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
                             )
                         }
                     }
                 }
 
-                item {
-                    Text(
-                        "Android 只允许捕获同意被录制的媒体/游戏音频；DRM 内容、通话和部分应用会保持静音。",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                    Spacer(Modifier.height(24.dp))
+                Box(Modifier.fillMaxSize().onGloballyPositioned { modalOrigin = it.positionInWindow() }) {
+                    val currentMaterial = appearance.material
+                    val onSelectMaterial: (MaterialStyle) -> Unit = { style ->
+                        appearance.onMaterialChange(style)
+                    }
+                    if (appearance.native != null) {
+                        NativeOptionPopupMenu(
+                            expanded = materialMenuOpen,
+                            anchorView = anchorView,
+                            options = MaterialStyle.entries.map { it.title },
+                            selectedIndex = MaterialStyle.entries.indexOf(currentMaterial),
+                            onSelect = { id -> MaterialStyle.entries.getOrNull(id)?.let(onSelectMaterial) },
+                            onDismissRequest = { materialMenuOpen = false },
+                        )
+                    } else {
+                        val colors = LocalIos27PageColors.current
+                        val actions = MaterialStyle.entries.map { candidate ->
+                            GlassMenuAction(
+                                text = candidate.title,
+                                selected = candidate == currentMaterial,
+                                onClick = {
+                                    onSelectMaterial(candidate)
+                                    materialMenuOpen = false
+                                },
+                            )
+                        }
+                        GlassBackdropProvider(backdrop) {
+                            GlassMenuMaterialScope {
+                                GlassMorphMenu(
+                                    expanded = materialMenuOpen && anchorRect != Rect.Zero,
+                                    anchor = anchorRect.translate(-modalOrigin),
+                                    actions = actions,
+                                    dark = dark,
+                                    onDismiss = { materialMenuOpen = false },
+                                    onReturnComplete = { if (!materialMenuOpen) materialMenuMounted = false },
+                                    highlightStyle = currentGlassHighlight(),
+                                    sourceSurface = { OptionPopupValue(currentMaterial.title, colors.secondaryLabel) },
+                                    sourceContent = { OptionPopupValue(currentMaterial.title, colors.secondaryLabel) },
+                                )
+                            }
+                        }
+                    }
+                }
+            },
+        ) { topPadding ->
+            TemplateTabPageTransition(activeTab, Modifier.fillMaxSize()) { page ->
+                Ios27PageContent(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .verticalScroll(
+                            when (page) {
+                                0 -> castScroll
+                                1 -> audioScroll
+                                else -> settingsScroll
+                            },
+                        )
+                        .padding(top = topPadding, bottom = 108.dp),
+                ) {
+                    Ios27PageHeader(AppTab.entries[page].title, compact = false)
+                    when (page) {
+                        0 -> CastTabContent(
+                            castStatus = castStatus,
+                            protocol = protocol,
+                            renderers = renderers,
+                            selectedRendererIds = selectedRendererIds,
+                            stereoSplit = stereoSplit,
+                            scanning = scanning,
+                            discoveryError = discoveryError,
+                            onRefresh = ::discover,
+                            onToggleRenderer = ::toggleRenderer,
+                            onPauseCast = onPauseCast,
+                            onResumeCast = onResumeCast,
+                            onStopCast = onStopCast,
+                            onSetVolume = onSetVolume,
+                        )
+                        1 -> AudioTabContent(
+                            protocol = protocol,
+                            sessionActive = sessionActive,
+                            playbackDelayMilliseconds = playbackDelayMilliseconds,
+                            stereoSplit = stereoSplit,
+                            channelRoute = channelRoute,
+                            selectedSourceLabel = selectedSource.label,
+                            onProtocolChange = {
+                                protocol = it
+                                selectedRendererIds = emptyList()
+                            },
+                            onDelayChange = { playbackDelayMilliseconds = it },
+                            onStereoSplitChange = { stereoSplit = it },
+                            onChannelRouteChange = { channelRoute = it },
+                            onOpenCaptureSheet = { captureSheetVisible = true },
+                        )
+                        else -> SettingsTabContent(
+                            material = appearance.material,
+                            sysUiEnabled = systemUiPrefs.load().enabled,
+                            hideMaterialValue = appearance.native == null && materialMenuMounted,
+                            onAnchorRect = { anchorRect = it },
+                            onAnchorView = { anchorView = it },
+                            onAnchorViewRelease = { if (anchorView === it) anchorView = null },
+                            onOpenMaterialMenu = {
+                                if (appearance.native == null && anchorRect != Rect.Zero) {
+                                    materialMenuMounted = true
+                                }
+                                materialMenuOpen = true
+                            },
+                            onOpenSystemUiSettings = onOpenSettings,
+                        )
+                    }
                 }
             }
         }
     }
 }
 
-private const val MAX_MIPLAY_RECEIVERS = 63
-
 @Composable
-private fun ProtocolButton(
-    label: String,
-    selected: Boolean,
-    modifier: Modifier = Modifier,
-    enabled: Boolean = true,
-    onClick: () -> Unit,
-) {
-    val semantics = modifier
-        .height(48.dp)
-        .semantics {
-            this.selected = selected
-            role = Role.RadioButton
-        }
-    if (selected) {
-        Button(onClick = onClick, enabled = enabled, modifier = semantics) { Text(label) }
-    } else {
-        OutlinedButton(onClick = onClick, enabled = enabled, modifier = semantics) { Text(label) }
-    }
-}
-
-@Composable
-private fun DeviceCard(
-    renderer: DlnaRenderer,
-    selected: Boolean,
-    allowsMultiple: Boolean,
-    enabled: Boolean,
-    channelLabel: String?,
-    receiverVolume: Int?,
-    onSetVolume: ((Int) -> Unit)?,
-    onClick: () -> Unit,
-) {
-    Card(
-        onClick = onClick,
-        enabled = enabled,
-        modifier = Modifier
-            .fillMaxWidth()
-            .semantics {
-                this.selected = selected
-                role = if (allowsMultiple) Role.Checkbox else Role.RadioButton
-            },
-        colors = CardDefaults.cardColors(
-            containerColor = if (selected) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surface,
-        ),
-    ) {
-        Row(
-            modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 14.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            if (allowsMultiple) {
-                Checkbox(checked = selected, onCheckedChange = null)
-            } else {
-                RadioButton(selected = selected, onClick = null)
-            }
-            Column(Modifier.padding(start = 12.dp).weight(1f)) {
-                Text(renderer.name, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Medium)
-                Text(
-                    listOfNotNull(channelLabel, renderer.host).joinToString(" · "),
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-            }
-        }
-        if (receiverVolume != null && onSetVolume != null) {
-            var pendingVolume by remember(receiverVolume) { mutableFloatStateOf(receiverVolume.toFloat()) }
-            Column(
-                modifier = Modifier.fillMaxWidth().padding(start = 16.dp, end = 16.dp, bottom = 10.dp),
-            ) {
-                Text("音量 ${pendingVolume.toInt()}", style = MaterialTheme.typography.labelLarge)
-                Slider(
-                    value = pendingVolume,
-                    onValueChange = { pendingVolume = it },
-                    onValueChangeFinished = { onSetVolume(pendingVolume.toInt()) },
-                    valueRange = 0f..100f,
-                    steps = 99,
-                    modifier = Modifier.fillMaxWidth().height(40.dp),
-                )
-            }
-        }
-    }
-}
-
-@Composable
-private fun StatusCard(
-    status: CastStatus,
+private fun CastTabContent(
+    castStatus: CastStatus,
     protocol: CastProtocol,
+    renderers: List<DlnaRenderer>,
+    selectedRendererIds: List<String>,
+    stereoSplit: Boolean,
+    scanning: Boolean,
+    discoveryError: String?,
+    onRefresh: () -> Unit,
+    onToggleRenderer: (DlnaRenderer) -> Unit,
+    onPauseCast: () -> Unit,
+    onResumeCast: () -> Unit,
+    onStopCast: () -> Unit,
+    onSetVolume: (Int, String?) -> Unit,
 ) {
-    val (title, detail) = when (status) {
-        CastStatus.Idle -> "等待投送" to "勾选一台音箱即可开始"
-        is CastStatus.Preparing -> "正在连接" to status.message
-        is CastStatus.Streaming -> "正在投送到 ${status.rendererName}" to status.detail
-        is CastStatus.Error -> "投送未启动" to status.message
+    val colors = LocalIos27PageColors.current
+    val streaming = castStatus as? CastStatus.Streaming
+    val (statusTitle, statusDetail) = when (castStatus) {
+        is CastStatus.Idle -> "等待投送" to "勾选一台音箱即可开始"
+        is CastStatus.Preparing -> "正在连接" to castStatus.message
+        is CastStatus.Streaming -> "正在投送到 ${castStatus.rendererName}" to castStatus.detail
+        is CastStatus.Error -> "投送未启动" to castStatus.message
     }
-    Card(
-        colors = CardDefaults.cardColors(
-            containerColor = when (status) {
-                is CastStatus.Error -> MaterialTheme.colorScheme.errorContainer
-                is CastStatus.Streaming -> MaterialTheme.colorScheme.primaryContainer
-                else -> MaterialTheme.colorScheme.surface
-            },
-        ),
-    ) {
-        Column(Modifier.fillMaxWidth().padding(20.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Text("投送状态", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
-                Text(
-                    if (protocol == CastProtocol.MIPLAY) "MiPlay" else "DLNA",
-                    style = MaterialTheme.typography.labelLarge,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
+
+    Ios27ListSection(title = "投送状态") {
+        val statusItems = buildList {
+            add(0)
+            if (streaming != null) {
+                if (streaming.supportsPlaybackControl) add(1)
+                add(2)
+                if (streaming.receiverVolume != null && streaming.receiverControls.size > 1) add(3)
+            } else if (castStatus is CastStatus.Preparing) {
+                add(2)
             }
-            HorizontalDivider()
-            Text(title, style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.SemiBold)
-            Text(detail, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        }
+        TemplateListRows(statusItems) { item ->
+            when (item) {
+                0 -> Ios27ListRow(
+                    title = statusTitle,
+                    detail = statusDetail,
+                    disclosure = false,
+                    trailing = {
+                        Text(
+                            if (protocol == CastProtocol.MIPLAY) "MiPlay" else "DLNA",
+                            style = Ios27Tokens.Type.Body,
+                            color = if (castStatus is CastStatus.Error) {
+                                Color(if (isSystemInDarkTheme()) 0xFFFF453A else 0xFFFF3B30)
+                            } else colors.secondaryLabel,
+                        )
+                    },
+                )
+                1 -> Ios27ListRow(
+                    title = if (streaming?.receiverPaused == true) "继续播放" else "暂停音箱",
+                    disclosure = false,
+                    onClick = if (streaming?.receiverPaused == true) onResumeCast else onPauseCast,
+                )
+                2 -> Ios27ListRow(
+                    title = if (castStatus is CastStatus.Preparing) "取消连接" else "停止投送",
+                    disclosure = false,
+                    onClick = onStopCast,
+                )
+                3 -> if (streaming != null) {
+                    ReceiverVolumeRow(
+                        volume = streaming.receiverControls.mapNotNull { it.volume }.maxOrNull() ?: 0,
+                        pending = if (streaming.receiverControls.any { it.pendingVolume != null }) {
+                            streaming.receiverControls.mapNotNull { it.displayVolume }.maxOrNull()
+                        } else null,
+                        revision = streaming.revision,
+                        sessionId = streaming.sessionId,
+                        label = "全部音箱音量",
+                        enabled = streaming.receiverControls.all {
+                            it.connectionState == "connected" && it.volume != null
+                        },
+                        onSetVolume = { volume -> onSetVolume(volume, null) },
+                    )
+                }
+            }
+        }
+    }
+
+    val visibleRenderers = if (protocol == CastProtocol.MIPLAY) {
+        systemUiRenderers(renderers, castStatus, castStatus.activeRendererIds().toSet(), true)
+    } else {
+        renderers.filter { it.avTransportControlUrl.isNotBlank() }
+    }
+
+    Ios27ListSection(
+        title = "播放设备",
+        footer = if (castStatus is CastStatus.Streaming) {
+            if (protocol == CastProtocol.MIPLAY) {
+                "MiPlay 播放中更改勾选会在当前会话加入或移除音箱。"
+            } else {
+                "更改勾选会重新请求 Android 音频捕获授权，并按新设备组合重启投送。"
+            }
+        } else {
+            "把手机正在播放的声音投到同一 Wi-Fi 下的小爱音箱；点击右下角刷新按钮可重新搜索。"
+        },
+    ) {
+        if (visibleRenderers.isEmpty()) {
+            TemplateListRows(listOf(0, 1)) { row ->
+                when (row) {
+                    0 -> Ios27ListRow(
+                        title = when {
+                            scanning -> "正在搜索音箱…"
+                            discoveryError != null -> discoveryError
+                            else -> "没有找到音箱，请确认在同一 Wi-Fi"
+                        },
+                        disclosure = false,
+                        trailing = if (scanning) {
+                            {
+                                CircularProgressIndicator(
+                                    modifier = Modifier.size(18.dp),
+                                    strokeWidth = 2.dp,
+                                    color = colors.accent,
+                                )
+                            }
+                        } else null,
+                    )
+                    1 -> Ios27ListRow(
+                        title = "刷新设备列表",
+                        disclosure = false,
+                        onClick = onRefresh,
+                    )
+                }
+            }
+        } else {
+            TemplateListRows(visibleRenderers) { renderer ->
+                val isSelected = renderer.id in selectedRendererIds
+                val selectedIndex = streaming?.receiverControls?.indexOfFirst {
+                    it.rendererId == renderer.id ||
+                        (it.rendererHost.isNotBlank() && it.rendererHost == renderer.host)
+                } ?: -1
+                val receiver = castStatus.controlFor(renderer.id, renderer.host)
+                val channelLabel = if (stereoSplit && selectedIndex >= 0) {
+                    if (selectedIndex == 0) "左声道" else "右声道"
+                } else null
+                val canControlVolume = receiver?.displayVolume != null &&
+                    receiver.volume != null &&
+                    receiver.connectionState == "connected"
+
+                Column(Modifier.fillMaxWidth()) {
+                    Ios27ListRow(
+                        title = renderer.name,
+                        detail = listOfNotNull(channelLabel, renderer.host).joinToString(" · "),
+                        disclosure = false,
+                        modifier = Modifier.semantics { selected = isSelected },
+                        onClick = { onToggleRenderer(renderer) },
+                        trailing = {
+                            if (isSelected) {
+                                Icon(
+                                    Icons.Rounded.Check,
+                                    contentDescription = "已选择",
+                                    tint = colors.accent,
+                                    modifier = Modifier.size(22.dp),
+                                )
+                            }
+                        },
+                    )
+                    if (canControlVolume) {
+                        ReceiverVolumeRow(
+                            volume = receiver.volume!!,
+                            pending = receiver.pendingVolume,
+                            revision = castStatus.revision,
+                            sessionId = castStatus.sessionId,
+                            label = "音量",
+                            enabled = castStatus !is CastStatus.Preparing && isSelected,
+                            onSetVolume = { volume ->
+                                onSetVolume(volume, receiver.rendererId.ifBlank { renderer.id })
+                            },
+                        )
+                    }
+                }
+            }
         }
     }
 }
 
 @Composable
-private fun MessageCard(message: String, isError: Boolean = false) {
-    Card(
-        colors = CardDefaults.cardColors(
-            containerColor = if (isError) MaterialTheme.colorScheme.errorContainer else MaterialTheme.colorScheme.surfaceVariant,
-        ),
+private fun ReceiverVolumeRow(
+    volume: Int,
+    pending: Int?,
+    revision: Long,
+    sessionId: String?,
+    label: String,
+    enabled: Boolean,
+    onSetVolume: (Int) -> Unit,
+) {
+    val edit = remember(sessionId) { CastUiSync.VolumeEdit() }
+    var displayed by remember(sessionId) { mutableFloatStateOf((pending ?: volume).toFloat()) }
+    var submission by remember(sessionId) { mutableIntStateOf(0) }
+    LaunchedEffect(volume, pending, revision, submission, sessionId) {
+        displayed = edit.resolve(volume, pending ?: -1, revision, SystemClock.elapsedRealtime()).toFloat()
+        delay(CastUiSync.VolumeEdit.ACK_TIMEOUT_MS + 50)
+        displayed = edit.resolve(volume, pending ?: -1, revision, SystemClock.elapsedRealtime()).toFloat()
+    }
+    TemplateSlider(
+        title = "$label · ${displayed.toInt()}",
+        value = displayed,
+        valueRange = 0f..100f,
+        steps = 99,
+        enabled = enabled,
+        onValueChange = {
+            displayed = it
+            edit.preview(it.toInt())
+        },
+        onValueChangeFinished = {
+            edit.commit(revision, SystemClock.elapsedRealtime())
+            submission++
+            onSetVolume(displayed.toInt())
+        },
+    )
+}
+
+@Composable
+private fun AudioTabContent(
+    protocol: CastProtocol,
+    sessionActive: Boolean,
+    playbackDelayMilliseconds: Float,
+    stereoSplit: Boolean,
+    channelRoute: AudioChannelRoute,
+    selectedSourceLabel: String,
+    onProtocolChange: (CastProtocol) -> Unit,
+    onDelayChange: (Float) -> Unit,
+    onStereoSplitChange: (Boolean) -> Unit,
+    onChannelRouteChange: (AudioChannelRoute) -> Unit,
+    onOpenCaptureSheet: () -> Unit,
+) {
+    val colors = LocalIos27PageColors.current
+    Ios27ListSection(
+        title = "传输方式",
+        footer = if (protocol == CastProtocol.MIPLAY) {
+            "小米原生 8899 + WFD 音频链路；默认提前量 1000 ms，双音箱使用同一时间基准。"
+        } else {
+            "UPnP PCM/WAV 兼容链路。"
+        },
     ) {
-        Text(message, modifier = Modifier.fillMaxWidth().padding(16.dp), style = MaterialTheme.typography.bodyMedium)
+        val protocolItems = buildList {
+            add(CastProtocol.MIPLAY)
+            add(CastProtocol.DLNA)
+            if (protocol == CastProtocol.MIPLAY) add(null)
+        }
+        TemplateListRows(protocolItems) { item ->
+            if (item != null) {
+                val checked = protocol == item
+                Ios27ListRow(
+                    title = if (item == CastProtocol.MIPLAY) "MiPlay" else "DLNA",
+                    disclosure = false,
+                    modifier = Modifier.semantics { selected = checked },
+                    onClick = if (!sessionActive) ({ onProtocolChange(item) }) else null,
+                    trailing = {
+                        if (checked) {
+                            Icon(
+                                Icons.Rounded.Check,
+                                contentDescription = "已选择",
+                                tint = colors.accent,
+                                modifier = Modifier.size(22.dp),
+                            )
+                        }
+                    },
+                )
+            } else {
+                TemplateSlider(
+                    title = "MiPlay 播放提前量 · ${playbackDelayMilliseconds.toInt()} ms",
+                    value = playbackDelayMilliseconds,
+                    valueRange = 0f..2_000f,
+                    steps = 39,
+                    enabled = !sessionActive,
+                    defaultValue = 1_000f,
+                    onValueChange = onDelayChange,
+                    onReset = { onDelayChange(1_000f) },
+                )
+            }
+        }
+    }
+
+    if (protocol == CastProtocol.MIPLAY) {
+        Ios27ListSection(title = "声道设置") {
+            val channelItems = buildList<AudioChannelRoute?> {
+                add(null)
+                if (!stereoSplit) {
+                    add(AudioChannelRoute.Stereo)
+                    add(AudioChannelRoute.LeftAsMono)
+                    add(AudioChannelRoute.RightAsMono)
+                }
+            }
+            TemplateListRows(channelItems) { route ->
+                if (route == null) {
+                    TemplateSwitchRow(
+                        title = "立体声拆分",
+                        checked = stereoSplit,
+                        enabled = !sessionActive,
+                        onCheckedChange = onStereoSplitChange,
+                    )
+                } else {
+                    val checked = channelRoute == route
+                    val label = when (route) {
+                        AudioChannelRoute.Stereo -> "立体声"
+                        AudioChannelRoute.LeftAsMono -> "左声道"
+                        AudioChannelRoute.RightAsMono -> "右声道"
+                    }
+                    Ios27ListRow(
+                        title = label,
+                        disclosure = false,
+                        modifier = Modifier.semantics { selected = checked },
+                        onClick = if (!sessionActive) ({ onChannelRouteChange(route) }) else null,
+                        trailing = {
+                            if (checked) {
+                                Icon(
+                                    Icons.Rounded.Check,
+                                    contentDescription = "已选择",
+                                    tint = colors.accent,
+                                    modifier = Modifier.size(22.dp),
+                                )
+                            }
+                        },
+                    )
+                }
+            }
+        }
+    }
+
+    Ios27ListSection(
+        title = "音频来源",
+        footer = "Android 只允许捕获同意被录制的媒体/游戏音频；DRM 内容、通话和部分应用会保持静音。",
+    ) {
+        Ios27ListRow(
+            title = "捕获来源",
+            detail = selectedSourceLabel,
+            disclosure = true,
+            onClick = onOpenCaptureSheet,
+        )
+    }
+}
+
+@Composable
+private fun SettingsTabContent(
+    material: MaterialStyle,
+    sysUiEnabled: Boolean,
+    hideMaterialValue: Boolean,
+    onAnchorRect: (Rect) -> Unit,
+    onAnchorView: (View) -> Unit,
+    onAnchorViewRelease: (View) -> Unit,
+    onOpenMaterialMenu: () -> Unit,
+    onOpenSystemUiSettings: () -> Unit,
+) {
+    val colors = LocalIos27PageColors.current
+    Ios27ListSection(title = "外观") {
+        OptionPopupRow(
+            title = "界面材质",
+            valueText = material.title,
+            hideValue = hideMaterialValue,
+            onAnchorRect = onAnchorRect,
+            onAnchorView = onAnchorView,
+            onAnchorViewRelease = onAnchorViewRelease,
+            onClick = onOpenMaterialMenu,
+        )
+    }
+
+    Ios27ListSection(
+        title = "SystemUI 投送",
+        footer = "在系统媒体输出面板显示并直接控制小爱音箱；需要 LSPosed 激活并勾选系统界面。",
+    ) {
+        Ios27ListRow(
+            title = "SystemUI 模块设置",
+            detail = if (sysUiEnabled) "已开启" else "已关闭",
+            disclosure = true,
+            onClick = onOpenSystemUiSettings,
+        )
+    }
+
+    Ios27ListSection(title = "关于") {
+        TemplateListRows(listOf(0, 1)) { row ->
+            when (row) {
+                0 -> Ios27ListRow(
+                    title = "版本",
+                    disclosure = false,
+                    trailing = {
+                        Text(
+                            BuildConfig.VERSION_NAME,
+                            style = Ios27Tokens.Type.Body,
+                            color = colors.secondaryLabel,
+                        )
+                    },
+                )
+                1 -> Ios27ListRow(
+                    title = "Android SDK",
+                    disclosure = false,
+                    trailing = {
+                        Text(
+                            "${Build.VERSION.RELEASE} (API ${Build.VERSION.SDK_INT})",
+                            style = Ios27Tokens.Type.Body,
+                            color = colors.secondaryLabel,
+                        )
+                    },
+                )
+            }
+        }
     }
 }

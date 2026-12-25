@@ -35,8 +35,8 @@ public sealed class UiText
         "Cast only the selected app and its child processes");
     public string SpeakersOnly => SystemLanguage.Select("仅音箱播放", "Speakers only");
     public string SpeakersOnlyTooltip => SystemLanguage.Select(
-        "开启后自动切换到 DLNA Cast 虚拟扬声器，电脑不出声，仅所选音箱播放",
-        "Automatically route audio to the DLNA Cast virtual speaker so only the selected speakers play");
+        "开启后电脑不出声、仅所选音箱播放。已安装虚拟音频驱动时自动切换虚拟扬声器；未安装驱动时仅全局模式支持，单应用模式需安装驱动",
+        "Play only on the selected speakers with no PC sound. Uses the virtual speaker when installed; without the driver, only all-output mode is supported and single-app mode requires the driver");
     public string NoAudioSources => SystemLanguage.Select("未找到可用音频来源", "No audio sources found");
     public string Refresh => SystemLanguage.Select("刷新", "Refresh");
     public string RefreshAudioSources => SystemLanguage.Select("刷新音频来源", "Refresh audio sources");

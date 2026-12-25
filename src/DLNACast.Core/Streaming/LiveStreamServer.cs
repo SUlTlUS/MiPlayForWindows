@@ -168,8 +168,11 @@ public sealed class LiveStreamServer : ILiveStreamServer
             }
 
             session.MarkClientConnected();
-            frames.TrimToLatest(PcmFrameBuffer.TargetBufferFrames);
-            await frames.PrepareForPlaybackAsync(cancellationToken: cancellationToken).ConfigureAwait(false);
+            const int dlnaStartupFrames = 2;
+            frames.TrimToLatest(dlnaStartupFrames);
+            await frames.PrepareForPlaybackAsync(
+                targetMilliseconds: PcmFrameBuffer.FrameMilliseconds * dlnaStartupFrames,
+                cancellationToken: cancellationToken).ConfigureAwait(false);
             var connectedAt = DateTimeOffset.UtcNow;
             try
             {

@@ -28,6 +28,23 @@ public static class MiPlayWfdSourceRtspMessages
         "wfd_video_bitrate\r\n" +
         "wfd_current_video_info\r\n";
 
+    /// <summary>
+    /// Extended capability query aligned with HyperOS 2.0 libaudiomirror-jni.so
+    /// (adds wfd_audio_codecs_v2 ahead of legacy wfd_client_rtp_ports).
+    /// </summary>
+    public const string CapabilityQueryBodyV2 =
+        "wfd_video_formats\r\n" +
+        "wfd_audio_codecs\r\n" +
+        "wfd_audio_codecs_v2\r\n" +
+        "wfd_client_rtp_ports\r\n" +
+        "wfd_tcp_enable\r\n" +
+        "wfd_tcp_multi_session_enable\r\n" +
+        "wfd_image_enable\r\n" +
+        "wfd_dynamic_video_enable\r\n" +
+        "wfd_standby_resume_capability\r\n" +
+        "wfd_video_bitrate\r\n" +
+        "wfd_current_video_info\r\n";
+
     public static byte[] EncodeOptions(
         DateTimeOffset timestamp,
         IPAddress sourceAddress,
@@ -97,6 +114,12 @@ public static class MiPlayWfdSourceRtspMessages
         return EncodeParametersRequest("GET_PARAMETER", 2, timestamp, body);
     }
 
+    public static byte[] EncodeCapabilityQuery(DateTimeOffset timestamp, bool includeV2AudioCodecs)
+    {
+        var body = Encoding.ASCII.GetBytes(includeV2AudioCodecs ? CapabilityQueryBodyV2 : CapabilityQueryBody);
+        return EncodeParametersRequest("GET_PARAMETER", 2, timestamp, body);
+    }
+
     public static byte[] EncodeSelectedParameters(
         DateTimeOffset timestamp,
         IPAddress sourceAddress)
@@ -109,6 +132,26 @@ public static class MiPlayWfdSourceRtspMessages
 
         var body = Encoding.ASCII.GetBytes(
             "wfd_audio_codecs: AAC 00000001 00\r\n" +
+            "wfd_client_rtp_ports: RTP/AVP/TCP;interleaved mode=play\r\n" +
+            $"wfd_presentation_URL: rtsp://{sourceAddress}/wfd1.0/streamid=0 none\r\n");
+        return EncodeParametersRequest("SET_PARAMETER", 3, timestamp, body);
+    }
+
+    public static byte[] EncodeSelectedParameters(
+        DateTimeOffset timestamp,
+        IPAddress sourceAddress,
+        MiPlayNegotiatedAudioFormat audioFormat)
+    {
+        ArgumentNullException.ThrowIfNull(sourceAddress);
+        ArgumentNullException.ThrowIfNull(audioFormat);
+        if (sourceAddress.GetAddressBytes().Length != 4)
+        {
+            throw new NotSupportedException("The captured WFD presentation URL supports IPv4 only.");
+        }
+
+        var codecLine = audioFormat.ToHeaderLine() + "\r\n";
+        var body = Encoding.ASCII.GetBytes(
+            codecLine +
             "wfd_client_rtp_ports: RTP/AVP/TCP;interleaved mode=play\r\n" +
             $"wfd_presentation_URL: rtsp://{sourceAddress}/wfd1.0/streamid=0 none\r\n");
         return EncodeParametersRequest("SET_PARAMETER", 3, timestamp, body);

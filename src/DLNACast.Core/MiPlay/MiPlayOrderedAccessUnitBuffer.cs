@@ -79,7 +79,7 @@ internal sealed class MiPlayOrderedAccessUnitBuffer
         channel.Writer.TryComplete(exception);
 }
 
-internal readonly record struct MiPlayEncodedAccessUnit(
+public readonly record struct MiPlayEncodedAccessUnit(
     byte[] Bytes,
     ulong PresentationTimeMicroseconds,
     bool ReanchorPresentationTimeline = false);
