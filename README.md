@@ -7,7 +7,7 @@
 ![Platform](https://img.shields.io/badge/Platform-Windows%2011%20x64-0078D4?style=flat-square&logo=windows11)
 ![Stack](https://img.shields.io/badge/Built%20with-.NET%2010%20%C2%B7%20WinUI%203-512BD4?style=flat-square)
 ![Core](https://img.shields.io/badge/Core-MiPlayCore%20(Rust)-DEA584?style=flat-square&logo=rust)
-![License](https://img.shields.io/badge/License-MITNC--1.1-lightgrey?style=flat-square)
+![License: GPL v3](https://img.shields.io/badge/License-GPLv3-blue.svg?style=flat-square)
 
 [简介](#简介) · [核心特性](#核心特性) · [功能状态与实机验证](#功能状态与实机验证) · [快速开始](#快速开始) · [从源码构建](#从源码构建) · [生态项目](#miplay-生态项目)
 
@@ -144,4 +144,4 @@ GitHub Actions 工作流（`Release Velopack`）会在推送 / PR 到 `main` 时
 
 ## 许可证
 
-本项目基于 [MITNC-1.1（MIT + No Capture License）](LICENSE) 发布。请注意该许可证属于源码可用许可证（Source-Available），包含特定排除与限制条款，使用前请查阅完整许可文本。
+本项目基于 [GNU General Public License v3.0 (GPL-3.0)](LICENSE) 开源发布。
