@@ -674,31 +674,6 @@
                                                            VerticalAlignment="Center" />
                                             </StackPanel>
                                         </Button>
-                                        <Button Height="32"
-                                                MinHeight="32"
-                                                Padding="10,0"
-                                                CornerRadius="12"
-                                                Command="{Binding TestLatencyCommand}"
-                                                ToolTipService.ToolTip="{Binding LatencyTestToolTip}"
-                                                AutomationProperties.Name="{Binding LatencyTestToolTip}">
-                                            <StackPanel Orientation="Horizontal" Spacing="6">
-                                                <Grid Width="14" Height="14">
-                                                    <FontIcon Glyph="&#xE720;"
-                                                              FontSize="12"
-                                                              Foreground="{ThemeResource TextFillColorSecondaryBrush}"
-                                                              Visibility="{Binding LatencyTestIconVisibility}" />
-                                                    <ProgressRing Width="14"
-                                                                  Height="14"
-                                                                  IsActive="{Binding IsLatencyTesting}"
-                                                                  Foreground="{ThemeResource TextFillColorSecondaryBrush}"
-                                                                  Visibility="{Binding LatencyTestProgressVisibility}" />
-                                                </Grid>
-                                                <TextBlock Text="{Binding LatencyTestText}"
-                                                           FontSize="12"
-                                                           FontWeight="SemiBold"
-                                                           VerticalAlignment="Center" />
-                                            </StackPanel>
-                                        </Button>
                                     </StackPanel>
                                 </StackPanel>
                             </Grid>

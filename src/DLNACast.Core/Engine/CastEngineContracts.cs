@@ -181,6 +181,4 @@ public interface ICastEngine : IAsyncDisposable
         RendererDevice device,
         Func<RendererDevice, AudioChannelRoute, bool> isStillAssigned,
         CancellationToken cancellationToken = default);
-
-    Task<AcousticLatencyMeasurement> RunAcousticLatencyTestAsync(CancellationToken cancellationToken = default);
 }

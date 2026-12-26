@@ -65,10 +65,6 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
     private string _summaryLatencyValue = "--";
     private string _summaryDropsValue = "0 / 0";
     private string _errorText = string.Empty;
-    private string _latencyTestText = SystemLanguage.Select("测试延迟", "Test latency");
-    private string _latencyTestToolTip = SystemLanguage.Select(
-        "播放短测试音，并用电脑默认麦克风测量返回时间",
-        "Play a short probe and measure its return through the default PC microphone");
     private AppSettings _settings = new();
     private Task? _periodicRefresh;
     private DateTimeOffset _nextDiagnosticsLogAt;
@@ -77,7 +73,6 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
     private double _stereoMasterVolume = 30;
     private int _stereoSelectionRevision;
     private bool _isInitialized;
-    private bool _isLatencyTesting;
     private bool _isMiPlayPlaybackControlBusy;
     private bool _isCheckingForUpdates;
     private bool _isDownloadingUpdate;
@@ -86,7 +81,6 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
     private int _updateDownloadProgress;
     private string _updateBannerMessage = string.Empty;
     private string? _availableUpdateVersion;
-    private CancellationTokenSource? _latencyTestCancellation;
 
     public MainViewModel(ICastEngine engine, DispatcherQueue dispatcher)
     {
@@ -113,7 +107,6 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
         DownloadUpdateCommand = new AsyncRelayCommand(DownloadUpdateAsync, () => HasAvailableUpdate && !IsDownloadingUpdate && !IsUpdateReadyToRestart);
         RestartToUpdateCommand = new AsyncRelayCommand(RestartToUpdateAsync, () => IsUpdateReadyToRestart);
         DismissUpdateBannerCommand = new RelayCommand(DismissUpdateBanner);
-        TestLatencyCommand = new AsyncRelayCommand(RunLatencyTestAsync, () => CanTestLatency);
         ToggleMiPlayPlaybackCommand = new AsyncRelayCommand(
             ToggleMiPlayPlaybackAsync,
             CanToggleMiPlayPlayback);
@@ -135,7 +128,6 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
     public AsyncRelayCommand DownloadUpdateCommand { get; }
     public AsyncRelayCommand RestartToUpdateCommand { get; }
     public RelayCommand DismissUpdateBannerCommand { get; }
-    public AsyncRelayCommand TestLatencyCommand { get; }
     public AsyncRelayCommand ToggleMiPlayPlaybackCommand { get; }
 
     public AudioSourceItem? SelectedSource
@@ -377,7 +369,6 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
             if (!SetField(ref _isBusy, value)) return;
             RefreshRenderersCommand.RaiseCanExecuteChanged();
             RefreshSourcesCommand.RaiseCanExecuteChanged();
-            TestLatencyCommand.RaiseCanExecuteChanged();
             ToggleMiPlayPlaybackCommand.RaiseCanExecuteChanged();
             foreach (var renderer in Renderers) renderer.IsSelectionEnabled = !value;
             OnPropertyChanged(nameof(CanUseProcessCapture));
@@ -391,36 +382,6 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
     public string NetworkSummary { get => _networkSummary; private set => SetField(ref _networkSummary, value); }
     public string StatusText { get => _statusText; private set => SetField(ref _statusText, value); }
     public string ProfileText { get => _profileText; private set => SetField(ref _profileText, value); }
-
-    public bool IsLatencyTesting
-    {
-        get => _isLatencyTesting;
-        private set
-        {
-            if (!SetField(ref _isLatencyTesting, value)) return;
-            OnPropertyChanged(nameof(LatencyTestIconVisibility));
-            OnPropertyChanged(nameof(LatencyTestProgressVisibility));
-            TestLatencyCommand.RaiseCanExecuteChanged();
-        }
-    }
-
-    public bool CanTestLatency => IsLatencyTestSessionReady && !IsBusy && !IsLatencyTesting;
-
-    private bool IsLatencyTestSessionReady
-    {
-        get
-        {
-            var (dlna, miPlay) = _engine.GetActiveDiagnostics();
-            if (dlna.Length == 0 && miPlay.Length == 0) return false;
-            return dlna.All(d => d.State == CastSessionState.Streaming) &&
-                   miPlay.All(d => d.State == MiPlayCastState.Streaming);
-        }
-    }
-
-    public string LatencyTestText { get => _latencyTestText; private set => SetField(ref _latencyTestText, value); }
-    public string LatencyTestToolTip { get => _latencyTestToolTip; private set => SetField(ref _latencyTestToolTip, value); }
-    public Visibility LatencyTestIconVisibility => IsLatencyTesting ? Visibility.Collapsed : Visibility.Visible;
-    public Visibility LatencyTestProgressVisibility => IsLatencyTesting ? Visibility.Visible : Visibility.Collapsed;
 
     public bool IsMiPlayPlaybackControlBusy
     {
@@ -721,7 +682,6 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
 
     public async Task StopCastingAsync()
     {
-        _latencyTestCancellation?.Cancel();
         IsBusy = true;
         try
         {
@@ -1358,61 +1318,6 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
         }
     }
 
-    private async Task RunLatencyTestAsync()
-    {
-        if (!CanTestLatency) return;
-        var cancellation = CancellationTokenSource.CreateLinkedTokenSource(_lifetime.Token);
-        cancellation.CancelAfter(TimeSpan.FromSeconds(12));
-        if (Interlocked.CompareExchange(ref _latencyTestCancellation, cancellation, null) is not null)
-        {
-            cancellation.Dispose();
-            return;
-        }
-
-        IsLatencyTesting = true;
-        LatencyTestText = SystemLanguage.Select("测试中…", "Testing…");
-        LatencyTestToolTip = SystemLanguage.Select("请保持房间安静，等待音箱播放短测试音", "Keep the room quiet and wait for the speaker to play the short probe");
-        ErrorText = string.Empty;
-        try
-        {
-            var measurement = await _engine.RunAcousticLatencyTestAsync(cancellation.Token);
-            var ms = Math.Max(0, (int)Math.Round(measurement.Latency.TotalMilliseconds));
-            LatencyTestText = SystemLanguage.Select($"延迟 {ms} ms", $"Latency {ms} ms");
-            LatencyTestToolTip = SystemLanguage.Select($"电脑默认麦克风检测到测试音，声学延迟约 {ms} 毫秒", $"The default PC microphone detected the probe; acoustic latency is about {ms} ms");
-            _engine.Logger.Info(SystemLanguage.Select(
-                $"声学延迟测试完成：{ms} 毫秒，相关度 {measurement.Confidence:F3}，检测方式={(measurement.UsedWakeToneFallback ? "提示音回退" : "探针相关")}",
-                $"Acoustic latency test completed: {ms} ms, correlation {measurement.Confidence:F3}, method={(measurement.UsedWakeToneFallback ? "wake fallback" : "probe correlation")}"));
-        }
-        catch (OperationCanceledException) when (cancellation.IsCancellationRequested)
-        {
-            if (!_lifetime.IsCancellationRequested && IsCasting)
-            {
-                ErrorText = SystemLanguage.Select("延迟测试超时，请确认电脑麦克风可用并调高音箱音量。", "The latency test timed out. Check the PC microphone and raise the speaker volume.");
-            }
-            ResetLatencyTestDisplay();
-        }
-        catch (Exception exception)
-        {
-            ErrorText = exception.Message;
-            ResetLatencyTestDisplay();
-            _engine.Logger.Error(SystemLanguage.Select("声学延迟测试失败", "Acoustic latency test failed"), exception);
-        }
-        finally
-        {
-            if (ReferenceEquals(Interlocked.CompareExchange(ref _latencyTestCancellation, null, cancellation), cancellation))
-            {
-                cancellation.Dispose();
-            }
-            IsLatencyTesting = false;
-        }
-    }
-
-    private void ResetLatencyTestDisplay()
-    {
-        LatencyTestText = SystemLanguage.Select("测试延迟", "Test latency");
-        LatencyTestToolTip = SystemLanguage.Select("播放短测试音，并用电脑默认麦克风测量返回时间", "Play a short probe and measure its return through the default PC microphone");
-    }
-
     private async Task<bool> ProbeMiPlaySupportAsync(IPAddress address, CancellationToken cancellationToken)
     {
         if (_miPlaySupportCache.TryGetValue(address, out var cached))
@@ -1923,9 +1828,7 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
         OnPropertyChanged(nameof(CanUseStereoSplit));
         OnPropertyChanged(nameof(MiPlayPlaybackControlVisibility));
         RefreshSourcesCommand.RaiseCanExecuteChanged();
-        TestLatencyCommand.RaiseCanExecuteChanged();
         RaiseMiPlayPlaybackControlStateChanged();
-        if (!IsCasting && !IsLatencyTesting) ResetLatencyTestDisplay();
     }
 
     private void UpdateCastDurationState(bool isCasting)

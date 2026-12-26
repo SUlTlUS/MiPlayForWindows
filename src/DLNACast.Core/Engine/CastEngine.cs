@@ -20,7 +20,6 @@ public sealed class CastEngine : ICastEngine
     private readonly Func<MiPlaySystemAudioTransmitter> _miPlayTransmitterFactory;
     private readonly ILocalOutputManager _localOutputs;
     private readonly IRendererController _controller;
-    private readonly IAcousticLatencyTester _acousticLatencyTester;
     private readonly bool _ownsDiscovery;
     private readonly bool _ownsController;
 
@@ -51,7 +50,6 @@ public sealed class CastEngine : ICastEngine
         IRendererController controller,
         AppSettingsStore settingsStore,
         AppLogger logger,
-        IAcousticLatencyTester? acousticLatencyTester = null,
         bool ownsDiscovery = false,
         bool ownsController = false)
     {
@@ -63,7 +61,6 @@ public sealed class CastEngine : ICastEngine
         _controller = controller ?? throw new ArgumentNullException(nameof(controller));
         SettingsStore = settingsStore ?? throw new ArgumentNullException(nameof(settingsStore));
         Logger = logger ?? throw new ArgumentNullException(nameof(logger));
-        _acousticLatencyTester = acousticLatencyTester ?? new WindowsAcousticLatencyTester();
         _ownsDiscovery = ownsDiscovery;
         _ownsController = ownsController;
     }
@@ -1071,38 +1068,6 @@ public sealed class CastEngine : ICastEngine
         {
             _groupGate.Release();
         }
-    }
-
-    public Task<AcousticLatencyMeasurement> RunAcousticLatencyTestAsync(CancellationToken cancellationToken = default) =>
-        _acousticLatencyTester.MeasureAsync(EmitLatencyProbeAsync, cancellationToken);
-
-    private async Task<long> EmitLatencyProbeAsync(CancellationToken cancellationToken)
-    {
-        DlnaSessionHandle[] dlnaSessions;
-        MiPlaySessionHandle[] miPlaySessions;
-        lock (_sessionGate)
-        {
-            dlnaSessions = [.. _dlnaSessions.Values.Where(s => s.Coordinator.Diagnostics.State == CastSessionState.Streaming)];
-            miPlaySessions = [.. _miPlaySessions.Values.Where(s => s.Transmitter.Diagnostics.State == MiPlayCastState.Streaming)];
-        }
-
-        if (miPlaySessions.Length > 0)
-        {
-            await Task.WhenAll(miPlaySessions.Skip(1).Select(s => s.Transmitter.PrepareLatencyProbeAsync(cancellationToken)))
-                .ConfigureAwait(false);
-            return await miPlaySessions[0].Transmitter.StartLatencyProbeAsync(cancellationToken).ConfigureAwait(false);
-        }
-
-        if (dlnaSessions.Length > 0)
-        {
-            var starts = await Task.WhenAll(dlnaSessions.Select(s => s.Coordinator.StartLatencyProbeAsync(cancellationToken)))
-                .ConfigureAwait(false);
-            return starts.Min();
-        }
-
-        throw new InvalidOperationException(SystemLanguage.Select(
-            "没有正在运行的投送会话。",
-            "There is no active cast session."));
     }
 
     private async Task<CastTargetResult> StartDlnaTargetInternalAsync(

@@ -47,7 +47,6 @@ public static class CastEngineFactory
             controller,
             store,
             logger,
-            new WindowsAcousticLatencyTester(),
             ownsDiscovery: true,
             ownsController: true);
     }
