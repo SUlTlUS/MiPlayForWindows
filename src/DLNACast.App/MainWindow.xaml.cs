@@ -1,13 +1,14 @@
 using DLNACast.App.ViewModels;
+using DLNACast.Core.Audio;
 using System.ComponentModel;
 using System.IO;
 using System.Runtime.InteropServices;
 using Microsoft.UI;
+using Microsoft.UI.Dispatching;
 using Microsoft.UI.Windowing;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Media;
-using Microsoft.UI.Xaml.Media.Animation;
 using Windows.Graphics;
 using Windows.UI.ViewManagement;
 using WinRT.Interop;
@@ -20,10 +21,15 @@ public sealed partial class MainWindow : Microsoft.UI.Xaml.Window
     private const double InitialHeightInDips = 800;
     private const double WorkAreaMarginInDips = 48;
 
+    private const double MinWaveScaleY = 0.16;
+    private const double StaticWaveScaleY = 0.35;
+
     private readonly MainViewModel _viewModel;
     private readonly App _application;
     private readonly AppWindow _appWindow;
-    private readonly Storyboard _activeWaveformStoryboard;
+    private readonly DispatcherQueueTimer _spectrumTimer;
+    private readonly ScaleTransform[] _waveBarScales;
+    private readonly float[] _smoothedSpectrum = new float[AudioSpectrumMonitor.BandCount];
     private bool _initialized;
     private bool _waveformAnimationRunning;
     private bool _isVirtualDriverDialogOpen;
@@ -35,7 +41,18 @@ public sealed partial class MainWindow : Microsoft.UI.Xaml.Window
         StartupTrace.Write("MainWindow: after InitializeComponent");
         _viewModel = viewModel;
         _application = application;
-        _activeWaveformStoryboard = (Storyboard)Root.Resources["ActiveWaveformStoryboard"];
+        _waveBarScales =
+        [
+            ActiveWaveScale1,
+            ActiveWaveScale2,
+            ActiveWaveScale3,
+            ActiveWaveScale4,
+            ActiveWaveScale5,
+        ];
+        _spectrumTimer = DispatcherQueue.CreateTimer();
+        _spectrumTimer.Interval = TimeSpan.FromMilliseconds(33);
+        _spectrumTimer.IsRepeating = true;
+        _spectrumTimer.Tick += OnSpectrumTimerTick;
         Root.DataContext = viewModel;
         Root.SizeChanged += OnRootSizeChanged;
         _viewModel.PropertyChanged += OnViewModelPropertyChanged;
@@ -62,56 +79,85 @@ public sealed partial class MainWindow : Microsoft.UI.Xaml.Window
         if (args.PropertyName == nameof(MainViewModel.IsCasting)) UpdateWaveformAnimation();
     }
 
-    private async void OnVirtualDriverInstallPromptRequested(object? sender, EventArgs args)
+    private void OnVirtualDriverInstallPromptRequested(object? sender, EventArgs args)
     {
         if (_isVirtualDriverDialogOpen || Root.XamlRoot is null) return;
         _isVirtualDriverDialogOpen = true;
-        try
+        DispatcherQueue.TryEnqueue(async () =>
         {
-            var hasPackage = _viewModel.HasVirtualDriverPackage;
-            var dialog = new ContentDialog
+            try
             {
-                XamlRoot = Root.XamlRoot,
-                Title = _viewModel.Text.VirtualDriverDialogTitle,
-                Content = hasPackage
-                    ? _viewModel.Text.VirtualDriverDialogMessage
-                    : _viewModel.Text.VirtualDriverPackageMissingMessage,
-                PrimaryButtonText = hasPackage ? _viewModel.Text.InstallVirtualDriver : null,
-                SecondaryButtonText = hasPackage ? _viewModel.Text.OpenVirtualDriverPackage : null,
-                CloseButtonText = _viewModel.Text.Later,
-                DefaultButton = hasPackage ? ContentDialogButton.Primary : ContentDialogButton.Close,
-            };
+                if (Root.XamlRoot is null) return;
+                var dialog = new ContentDialog
+                {
+                    XamlRoot = Root.XamlRoot,
+                    Title = _viewModel.Text.VirtualDriverDialogTitle,
+                    Content = _viewModel.Text.VirtualDriverDialogMessage,
+                    PrimaryButtonText = _viewModel.Text.DownloadVbCable,
+                    CloseButtonText = _viewModel.Text.Later,
+                    DefaultButton = ContentDialogButton.Primary,
+                };
 
-            var result = await dialog.ShowAsync();
-            if (result == ContentDialogResult.Primary)
-            {
-                await _viewModel.InstallVirtualDriverAsync();
+                var result = await dialog.ShowAsync();
+                if (result == ContentDialogResult.Primary)
+                {
+                    _viewModel.OpenVbCableDownload();
+                }
             }
-            else if (result == ContentDialogResult.Secondary)
+            finally
             {
-                _viewModel.OpenVirtualDriverPackage();
+                _isVirtualDriverDialogOpen = false;
             }
-        }
-        finally
-        {
-            _isVirtualDriverDialogOpen = false;
-        }
+        });
     }
 
     private void UpdateWaveformAnimation()
     {
-        var shouldRun = _viewModel.IsCasting && AreAnimationsEnabled();
-        if (shouldRun == _waveformAnimationRunning) return;
+        if (!_viewModel.IsCasting)
+        {
+            _spectrumTimer.Stop();
+            _waveformAnimationRunning = false;
+            ResetWaveformBars(MinWaveScaleY);
+            return;
+        }
 
-        if (shouldRun)
+        if (!AreAnimationsEnabled())
         {
-            _activeWaveformStoryboard.Begin();
+            _spectrumTimer.Stop();
+            _waveformAnimationRunning = false;
+            ResetWaveformBars(StaticWaveScaleY);
+            return;
         }
-        else
+
+        if (_waveformAnimationRunning) return;
+        _waveformAnimationRunning = true;
+        _spectrumTimer.Start();
+    }
+
+    private void OnSpectrumTimerTick(DispatcherQueueTimer sender, object args)
+    {
+        Span<float> rawLevels = stackalloc float[AudioSpectrumMonitor.BandCount];
+        _viewModel.CopyAudioSpectrumLevels(rawLevels);
+
+        for (var i = 0; i < _waveBarScales.Length; i++)
         {
-            _activeWaveformStoryboard.Stop();
+            var target = rawLevels[i];
+            var current = _smoothedSpectrum[i];
+            var factor = target > current ? 0.55f : 0.22f;
+            current += (target - current) * factor;
+            if (current < 0.005f) current = 0f;
+            _smoothedSpectrum[i] = current;
+            _waveBarScales[i].ScaleY = MinWaveScaleY + (1.0 - MinWaveScaleY) * current;
         }
-        _waveformAnimationRunning = shouldRun;
+    }
+
+    private void ResetWaveformBars(double scaleY)
+    {
+        Array.Clear(_smoothedSpectrum);
+        for (var i = 0; i < _waveBarScales.Length; i++)
+        {
+            _waveBarScales[i].ScaleY = scaleY;
+        }
     }
 
     private static bool AreAnimationsEnabled()
@@ -181,7 +227,13 @@ public sealed partial class MainWindow : Microsoft.UI.Xaml.Window
 
     private void OnClosing(AppWindow sender, AppWindowClosingEventArgs args)
     {
-        if (_application.IsExiting) return;
+        if (_application.IsExiting)
+        {
+            _spectrumTimer.Stop();
+            _waveformAnimationRunning = false;
+            ResetWaveformBars(MinWaveScaleY);
+            return;
+        }
         args.Cancel = true;
         sender.Hide();
     }

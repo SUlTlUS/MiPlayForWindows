@@ -30,6 +30,8 @@ public interface ILocalOutputManager
 public interface ILocalOutputCapabilities
 {
     bool IsVirtualSpeakerAvailable { get; }
+    string? PreferredSilentOutputEndpointId { get; set; }
+    string? ResolvedVirtualSpeakerName { get; }
 }
 
 public interface ISwitchableLocalOutputManager : ILocalOutputManager

@@ -44,20 +44,32 @@ public sealed class UiText
         "关闭窗口后，应用仍会在系统托盘运行。",
         "The app keeps running in the system tray after the window is closed.");
     public string VirtualDriverDialogTitle => SystemLanguage.Select(
-        "安装虚拟音频驱动",
-        "Install virtual audio driver");
+        "配置单应用静默输出",
+        "Set up single-app silent output");
     public string VirtualDriverDialogMessage => SystemLanguage.Select(
-        "单独投送应用（特别是开启“仅音箱播放”让电脑静音、仅音箱发声）需要安装 DLNA Cast Virtual Speaker 虚拟音频驱动。\n\n应用已内置驱动安装包：点击“立即安装”将以管理员身份运行安装程序（测试签名驱动可能需要关闭安全启动并重启 Windows），也可以点击“打开安装包”手动查看或使用安装包。",
-        "Casting a single app (especially with \"Speakers only\" enabled so your PC stays silent) requires installing the DLNA Cast Virtual Speaker driver.\n\nA driver installer package is bundled with the app: click \"Install now\" to run the installer as administrator (test-signed drivers may require disabling Secure Boot and restarting Windows), or click \"Open installer\" to inspect or run the package manually.");
-    public string VirtualDriverPackageMissingMessage => SystemLanguage.Select(
-        "未在应用目录中找到内置虚拟驱动安装包，请先构建或打包驱动安装包。",
-        "The bundled virtual audio driver installer package was not found. Build or package the driver installer first.");
-    public string InstallVirtualDriver => SystemLanguage.Select("立即安装", "Install now");
-    public string OpenVirtualDriverPackage => SystemLanguage.Select("打开安装包", "Open installer");
+        "单独投送应用并开启“仅音箱播放”（电脑静音、仅音箱发声）需要一个无声输出设备。\n\n请选择以下任意一种免关安全启动的方案：\n1. 安装免费且微软正式签名的 VB-Cable 虚拟声卡（安装后点击“刷新”即可自动识别）。\n2. 在“静默输出设备”下拉框中选择电脑上空闲的输出口（如未接音箱的显示器 HDMI/DP 音频）。",
+        "Single-app \"Speakers only\" playback (PC muted, sound on speakers only) needs a silent output endpoint.\n\nChoose either Secure-Boot-friendly option:\n1. Install the free Microsoft-signed VB-Cable virtual audio device (click Refresh after installing).\n2. Choose an unused PC audio output (such as an unused monitor HDMI/DP output) in the \"Silent output endpoint\" dropdown.");
+    public string DownloadVbCable => SystemLanguage.Select("下载 VB-Cable（推荐）", "Download VB-Cable");
+    public string DownloadVbCableShort => SystemLanguage.Select("下载 VB-Cable", "VB-Cable");
     public string Later => SystemLanguage.Select("稍后再说", "Later");
     public string VirtualDriverBannerMessage => SystemLanguage.Select(
-        "未检测到虚拟音频驱动，单应用“仅音箱播放”需要安装驱动。",
-        "Virtual audio driver not detected. Single-app speaker-only playback requires installing the driver.");
-    public string InstallDriverShort => SystemLanguage.Select("安装驱动", "Install driver");
-    public string DriverPackageShort => SystemLanguage.Select("安装包", "Installer");
+        "未检测到虚拟声卡（如 VB-Cable），可在上方选择空闲输出口，或下载安装 VB-Cable（微软签名、免关安全启动）。",
+        "No virtual audio device (such as VB-Cable) detected. Pick an unused output above or install Microsoft-signed VB-Cable.");
+    public string SilentOutputLabel => SystemLanguage.Select("静默输出设备（单应用仅音箱播放）", "Silent output endpoint (single-app speakers only)");
+    public string SilentOutputAutoOption => SystemLanguage.Select("自动检测虚拟声卡（VB-Cable 等）", "Auto-detect virtual audio device (VB-Cable, etc.)");
+    public string MetricSpeakers => SystemLanguage.Select("活跃音箱", "Speakers");
+    public string MetricBuffer => SystemLanguage.Select("缓冲", "Buffer");
+    public string MetricLatency => SystemLanguage.Select("设备延迟", "Latency");
+    public string MetricDrops => SystemLanguage.Select("溢出 / 欠载", "Over / Under");
+    public string SpeakerStatusListTitle => SystemLanguage.Select("音箱实时状态", "Live speaker status");
+    public string CheckForUpdates => SystemLanguage.Select("检查更新", "Check for updates");
+    public string CheckingForUpdates => SystemLanguage.Select("正在检查…", "Checking…");
+    public string DownloadUpdate => SystemLanguage.Select("下载更新", "Download update");
+    public string DownloadingUpdate => SystemLanguage.Select("正在下载更新…", "Downloading update…");
+    public string RestartToUpdate => SystemLanguage.Select("重启并更新", "Restart to update");
+    public string UpdateUpToDate => SystemLanguage.Select("当前已是最新版本", "You're up to date");
+    public string UpdateDevBuildHint => SystemLanguage.Select(
+        "当前为便携/开发版，仅通过安装程序安装的版本支持应用内自动更新。",
+        "In-app updates are only available for installed builds.");
+    public string Dismiss => SystemLanguage.Select("关闭", "Dismiss");
 }

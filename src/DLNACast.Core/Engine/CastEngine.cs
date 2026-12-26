@@ -74,6 +74,24 @@ public sealed class CastEngine : ICastEngine
     public bool IsVirtualSpeakerAvailable =>
         _localOutputs is ILocalOutputCapabilities capabilities && capabilities.IsVirtualSpeakerAvailable;
 
+    public string? PreferredSilentOutputEndpointId
+    {
+        get => _localOutputs is ILocalOutputCapabilities capabilities ? capabilities.PreferredSilentOutputEndpointId : null;
+        set
+        {
+            if (_localOutputs is ILocalOutputCapabilities capabilities)
+            {
+                capabilities.PreferredSilentOutputEndpointId = value;
+            }
+        }
+    }
+
+    public string? ResolvedVirtualSpeakerName =>
+        _localOutputs is ILocalOutputCapabilities capabilities ? capabilities.ResolvedVirtualSpeakerName : null;
+
+    public void CopyAudioSpectrumLevels(Span<float> destination) =>
+        AudioSpectrumMonitor.Default.CopyLevels(destination);
+
     public IReadOnlyList<RendererDevice> Renderers => _renderers;
     public IReadOnlyList<AudioSourceItem> AudioSources => _audioSources;
 
@@ -486,6 +504,7 @@ public sealed class CastEngine : ICastEngine
         {
             await sharedSession.DisposeAsync().ConfigureAwait(false);
         }
+        AudioSpectrumMonitor.Default.Reset();
         RaiseStateChanged();
     }
 
@@ -770,6 +789,111 @@ public sealed class CastEngine : ICastEngine
         }
     }
 
+    public IReadOnlyList<ActiveCastSpeakerStatus> GetActiveSpeakerStatuses()
+    {
+        var items = new List<ActiveCastSpeakerStatus>();
+        lock (_sessionGate)
+        {
+            foreach (var session in _dlnaSessions.Values)
+            {
+                if (!session.Coordinator.IsCasting) continue;
+                var diag = session.Coordinator.Diagnostics;
+                var displayState = diag.State switch
+                {
+                    CastSessionState.Streaming => CastSpeakerDisplayState.Streaming,
+                    CastSessionState.Recovering => CastSpeakerDisplayState.Recovering,
+                    CastSessionState.Connecting or CastSessionState.Discovering => CastSpeakerDisplayState.Connecting,
+                    CastSessionState.Stopping => CastSpeakerDisplayState.Stopping,
+                    CastSessionState.Error => CastSpeakerDisplayState.Error,
+                    _ => CastSpeakerDisplayState.Preparing,
+                };
+                var protocolSummary = diag.Profile switch
+                {
+                    StreamProfile.PcmWave => "DLNA PCM / WAV",
+                    StreamProfile.Mp3Cbr320 => "DLNA MP3 320 kbps",
+                    _ => "DLNA",
+                };
+                items.Add(new ActiveCastSpeakerStatus(
+                    session.Device.Udn,
+                    session.Device.FriendlyName,
+                    CastProtocol.Dlna,
+                    session.ChannelRoute,
+                    displayState,
+                    protocolSummary,
+                    diag.BufferedMilliseconds,
+                    ReceiverLatencyMilliseconds: null,
+                    BitrateKbps: diag.Profile == StreamProfile.Mp3Cbr320 ? 320 : null,
+                    AccessUnits: 0,
+                    RtpFrames: 0,
+                    diag.Overruns,
+                    diag.Underruns,
+                    diag.LastError));
+            }
+
+            foreach (var session in _miPlaySessions.Values)
+            {
+                if (!session.Transmitter.IsActive) continue;
+                var diag = session.Diagnostics;
+                var displayState = diag.State switch
+                {
+                    MiPlayCastState.Streaming when session.Transmitter.ReceiverPaused => CastSpeakerDisplayState.Paused,
+                    MiPlayCastState.Streaming => CastSpeakerDisplayState.Streaming,
+                    MiPlayCastState.AwaitingReceiver => CastSpeakerDisplayState.AwaitingReceiver,
+                    MiPlayCastState.Connecting or MiPlayCastState.Bootstrapping => CastSpeakerDisplayState.Connecting,
+                    MiPlayCastState.Stopping => CastSpeakerDisplayState.Stopping,
+                    MiPlayCastState.Error => CastSpeakerDisplayState.Error,
+                    _ => CastSpeakerDisplayState.Preparing,
+                };
+                var protocolSummary = FormatMiPlayProtocolSummary(diag);
+                var bitrateKbps = diag.ReceiverReportedBitrate is int bps && bps > 0 ? bps / 1000 : (int?)null;
+                items.Add(new ActiveCastSpeakerStatus(
+                    session.Device.Udn,
+                    session.Device.FriendlyName,
+                    CastProtocol.MiPlay,
+                    session.ChannelRoute,
+                    displayState,
+                    protocolSummary,
+                    diag.BufferedMilliseconds,
+                    diag.ReceiverReportedLatencyMilliseconds,
+                    bitrateKbps,
+                    diag.AccessUnits,
+                    diag.RtpFrames,
+                    diag.Overruns,
+                    diag.Underruns,
+                    diag.LastError));
+            }
+        }
+
+        items.Sort((a, b) =>
+        {
+            var routeCmp = GetChannelSortOrder(a.ChannelRoute).CompareTo(GetChannelSortOrder(b.ChannelRoute));
+            return routeCmp != 0
+                ? routeCmp
+                : StringComparer.CurrentCultureIgnoreCase.Compare(a.FriendlyName, b.FriendlyName);
+        });
+        return items;
+    }
+
+    private static int GetChannelSortOrder(AudioChannelRoute route) => route switch
+    {
+        AudioChannelRoute.LeftAsMono => 0,
+        AudioChannelRoute.RightAsMono => 1,
+        _ => 2,
+    };
+
+    private static string FormatMiPlayProtocolSummary(MiPlayCastDiagnostics diagnostics)
+    {
+        if (string.IsNullOrWhiteSpace(diagnostics.NegotiatedCodecLabel))
+        {
+            return "MiPlay AAC";
+        }
+        var proto = diagnostics.NegotiatedUseV2.HasValue
+            ? (diagnostics.NegotiatedUseV2.Value ? " · V2" : " · V1")
+            : string.Empty;
+        var enc = diagnostics.MediaEncrypted == true ? " AES" : string.Empty;
+        return $"MiPlay {diagnostics.NegotiatedCodecLabel}{proto}{enc}";
+    }
+
     public IReadOnlyList<(RendererDevice Device, AudioChannelRoute ChannelRoute)> GetPendingMiPlayRejoins()
     {
         lock (_sessionGate)
@@ -993,7 +1117,7 @@ public sealed class CastEngine : ICastEngine
         void Handler(object? _, CastDiagnostics diagnostics) =>
             DlnaDiagnosticsChanged?.Invoke(this, new DlnaDiagnosticsEventArgs(device, diagnostics));
         coordinator.DiagnosticsChanged += Handler;
-        var handle = new DlnaSessionHandle(device, coordinator, Handler);
+        var handle = new DlnaSessionHandle(device, coordinator, Handler, channelRoute);
         lock (_sessionGate) _dlnaSessions[device.Udn] = handle;
         try
         {
@@ -1187,7 +1311,8 @@ public sealed class CastEngine : ICastEngine
     private sealed record DlnaSessionHandle(
         RendererDevice Device,
         CastCoordinator Coordinator,
-        EventHandler<CastDiagnostics> Handler);
+        EventHandler<CastDiagnostics> Handler,
+        AudioChannelRoute ChannelRoute);
 
     private sealed class MiPlaySessionHandle(
         RendererDevice device,

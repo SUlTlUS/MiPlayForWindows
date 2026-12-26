@@ -11,7 +11,8 @@ public sealed record AppSettings(
     bool MinimizeToTray = true,
     bool SpeakerOnlyPlayback = true,
     int MiPlayTimeOffsetMilliseconds = 1_000,
-    bool UseRustMiPlayCore = true);
+    bool UseRustMiPlayCore = true,
+    string? SilentOutputEndpointId = null);
 
 public sealed class AppSettingsStore
 {

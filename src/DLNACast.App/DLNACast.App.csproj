@@ -18,17 +18,13 @@
     <ApplicationIcon>Assets\MiPlay.ico</ApplicationIcon>
     <RuntimeIdentifier>win-x64</RuntimeIdentifier>
     <PlatformTarget>x64</PlatformTarget>
+    <DefineConstants>$(DefineConstants);DISABLE_XAML_GENERATED_MAIN</DefineConstants>
   </PropertyGroup>
   <ItemGroup>
     <Content Include="Assets\MiPlay.ico" CopyToOutputDirectory="PreserveNewest" />
     <Content Include="Assets\MiPlayMark.png" CopyToOutputDirectory="PreserveNewest" />
+    <PackageReference Include="Velopack" Version="1.2.161" />
     <ProjectReference Include="..\DLNACast.Core\DLNACast.Core.csproj" />
     <PackageReference Include="Microsoft.WindowsAppSDK" Version="2.2.0" />
-  </ItemGroup>
-  <ItemGroup Condition="Exists('..\..\drivers\DLNACast.VirtualSpeaker\x64\Release\installer\DLNACast-VirtualSpeaker-x64\Install-VirtualSpeaker.ps1')">
-    <Content Include="..\..\drivers\DLNACast.VirtualSpeaker\x64\Release\installer\DLNACast-VirtualSpeaker-x64\**\*">
-      <Link>VirtualSpeakerDriver\%(RecursiveDir)%(Filename)%(Extension)</Link>
-      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
-    </Content>
   </ItemGroup>
 </Project>

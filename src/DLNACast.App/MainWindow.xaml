@@ -5,30 +5,6 @@
     Title="MiPlay Cast">
 
     <Grid x:Name="Root" Background="Transparent">
-        <Grid.Resources>
-            <Storyboard x:Key="ActiveWaveformStoryboard">
-                <DoubleAnimation Storyboard.TargetName="ActiveWaveBar1"
-                                 Storyboard.TargetProperty="(UIElement.RenderTransform).(ScaleTransform.ScaleY)"
-                                 From="0.45" To="1" Duration="0:0:0.28"
-                                 AutoReverse="True" RepeatBehavior="Forever" />
-                <DoubleAnimation Storyboard.TargetName="ActiveWaveBar2"
-                                 Storyboard.TargetProperty="(UIElement.RenderTransform).(ScaleTransform.ScaleY)"
-                                 From="0.35" To="1" Duration="0:0:0.34" BeginTime="0:0:0.06"
-                                 AutoReverse="True" RepeatBehavior="Forever" />
-                <DoubleAnimation Storyboard.TargetName="ActiveWaveBar3"
-                                 Storyboard.TargetProperty="(UIElement.RenderTransform).(ScaleTransform.ScaleY)"
-                                 From="0.5" To="1" Duration="0:0:0.24" BeginTime="0:0:0.12"
-                                 AutoReverse="True" RepeatBehavior="Forever" />
-                <DoubleAnimation Storyboard.TargetName="ActiveWaveBar4"
-                                 Storyboard.TargetProperty="(UIElement.RenderTransform).(ScaleTransform.ScaleY)"
-                                 From="0.4" To="1" Duration="0:0:0.31" BeginTime="0:0:0.03"
-                                 AutoReverse="True" RepeatBehavior="Forever" />
-                <DoubleAnimation Storyboard.TargetName="ActiveWaveBar5"
-                                 Storyboard.TargetProperty="(UIElement.RenderTransform).(ScaleTransform.ScaleY)"
-                                 From="0.55" To="1" Duration="0:0:0.26" BeginTime="0:0:0.1"
-                                 AutoReverse="True" RepeatBehavior="Forever" />
-            </Storyboard>
-        </Grid.Resources>
         <Grid.RowDefinitions>
             <RowDefinition Height="48" />
             <RowDefinition Height="*" />
@@ -66,9 +42,93 @@
                     <ColumnDefinition x:Name="SideColumn" Width="*" />
                 </Grid.ColumnDefinitions>
 
-                <StackPanel Grid.Row="0" Grid.ColumnSpan="2" Margin="0,0,0,4" Spacing="5">
-                    <TextBlock Text="{Binding Text.PageHeading}" FontSize="28" FontWeight="SemiBold" />
-                    <TextBlock Text="{Binding Text.PageSubtitle}" Style="{StaticResource SecondaryTextStyle}" FontSize="14" />
+                <StackPanel Grid.Row="0" Grid.ColumnSpan="2" Margin="0,0,0,4" Spacing="10">
+                    <Grid ColumnSpacing="16">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="*" />
+                            <ColumnDefinition Width="Auto" />
+                        </Grid.ColumnDefinitions>
+                        <StackPanel Spacing="5">
+                            <TextBlock Text="{Binding Text.PageHeading}" FontSize="28" FontWeight="SemiBold" />
+                            <TextBlock Text="{Binding Text.PageSubtitle}" Style="{StaticResource SecondaryTextStyle}" FontSize="14" />
+                        </StackPanel>
+                        <StackPanel Grid.Column="1"
+                                    Orientation="Horizontal"
+                                    Spacing="8"
+                                    VerticalAlignment="Top">
+                            <Border Padding="10,4"
+                                    CornerRadius="12"
+                                    VerticalAlignment="Center"
+                                    BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}"
+                                    BorderThickness="1">
+                                <TextBlock Text="{Binding AppVersionText}"
+                                           FontSize="12"
+                                           FontFamily="Consolas"
+                                           Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                            </Border>
+                            <Button MinHeight="32"
+                                    Padding="12,4"
+                                    Command="{Binding CheckForUpdatesCommand}"
+                                    Content="{Binding CheckForUpdatesButtonText}"
+                                    AutomationProperties.Name="{Binding Text.CheckForUpdates}" />
+                        </StackPanel>
+                    </Grid>
+                    <Border Padding="12,10"
+                            CornerRadius="{ThemeResource OverlayCornerRadius}"
+                            Background="{ThemeResource NetworkSurfaceBrush}"
+                            BorderBrush="{ThemeResource NetworkBorderBrush}"
+                            BorderThickness="1"
+                            Visibility="{Binding UpdateBannerVisibility}">
+                        <StackPanel Spacing="8">
+                            <Grid ColumnSpacing="10">
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="Auto" />
+                                    <ColumnDefinition Width="*" />
+                                    <ColumnDefinition Width="Auto" />
+                                    <ColumnDefinition Width="Auto" />
+                                </Grid.ColumnDefinitions>
+                                <FontIcon Glyph="&#xE895;"
+                                          FontSize="14"
+                                          Foreground="{ThemeResource BrandTextBrush}"
+                                          VerticalAlignment="Center" />
+                                <TextBlock Grid.Column="1"
+                                           Text="{Binding UpdateBannerMessage}"
+                                           FontSize="12"
+                                           TextWrapping="Wrap"
+                                           VerticalAlignment="Center" />
+                                <StackPanel Grid.Column="2" Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
+                                    <Button MinHeight="32"
+                                            Padding="12,4"
+                                            Style="{ThemeResource AccentButtonStyle}"
+                                            Command="{Binding DownloadUpdateCommand}"
+                                            Content="{Binding Text.DownloadUpdate}"
+                                            Visibility="{Binding DownloadUpdateButtonVisibility}" />
+                                    <Button MinHeight="32"
+                                            Padding="12,4"
+                                            Style="{ThemeResource AccentButtonStyle}"
+                                            Command="{Binding RestartToUpdateCommand}"
+                                            Content="{Binding Text.RestartToUpdate}"
+                                            Visibility="{Binding RestartToUpdateButtonVisibility}" />
+                                </StackPanel>
+                                <Button Grid.Column="3"
+                                        Width="32"
+                                        Height="32"
+                                        MinHeight="32"
+                                        Padding="0"
+                                        Background="Transparent"
+                                        BorderThickness="0"
+                                        Command="{Binding DismissUpdateBannerCommand}"
+                                        ToolTipService.ToolTip="{Binding Text.Dismiss}"
+                                        AutomationProperties.Name="{Binding Text.Dismiss}">
+                                    <FontIcon Glyph="&#xE711;" FontSize="11" />
+                                </Button>
+                            </Grid>
+                            <ProgressBar Minimum="0"
+                                         Maximum="100"
+                                         Value="{Binding UpdateDownloadProgress}"
+                                         Visibility="{Binding UpdateProgressVisibility}" />
+                        </StackPanel>
+                    </Border>
                 </StackPanel>
 
                 <StackPanel x:Name="WorkflowPanel" Grid.Row="1" Grid.Column="0" Spacing="16">
@@ -172,7 +232,7 @@
                                     </Grid>
                                 </Border>
 
-                                <Grid Grid.Column="1" VerticalAlignment="Center">
+                                <StackPanel Grid.Column="1" VerticalAlignment="Center" Spacing="2">
                                     <TextBlock Text="{Binding StatusText}"
                                                FontSize="18"
                                                FontWeight="SemiBold"
@@ -180,7 +240,15 @@
                                                MaxLines="2"
                                                TextTrimming="CharacterEllipsis"
                                                AutomationProperties.LiveSetting="Polite" />
-                                </Grid>
+                                    <TextBlock Text="{Binding CastSummarySubtitleText}"
+                                               FontSize="12"
+                                               Foreground="{ThemeResource MutedTextBrush}"
+                                               TextWrapping="Wrap"
+                                               MaxLines="1"
+                                               TextTrimming="CharacterEllipsis"
+                                               ToolTipService.ToolTip="{Binding CastSummarySubtitleText}"
+                                               Visibility="{Binding CastSummarySubtitleVisibility}" />
+                                </StackPanel>
 
                                 <Grid Grid.Column="2" Width="60" Height="32" VerticalAlignment="Center">
                                     <StackPanel Orientation="Horizontal"
@@ -199,67 +267,202 @@
                                                 HorizontalAlignment="Right"
                                                 VerticalAlignment="Center"
                                                 Visibility="{Binding CastingStatusVisibility}">
-                                        <Border x:Name="ActiveWaveBar1" Width="3" Height="10" CornerRadius="2"
+                                        <Border x:Name="ActiveWaveBar1" Width="3" Height="30" CornerRadius="2"
                                                 Background="{ThemeResource TextFillColorPrimaryBrush}" RenderTransformOrigin="0.5,0.5">
-                                            <Border.RenderTransform><ScaleTransform /></Border.RenderTransform>
+                                            <Border.RenderTransform><ScaleTransform x:Name="ActiveWaveScale1" ScaleY="0.16" /></Border.RenderTransform>
                                         </Border>
-                                        <Border x:Name="ActiveWaveBar2" Width="3" Height="22" CornerRadius="2"
+                                        <Border x:Name="ActiveWaveBar2" Width="3" Height="30" CornerRadius="2"
                                                 Background="{ThemeResource TextFillColorPrimaryBrush}" RenderTransformOrigin="0.5,0.5">
-                                            <Border.RenderTransform><ScaleTransform /></Border.RenderTransform>
+                                            <Border.RenderTransform><ScaleTransform x:Name="ActiveWaveScale2" ScaleY="0.16" /></Border.RenderTransform>
                                         </Border>
                                         <Border x:Name="ActiveWaveBar3" Width="3" Height="30" CornerRadius="2"
                                                 Background="{ThemeResource TextFillColorPrimaryBrush}" RenderTransformOrigin="0.5,0.5">
-                                            <Border.RenderTransform><ScaleTransform /></Border.RenderTransform>
+                                            <Border.RenderTransform><ScaleTransform x:Name="ActiveWaveScale3" ScaleY="0.16" /></Border.RenderTransform>
                                         </Border>
-                                        <Border x:Name="ActiveWaveBar4" Width="3" Height="18" CornerRadius="2"
+                                        <Border x:Name="ActiveWaveBar4" Width="3" Height="30" CornerRadius="2"
                                                 Background="{ThemeResource TextFillColorPrimaryBrush}" RenderTransformOrigin="0.5,0.5">
-                                            <Border.RenderTransform><ScaleTransform /></Border.RenderTransform>
+                                            <Border.RenderTransform><ScaleTransform x:Name="ActiveWaveScale4" ScaleY="0.16" /></Border.RenderTransform>
                                         </Border>
-                                        <Border x:Name="ActiveWaveBar5" Width="3" Height="12" CornerRadius="2"
+                                        <Border x:Name="ActiveWaveBar5" Width="3" Height="30" CornerRadius="2"
                                                 Background="{ThemeResource TextFillColorPrimaryBrush}" RenderTransformOrigin="0.5,0.5">
-                                            <Border.RenderTransform><ScaleTransform /></Border.RenderTransform>
+                                            <Border.RenderTransform><ScaleTransform x:Name="ActiveWaveScale5" ScaleY="0.16" /></Border.RenderTransform>
                                         </Border>
                                     </StackPanel>
                                 </Grid>
                             </Grid>
 
                             <Grid Grid.Row="3"
-                                  Margin="0,8,0,0"
+                                  Margin="0,12,0,0"
                                   ColumnSpacing="8"
-                                  Visibility="{Binding SpeakerPlaybackStatusVisibility}">
+                                  Visibility="{Binding CastingStatusVisibility}">
                                 <Grid.ColumnDefinitions>
-                                    <ColumnDefinition Width="Auto" />
+                                    <ColumnDefinition Width="*" />
+                                    <ColumnDefinition Width="*" />
+                                    <ColumnDefinition Width="*" />
                                     <ColumnDefinition Width="*" />
                                 </Grid.ColumnDefinitions>
-                                <FontIcon Width="16" Glyph="&#xE995;" FontSize="12"
-                                          Foreground="{ThemeResource TextFillColorSecondaryBrush}"
-                                          VerticalAlignment="Center" />
-                                <TextBlock Grid.Column="1"
-                                           Text="{Binding SpeakerPlaybackStatusText}"
-                                           FontSize="12"
-                                           FontWeight="SemiBold"
-                                           Foreground="{ThemeResource TextFillColorSecondaryBrush}"
-                                           TextWrapping="Wrap"
-                                           AutomationProperties.LiveSetting="Polite" />
+                                <Border Grid.Column="0"
+                                        Padding="10,7"
+                                        CornerRadius="6"
+                                        Background="{ThemeResource SubtleSurfaceBrush}">
+                                    <StackPanel Spacing="2">
+                                        <TextBlock Text="{Binding Text.MetricSpeakers}"
+                                                   FontSize="11"
+                                                   Foreground="{ThemeResource MutedTextBrush}" />
+                                        <TextBlock Text="{Binding SummarySpeakersValue}"
+                                                   FontSize="13"
+                                                   FontWeight="SemiBold"
+                                                   FontFamily="Consolas" />
+                                    </StackPanel>
+                                </Border>
+                                <Border Grid.Column="1"
+                                        Padding="10,7"
+                                        CornerRadius="6"
+                                        Background="{ThemeResource SubtleSurfaceBrush}">
+                                    <StackPanel Spacing="2">
+                                        <TextBlock Text="{Binding Text.MetricBuffer}"
+                                                   FontSize="11"
+                                                   Foreground="{ThemeResource MutedTextBrush}" />
+                                        <TextBlock Text="{Binding SummaryBufferValue}"
+                                                   FontSize="13"
+                                                   FontWeight="SemiBold"
+                                                   FontFamily="Consolas" />
+                                    </StackPanel>
+                                </Border>
+                                <Border Grid.Column="2"
+                                        Padding="10,7"
+                                        CornerRadius="6"
+                                        Background="{ThemeResource SubtleSurfaceBrush}">
+                                    <StackPanel Spacing="2">
+                                        <TextBlock Text="{Binding Text.MetricLatency}"
+                                                   FontSize="11"
+                                                   Foreground="{ThemeResource MutedTextBrush}" />
+                                        <TextBlock Text="{Binding SummaryLatencyValue}"
+                                                   FontSize="13"
+                                                   FontWeight="SemiBold"
+                                                   FontFamily="Consolas" />
+                                    </StackPanel>
+                                </Border>
+                                <Border Grid.Column="3"
+                                        Padding="10,7"
+                                        CornerRadius="6"
+                                        Background="{ThemeResource SubtleSurfaceBrush}">
+                                    <StackPanel Spacing="2">
+                                        <TextBlock Text="{Binding Text.MetricDrops}"
+                                                   FontSize="11"
+                                                   Foreground="{ThemeResource MutedTextBrush}" />
+                                        <TextBlock Text="{Binding SummaryDropsValue}"
+                                                   FontSize="13"
+                                                   FontWeight="SemiBold"
+                                                   FontFamily="Consolas" />
+                                    </StackPanel>
+                                </Border>
                             </Grid>
 
-                            <Grid Grid.Row="4"
-                                  Margin="0,8,0,0"
-                                  ColumnSpacing="8"
-                                  Visibility="{Binding DiagnosticsVisibility}">
-                                <Grid.ColumnDefinitions>
-                                    <ColumnDefinition Width="Auto" />
-                                    <ColumnDefinition Width="*" />
-                                </Grid.ColumnDefinitions>
-                                <FontIcon Width="16" Glyph="&#xE9D2;" FontSize="11"
-                                          Foreground="{ThemeResource MutedTextBrush}"
-                                          VerticalAlignment="Center" />
-                                <TextBlock Grid.Column="1" Text="{Binding DiagnosticsText}" FontSize="11"
-                                           Foreground="{ThemeResource MutedTextBrush}"
-                                           TextWrapping="Wrap" TextTrimming="CharacterEllipsis"
-                                           ToolTipService.ToolTip="{Binding DiagnosticsText}"
-                                           VerticalAlignment="Center" />
-                            </Grid>
+                            <StackPanel Grid.Row="4"
+                                        Margin="0,10,0,0"
+                                        Spacing="6"
+                                        Visibility="{Binding ActiveCastSpeakersVisibility}">
+                                <TextBlock Text="{Binding Text.SpeakerStatusListTitle}"
+                                           FontSize="11"
+                                           FontWeight="SemiBold"
+                                           Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                                <ScrollViewer MaxHeight="220"
+                                              HorizontalScrollMode="Disabled"
+                                              HorizontalScrollBarVisibility="Disabled"
+                                              VerticalScrollBarVisibility="Auto">
+                                    <ItemsControl ItemsSource="{Binding ActiveCastSpeakers}">
+                                        <ItemsControl.ItemTemplate>
+                                            <DataTemplate>
+                                                <Border Margin="0,0,0,6"
+                                                        Padding="10,8"
+                                                        CornerRadius="6"
+                                                        Background="{ThemeResource SubtleSurfaceBrush}"
+                                                        BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}"
+                                                        BorderThickness="1">
+                                                    <StackPanel Spacing="4">
+                                                        <Grid ColumnSpacing="8">
+                                                            <Grid.ColumnDefinitions>
+                                                                <ColumnDefinition Width="Auto" />
+                                                                <ColumnDefinition Width="*" />
+                                                                <ColumnDefinition Width="Auto" />
+                                                                <ColumnDefinition Width="Auto" />
+                                                            </Grid.ColumnDefinitions>
+                                                            <Grid Width="8" Height="8" VerticalAlignment="Center">
+                                                                <Ellipse Fill="{ThemeResource StatusSuccessBrush}" Visibility="{Binding SuccessStateVisibility}" />
+                                                                <Ellipse Fill="{ThemeResource StatusWarningBrush}" Visibility="{Binding WarningStateVisibility}" />
+                                                                <Ellipse Fill="{ThemeResource ErrorTextBrush}" Visibility="{Binding ErrorStateVisibility}" />
+                                                            </Grid>
+                                                            <TextBlock Grid.Column="1"
+                                                                       Text="{Binding FriendlyName}"
+                                                                       FontSize="13"
+                                                                       FontWeight="SemiBold"
+                                                                       TextTrimming="CharacterEllipsis"
+                                                                       ToolTipService.ToolTip="{Binding FriendlyName}"
+                                                                       VerticalAlignment="Center" />
+                                                            <Border Grid.Column="2"
+                                                                    Padding="6,1"
+                                                                    CornerRadius="4"
+                                                                    BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}"
+                                                                    BorderThickness="1"
+                                                                    VerticalAlignment="Center"
+                                                                    Visibility="{Binding ChannelBadgeVisibility}">
+                                                                <TextBlock Text="{Binding ChannelBadgeText}"
+                                                                           FontSize="10"
+                                                                           FontWeight="SemiBold"
+                                                                           Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                                                            </Border>
+                                                            <Grid Grid.Column="3" VerticalAlignment="Center">
+                                                                <Border Padding="7,2"
+                                                                        CornerRadius="10"
+                                                                        Background="{ThemeResource StatusSuccessSurfaceBrush}"
+                                                                        Visibility="{Binding SuccessStateVisibility}">
+                                                                    <TextBlock Text="{Binding StateText}"
+                                                                               FontSize="11"
+                                                                               FontWeight="SemiBold"
+                                                                               Foreground="{ThemeResource StatusSuccessBrush}" />
+                                                                </Border>
+                                                                <Border Padding="7,2"
+                                                                        CornerRadius="10"
+                                                                        Background="{ThemeResource StatusWarningSurfaceBrush}"
+                                                                        Visibility="{Binding WarningStateVisibility}">
+                                                                    <TextBlock Text="{Binding StateText}"
+                                                                               FontSize="11"
+                                                                               FontWeight="SemiBold"
+                                                                               Foreground="{ThemeResource StatusWarningBrush}" />
+                                                                </Border>
+                                                                <Border Padding="7,2"
+                                                                        CornerRadius="10"
+                                                                        Background="{ThemeResource ErrorSurfaceBrush}"
+                                                                        Visibility="{Binding ErrorStateVisibility}">
+                                                                    <TextBlock Text="{Binding StateText}"
+                                                                               FontSize="11"
+                                                                               FontWeight="SemiBold"
+                                                                               Foreground="{ThemeResource ErrorTextBrush}" />
+                                                                </Border>
+                                                            </Grid>
+                                                        </Grid>
+                                                        <TextBlock Text="{Binding ProtocolSummaryText}"
+                                                                   FontSize="11"
+                                                                   Foreground="{ThemeResource TextFillColorSecondaryBrush}"
+                                                                   TextWrapping="Wrap" />
+                                                        <TextBlock Text="{Binding MetricsText}"
+                                                                   FontSize="11"
+                                                                   FontFamily="Consolas"
+                                                                   Foreground="{ThemeResource MutedTextBrush}"
+                                                                   TextWrapping="Wrap" />
+                                                        <TextBlock Text="{Binding ErrorMessage}"
+                                                                   FontSize="11"
+                                                                   Foreground="{ThemeResource ErrorTextBrush}"
+                                                                   TextWrapping="Wrap"
+                                                                   Visibility="{Binding ErrorVisibility}" />
+                                                    </StackPanel>
+                                                </Border>
+                                            </DataTemplate>
+                                        </ItemsControl.ItemTemplate>
+                                    </ItemsControl>
+                                </ScrollViewer>
+                            </StackPanel>
 
                             <Border Grid.Row="5"
                                     Margin="0,10,0,0"
@@ -313,7 +516,8 @@
                                     <RowDefinition Height="Auto" />
                                 </Grid.RowDefinitions>
                                 <Border Padding="14,10" CornerRadius="{ThemeResource OverlayCornerRadius}" Background="{ThemeResource SubtleSurfaceBrush}">
-                                    <RadioButton MinWidth="0"
+                                    <RadioButton GroupName="AudioCaptureMode"
+                                                 MinWidth="0"
                                                  IsEnabled="{Binding CanUseProcessCapture}"
                                                  IsChecked="{Binding IsSystemMode, Mode=TwoWay}">
                                         <StackPanel Spacing="3">
@@ -323,7 +527,8 @@
                                     </RadioButton>
                                 </Border>
                                 <Border Grid.Row="1" Padding="14,10" CornerRadius="{ThemeResource OverlayCornerRadius}" Background="{ThemeResource SubtleSurfaceBrush}">
-                                    <RadioButton MinWidth="0"
+                                    <RadioButton GroupName="AudioCaptureMode"
+                                                 MinWidth="0"
                                                  IsChecked="{Binding IsProcessMode, Mode=TwoWay}"
                                                  IsEnabled="{Binding CanUseProcessCapture}">
                                         <StackPanel Spacing="3">
@@ -352,6 +557,22 @@
                                     </StackPanel>
                                 </Button>
                             </Grid>
+                            <StackPanel Spacing="6" Visibility="{Binding AudioSourceSelectorVisibility}">
+                                <TextBlock Text="{Binding Text.SilentOutputLabel}"
+                                           FontSize="12"
+                                           Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                                <ComboBox ItemsSource="{Binding SilentOutputOptions}"
+                                          SelectedItem="{Binding SelectedSilentOutputOption, Mode=TwoWay}"
+                                          IsEnabled="{Binding CanUseProcessCapture}"
+                                          DisplayMemberPath="DisplayName"
+                                          HorizontalAlignment="Stretch"
+                                          AutomationProperties.Name="{Binding Text.SilentOutputLabel}" />
+                                <TextBlock Text="{Binding SilentOutputStatusText}"
+                                           FontSize="11"
+                                           Foreground="{ThemeResource MutedTextBrush}"
+                                           TextWrapping="Wrap"
+                                           Visibility="{Binding SilentOutputStatusVisibility}" />
+                            </StackPanel>
                             <Border Padding="12,10"
                                     CornerRadius="{ThemeResource OverlayCornerRadius}"
                                     Background="{ThemeResource SubtleSurfaceBrush}"
@@ -373,11 +594,9 @@
                                                    VerticalAlignment="Center" />
                                     </StackPanel>
                                     <StackPanel Grid.Row="1" Orientation="Horizontal" Spacing="8" HorizontalAlignment="Right">
-                                        <Button Command="{Binding OpenVirtualDriverPackageCommand}"
-                                                Content="{Binding Text.DriverPackageShort}" />
                                         <Button Style="{ThemeResource AccentButtonStyle}"
-                                                Command="{Binding InstallVirtualDriverCommand}"
-                                                Content="{Binding Text.InstallDriverShort}" />
+                                                Command="{Binding OpenVbCableDownloadCommand}"
+                                                Content="{Binding Text.DownloadVbCableShort}" />
                                     </StackPanel>
                                 </Grid>
                             </Border>

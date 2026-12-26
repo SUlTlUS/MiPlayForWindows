@@ -138,10 +138,68 @@ public sealed class WindowsLocalOutputManagerTests
         Assert.Null(backend.ProcessEndpoints[(4242, Role.Communications)]);
     }
 
+    [Fact]
+    public void VirtualSpeakerPriorityMatchesMiPlayBeforeLegacyAndVbCableAndIgnoresPhysicalSpeakers()
+    {
+        var miPlay = WindowsLocalOutputManager.GetVirtualSpeakerPriority("MiPlay Cast Virtual Speaker");
+        var legacy = WindowsLocalOutputManager.GetVirtualSpeakerPriority("DLNA Cast Virtual Speaker");
+        var vbCable = WindowsLocalOutputManager.GetVirtualSpeakerPriority("CABLE Input (VB-Audio Virtual Cable)");
+        var voiceMeeter = WindowsLocalOutputManager.GetVirtualSpeakerPriority("VoiceMeeter Input (VB-Audio VoiceMeeter VAIO)");
+        var physical = WindowsLocalOutputManager.GetVirtualSpeakerPriority("Speakers (Realtek High Definition Audio)");
+
+        Assert.True(miPlay >= 0);
+        Assert.True(miPlay < legacy);
+        Assert.True(legacy < vbCable);
+        Assert.True(vbCable < voiceMeeter);
+        Assert.Equal(-1, physical);
+    }
+
+    [Fact]
+    public async Task PreferredSilentOutputEndpointAllowsProcessRoutingWithoutVirtualDriver()
+    {
+        var backend = new FakeAudioOutputBackend(virtualSpeaker: null);
+        backend.EndpointsById["hdmi-monitor"] = new WindowsLocalOutputManager.VirtualSpeakerEndpoint(
+            "hdmi-monitor",
+            "DELL U2720Q (HDMI Audio)");
+        var manager = new WindowsLocalOutputManager(backend)
+        {
+            PreferredSilentOutputEndpointId = "hdmi-monitor",
+        };
+        var selection = new CaptureSelection.Process(4242, "MusicPlayer", IncludeChildren: true);
+
+        Assert.True(manager.IsVirtualSpeakerAvailable);
+        Assert.Equal("DELL U2720Q (HDMI Audio)", manager.ResolvedVirtualSpeakerName);
+
+        var lease = await manager.RouteForCastAsync(selection, CancellationToken.None);
+
+        Assert.Equal("hdmi-monitor", backend.ProcessEndpoints[(4242, Role.Console)]);
+        Assert.Equal("hdmi-monitor", backend.ProcessEndpoints[(4242, Role.Multimedia)]);
+        Assert.Equal("hdmi-monitor", backend.ProcessEndpoints[(4242, Role.Communications)]);
+
+        await lease.DisposeAsync();
+    }
+
+    [Fact]
+    public void PreferredSilentOutputFallsBackToAutoDetectedVirtualSpeakerWhenMissing()
+    {
+        var vbCable = new WindowsLocalOutputManager.VirtualSpeakerEndpoint(
+            "vb-cable-id",
+            "CABLE Input (VB-Audio Virtual Cable)");
+        var backend = new FakeAudioOutputBackend(vbCable);
+        var manager = new WindowsLocalOutputManager(backend)
+        {
+            PreferredSilentOutputEndpointId = "disconnected-hdmi",
+        };
+
+        Assert.True(manager.IsVirtualSpeakerAvailable);
+        Assert.Equal("CABLE Input (VB-Audio Virtual Cable)", manager.ResolvedVirtualSpeakerName);
+    }
+
     private sealed class FakeAudioOutputBackend(
         WindowsLocalOutputManager.VirtualSpeakerEndpoint? virtualSpeaker)
         : WindowsLocalOutputManager.IWindowsAudioOutputBackend
     {
+        public Dictionary<string, WindowsLocalOutputManager.VirtualSpeakerEndpoint> EndpointsById { get; } = new(StringComparer.OrdinalIgnoreCase);
         public Dictionary<Role, string> SystemDefaults { get; } = new();
         public Dictionary<(int ProcessId, Role Role), string?> ProcessEndpoints { get; } = new();
         public Dictionary<string, bool> EndpointMutes { get; } = new(StringComparer.OrdinalIgnoreCase);
@@ -151,6 +209,9 @@ public sealed class WindowsLocalOutputManagerTests
         public bool ThrowOnMuteRestore { get; set; }
 
         public WindowsLocalOutputManager.VirtualSpeakerEndpoint? TryFindVirtualSpeaker() => virtualSpeaker;
+
+        public WindowsLocalOutputManager.VirtualSpeakerEndpoint? TryFindEndpointById(string endpointId) =>
+            EndpointsById.GetValueOrDefault(endpointId);
 
         public IReadOnlyDictionary<Role, string> GetDefaultSystemEndpoints(IReadOnlyList<Role> roles) =>
             roles.ToDictionary(role => role, role => SystemDefaults[role]);

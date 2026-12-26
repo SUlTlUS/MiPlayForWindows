@@ -17,12 +17,16 @@ public static class CastEngineFactory
         bool? useRustMiPlayCore = null)
     {
         var store = settingsStore ?? new AppSettingsStore();
-        var enableRust = useRustMiPlayCore ?? store.LoadAsync().GetAwaiter().GetResult().UseRustMiPlayCore;
+        var loadedSettings = store.LoadAsync().GetAwaiter().GetResult();
+        var enableRust = useRustMiPlayCore ?? loadedSettings.UseRustMiPlayCore;
         var logger = new AppLogger(store.BasePath);
         var audioCatalog = new AudioSourceCatalog();
         var discovery = new RendererDiscoveryService();
         var controller = new RendererController();
-        var localOutputs = new SharedLocalOutputManager(new WindowsLocalOutputManager());
+        var localOutputs = new SharedLocalOutputManager(new WindowsLocalOutputManager())
+        {
+            PreferredSilentOutputEndpointId = loadedSettings.SilentOutputEndpointId,
+        };
 
         return new CastEngine(
             audioCatalog,

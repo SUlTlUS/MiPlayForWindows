@@ -131,6 +131,8 @@ public sealed class CastEngineTests
         public int ActiveLeases { get; private set; }
         public CaptureSelection? LastRoutedSelection { get; private set; }
         public bool IsVirtualSpeakerAvailable => true;
+        public string? PreferredSilentOutputEndpointId { get; set; }
+        public string? ResolvedVirtualSpeakerName => "Fake Virtual Speaker";
 
         public ValueTask<ILocalOutputLease> RouteForCastAsync(CaptureSelection selection, CancellationToken cancellationToken)
         {

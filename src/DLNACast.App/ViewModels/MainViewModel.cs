@@ -7,6 +7,7 @@ using System.Net.Sockets;
 using System.Runtime.CompilerServices;
 using DLNACast.App.Commands;
 using DLNACast.App.Localization;
+using DLNACast.App.Services;
 using DLNACast.Core.Abstractions;
 using DLNACast.Core.Audio;
 using DLNACast.Core.Casting;
@@ -33,6 +34,7 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
     private readonly IRendererController _rendererVolumeAdapter;
     private readonly DispatcherQueue _dispatcher;
     private readonly NetworkProfileService _networkProfiles = new();
+    private readonly AppUpdateService _updateService = new();
     private readonly SemaphoreSlim _discoveryGate = new(1, 1);
     private readonly SemaphoreSlim _selectionGate = new(1, 1);
     private readonly SemaphoreSlim _settingsSaveGate = new(1, 1);
@@ -41,7 +43,11 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
     private readonly DispatcherQueueTimer _castDurationTimer;
     private readonly Stopwatch _castDurationStopwatch = new();
 
+    public const string VbCableDownloadUrl = "https://vb-audio.com/Cable/";
+
     private AudioSourceItem? _selectedSource;
+    private AudioSourceItem? _selectedSilentOutputOption;
+    private bool _suppressSilentOutputEvents;
     private bool _isProcessMode;
     private bool _isStereoSplitMode;
     private bool _isSpeakerOnlyPlayback = true;
@@ -53,6 +59,11 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
     private string _castDurationText = "00:00";
     private string _speakerPlaybackStatusText = string.Empty;
     private string _diagnosticsText = string.Empty;
+    private string _castSummarySubtitleText = string.Empty;
+    private string _summarySpeakersValue = "0";
+    private string _summaryBufferValue = "--";
+    private string _summaryLatencyValue = "--";
+    private string _summaryDropsValue = "0 / 0";
     private string _errorText = string.Empty;
     private string _latencyTestText = SystemLanguage.Select("测试延迟", "Test latency");
     private string _latencyTestToolTip = SystemLanguage.Select(
@@ -68,6 +79,13 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
     private bool _isInitialized;
     private bool _isLatencyTesting;
     private bool _isMiPlayPlaybackControlBusy;
+    private bool _isCheckingForUpdates;
+    private bool _isDownloadingUpdate;
+    private bool _hasAvailableUpdate;
+    private bool _isUpdateReadyToRestart;
+    private int _updateDownloadProgress;
+    private string _updateBannerMessage = string.Empty;
+    private string? _availableUpdateVersion;
     private CancellationTokenSource? _latencyTestCancellation;
 
     public MainViewModel(ICastEngine engine, DispatcherQueue dispatcher)
@@ -90,8 +108,11 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
         RefreshSourcesCommand = new RelayCommand(RefreshSources, () => !IsBusy);
         RefreshNetworkCommand = new RelayCommand(RefreshNetworkStatus);
         OpenNetworkSettingsCommand = new RelayCommand(OpenNetworkSettings);
-        InstallVirtualDriverCommand = new AsyncRelayCommand(InstallVirtualDriverAsync, () => !IsBusy);
-        OpenVirtualDriverPackageCommand = new RelayCommand(OpenVirtualDriverPackage, () => !IsBusy);
+        OpenVbCableDownloadCommand = new RelayCommand(OpenVbCableDownload);
+        CheckForUpdatesCommand = new AsyncRelayCommand(() => CheckForUpdatesAsync(userInitiated: true), () => !IsCheckingForUpdates && !IsDownloadingUpdate);
+        DownloadUpdateCommand = new AsyncRelayCommand(DownloadUpdateAsync, () => HasAvailableUpdate && !IsDownloadingUpdate && !IsUpdateReadyToRestart);
+        RestartToUpdateCommand = new AsyncRelayCommand(RestartToUpdateAsync, () => IsUpdateReadyToRestart);
+        DismissUpdateBannerCommand = new RelayCommand(DismissUpdateBanner);
         TestLatencyCommand = new AsyncRelayCommand(RunLatencyTestAsync, () => CanTestLatency);
         ToggleMiPlayPlaybackCommand = new AsyncRelayCommand(
             ToggleMiPlayPlaybackAsync,
@@ -102,13 +123,18 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
 
     public ObservableCollection<RendererItemViewModel> Renderers => _renderers;
     public ObservableCollection<AudioSourceItem> Sources { get; } = [];
+    public ObservableCollection<AudioSourceItem> SilentOutputOptions { get; } = [];
+    public ObservableCollection<ActiveCastSpeakerItemViewModel> ActiveCastSpeakers { get; } = [];
     public UiText Text { get; } = new();
     public AsyncRelayCommand RefreshRenderersCommand { get; }
     public RelayCommand RefreshSourcesCommand { get; }
     public RelayCommand RefreshNetworkCommand { get; }
     public RelayCommand OpenNetworkSettingsCommand { get; }
-    public AsyncRelayCommand InstallVirtualDriverCommand { get; }
-    public RelayCommand OpenVirtualDriverPackageCommand { get; }
+    public RelayCommand OpenVbCableDownloadCommand { get; }
+    public AsyncRelayCommand CheckForUpdatesCommand { get; }
+    public AsyncRelayCommand DownloadUpdateCommand { get; }
+    public AsyncRelayCommand RestartToUpdateCommand { get; }
+    public RelayCommand DismissUpdateBannerCommand { get; }
     public AsyncRelayCommand TestLatencyCommand { get; }
     public AsyncRelayCommand ToggleMiPlayPlaybackCommand { get; }
 
@@ -145,9 +171,114 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
     public bool CanUseProcessCapture => !IsBusy;
     public bool CanUseSpeakerOnlyPlayback => !IsBusy;
     public bool CanUseStereoSplit => !IsBusy;
+    public string AppVersionText => $"v{_updateService.CurrentVersionText}";
+
+    public bool IsCheckingForUpdates
+    {
+        get => _isCheckingForUpdates;
+        private set
+        {
+            if (!SetField(ref _isCheckingForUpdates, value)) return;
+            OnPropertyChanged(nameof(CheckForUpdatesButtonText));
+            CheckForUpdatesCommand.RaiseCanExecuteChanged();
+        }
+    }
+
+    public bool IsDownloadingUpdate
+    {
+        get => _isDownloadingUpdate;
+        private set
+        {
+            if (!SetField(ref _isDownloadingUpdate, value)) return;
+            OnPropertyChanged(nameof(UpdateProgressVisibility));
+            OnPropertyChanged(nameof(DownloadUpdateButtonVisibility));
+            CheckForUpdatesCommand.RaiseCanExecuteChanged();
+            DownloadUpdateCommand.RaiseCanExecuteChanged();
+        }
+    }
+
+    public bool HasAvailableUpdate
+    {
+        get => _hasAvailableUpdate;
+        private set
+        {
+            if (!SetField(ref _hasAvailableUpdate, value)) return;
+            OnPropertyChanged(nameof(DownloadUpdateButtonVisibility));
+            DownloadUpdateCommand.RaiseCanExecuteChanged();
+        }
+    }
+
+    public bool IsUpdateReadyToRestart
+    {
+        get => _isUpdateReadyToRestart;
+        private set
+        {
+            if (!SetField(ref _isUpdateReadyToRestart, value)) return;
+            OnPropertyChanged(nameof(DownloadUpdateButtonVisibility));
+            OnPropertyChanged(nameof(RestartToUpdateButtonVisibility));
+            RestartToUpdateCommand.RaiseCanExecuteChanged();
+            DownloadUpdateCommand.RaiseCanExecuteChanged();
+        }
+    }
+
+    public int UpdateDownloadProgress
+    {
+        get => _updateDownloadProgress;
+        private set => SetField(ref _updateDownloadProgress, value);
+    }
+
+    public string UpdateBannerMessage
+    {
+        get => _updateBannerMessage;
+        private set
+        {
+            if (!SetField(ref _updateBannerMessage, value)) return;
+            OnPropertyChanged(nameof(UpdateBannerVisibility));
+        }
+    }
+
+    public string CheckForUpdatesButtonText => IsCheckingForUpdates
+        ? Text.CheckingForUpdates
+        : Text.CheckForUpdates;
+
+    public Visibility UpdateBannerVisibility =>
+        string.IsNullOrWhiteSpace(UpdateBannerMessage) ? Visibility.Collapsed : Visibility.Visible;
+
+    public Visibility UpdateProgressVisibility =>
+        IsDownloadingUpdate ? Visibility.Visible : Visibility.Collapsed;
+
+    public Visibility DownloadUpdateButtonVisibility =>
+        HasAvailableUpdate && !IsDownloadingUpdate && !IsUpdateReadyToRestart ? Visibility.Visible : Visibility.Collapsed;
+
+    public Visibility RestartToUpdateButtonVisibility =>
+        IsUpdateReadyToRestart ? Visibility.Visible : Visibility.Collapsed;
     public bool IsVirtualSpeakerAvailable => _engine.IsVirtualSpeakerAvailable;
-    public bool HasVirtualDriverPackage => VirtualSpeakerDriverPackage.TryLocate() is not null;
+    public void CopyAudioSpectrumLevels(Span<float> destination) => _engine.CopyAudioSpectrumLevels(destination);
     public Visibility VirtualDriverInstallBannerVisibility => IsProcessMode && !IsVirtualSpeakerAvailable ? Visibility.Visible : Visibility.Collapsed;
+
+    public AudioSourceItem? SelectedSilentOutputOption
+    {
+        get => _selectedSilentOutputOption;
+        set
+        {
+            if (EqualityComparer<AudioSourceItem?>.Default.Equals(_selectedSilentOutputOption, value)) return;
+            _selectedSilentOutputOption = value;
+            OnPropertyChanged();
+            if (_suppressSilentOutputEvents) return;
+            var endpointId = string.IsNullOrEmpty(value?.Id) ? null : value.Id;
+            _engine.PreferredSilentOutputEndpointId = endpointId;
+            _settings = _settings with { SilentOutputEndpointId = endpointId };
+            if (_isInitialized) _ = SaveSettingsAsync(_settings, "silent-output");
+            UpdateProcessSpeakerOnlyDriverNotice();
+        }
+    }
+
+    public string SilentOutputStatusText => _engine.ResolvedVirtualSpeakerName is { Length: > 0 } name
+        ? SystemLanguage.Select($"当前静默路由：{name}", $"Active silent route: {name}")
+        : string.Empty;
+
+    public Visibility SilentOutputStatusVisibility =>
+        IsProcessMode && !string.IsNullOrWhiteSpace(SilentOutputStatusText) ? Visibility.Visible : Visibility.Collapsed;
     public Visibility MiPlayPlaybackControlVisibility => IsCasting && _engine.GetMiPlayMemberStatuses().Count > 0 ? Visibility.Visible : Visibility.Collapsed;
     public Visibility AudioSourceSelectorVisibility => IsProcessMode ? Visibility.Visible : Visibility.Collapsed;
     public Visibility NormalRendererListVisibility => IsStereoSplitMode ? Visibility.Collapsed : Visibility.Visible;
@@ -246,8 +377,6 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
             if (!SetField(ref _isBusy, value)) return;
             RefreshRenderersCommand.RaiseCanExecuteChanged();
             RefreshSourcesCommand.RaiseCanExecuteChanged();
-            InstallVirtualDriverCommand.RaiseCanExecuteChanged();
-            OpenVirtualDriverPackageCommand.RaiseCanExecuteChanged();
             TestLatencyCommand.RaiseCanExecuteChanged();
             ToggleMiPlayPlaybackCommand.RaiseCanExecuteChanged();
             foreach (var renderer in Renderers) renderer.IsSelectionEnabled = !value;
@@ -350,6 +479,44 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
 
     public Visibility DiagnosticsVisibility => string.IsNullOrWhiteSpace(DiagnosticsText) ? Visibility.Collapsed : Visibility.Visible;
     public Visibility SpeakerPlaybackStatusVisibility => string.IsNullOrWhiteSpace(SpeakerPlaybackStatusText) ? Visibility.Collapsed : Visibility.Visible;
+    public Visibility ActiveCastSpeakersVisibility => ActiveCastSpeakers.Count > 0 ? Visibility.Visible : Visibility.Collapsed;
+
+    public string CastSummarySubtitleText
+    {
+        get => _castSummarySubtitleText;
+        private set
+        {
+            if (!SetField(ref _castSummarySubtitleText, value)) return;
+            OnPropertyChanged(nameof(CastSummarySubtitleVisibility));
+        }
+    }
+
+    public Visibility CastSummarySubtitleVisibility =>
+        string.IsNullOrWhiteSpace(CastSummarySubtitleText) ? Visibility.Collapsed : Visibility.Visible;
+
+    public string SummarySpeakersValue
+    {
+        get => _summarySpeakersValue;
+        private set => SetField(ref _summarySpeakersValue, value);
+    }
+
+    public string SummaryBufferValue
+    {
+        get => _summaryBufferValue;
+        private set => SetField(ref _summaryBufferValue, value);
+    }
+
+    public string SummaryLatencyValue
+    {
+        get => _summaryLatencyValue;
+        private set => SetField(ref _summaryLatencyValue, value);
+    }
+
+    public string SummaryDropsValue
+    {
+        get => _summaryDropsValue;
+        private set => SetField(ref _summaryDropsValue, value);
+    }
     public Visibility ErrorVisibility => string.IsNullOrWhiteSpace(ErrorText) ? Visibility.Collapsed : Visibility.Visible;
     public Visibility CastingStatusVisibility => IsCasting ? Visibility.Visible : Visibility.Collapsed;
     public Visibility InactiveStatusVisibility => IsCasting ? Visibility.Collapsed : Visibility.Visible;
@@ -382,14 +549,167 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
     public async Task InitializeAsync()
     {
         _settings = await _engine.SettingsStore.LoadAsync(_lifetime.Token);
+        _engine.PreferredSilentOutputEndpointId = _settings.SilentOutputEndpointId;
         _isSpeakerOnlyPlayback = _settings.SpeakerOnlyPlayback;
         OnPropertyChanged(nameof(IsSpeakerOnlyPlayback));
         IsProcessMode = string.Equals(_settings.CaptureMode, "Process", StringComparison.OrdinalIgnoreCase);
         _isInitialized = true;
         RefreshNetworkStatus();
+        RefreshSilentOutputOptions();
         RefreshSources();
         await RefreshRenderersAsync();
         _periodicRefresh = PeriodicRefreshAsync(_lifetime.Token);
+        if (_updateService.IsInstalled)
+        {
+            _ = CheckForUpdatesOnStartupAsync();
+        }
+    }
+
+    private async Task CheckForUpdatesOnStartupAsync()
+    {
+        try
+        {
+            await Task.Delay(TimeSpan.FromSeconds(3), _lifetime.Token);
+            await CheckForUpdatesAsync(userInitiated: false);
+        }
+        catch (OperationCanceledException) when (_lifetime.IsCancellationRequested)
+        {
+        }
+    }
+
+    private async Task CheckForUpdatesAsync(bool userInitiated)
+    {
+        if (IsCheckingForUpdates || IsDownloadingUpdate) return;
+        IsCheckingForUpdates = true;
+        try
+        {
+            var outcome = await _updateService.CheckForUpdatesAsync(_lifetime.Token);
+            await RunOnUiAsync(() =>
+            {
+                switch (outcome.Status)
+                {
+                    case AppUpdateCheckStatus.NotInstalled:
+                        if (userInitiated)
+                        {
+                            HasAvailableUpdate = false;
+                            IsUpdateReadyToRestart = false;
+                            UpdateBannerMessage = Text.UpdateDevBuildHint;
+                        }
+                        break;
+                    case AppUpdateCheckStatus.UpToDate:
+                        HasAvailableUpdate = false;
+                        IsUpdateReadyToRestart = false;
+                        if (userInitiated)
+                        {
+                            UpdateBannerMessage = Text.UpdateUpToDate;
+                        }
+                        break;
+                    case AppUpdateCheckStatus.UpdateAvailable:
+                        _availableUpdateVersion = outcome.TargetVersion;
+                        HasAvailableUpdate = true;
+                        IsUpdateReadyToRestart = false;
+                        UpdateBannerMessage = SystemLanguage.Select(
+                            $"发现新版本 v{outcome.TargetVersion}（当前 {AppVersionText}），可下载并在重启后自动更新。",
+                            $"New version v{outcome.TargetVersion} available (current {AppVersionText}).");
+                        break;
+                }
+            });
+        }
+        catch (OperationCanceledException) when (_lifetime.IsCancellationRequested)
+        {
+        }
+        catch (Exception ex)
+        {
+            _engine.Logger.Error(SystemLanguage.Select("检查更新失败", "Failed to check for updates"), ex);
+            if (userInitiated)
+            {
+                await RunOnUiAsync(() =>
+                {
+                    UpdateBannerMessage = SystemLanguage.Select(
+                        $"检查更新失败：{ex.Message}",
+                        $"Failed to check for updates: {ex.Message}");
+                });
+            }
+        }
+        finally
+        {
+            await RunOnUiAsync(() => IsCheckingForUpdates = false);
+        }
+    }
+
+    private async Task DownloadUpdateAsync()
+    {
+        if (!HasAvailableUpdate || IsDownloadingUpdate) return;
+        IsDownloadingUpdate = true;
+        UpdateDownloadProgress = 0;
+        UpdateBannerMessage = SystemLanguage.Select(
+            $"正在下载 v{_availableUpdateVersion}… 0%",
+            $"Downloading v{_availableUpdateVersion}… 0%");
+        try
+        {
+            await _updateService.DownloadPendingUpdateAsync(percent =>
+            {
+                _ = RunOnUiAsync(() =>
+                {
+                    UpdateDownloadProgress = Math.Clamp(percent, 0, 100);
+                    UpdateBannerMessage = SystemLanguage.Select(
+                        $"正在下载 v{_availableUpdateVersion}… {UpdateDownloadProgress}%",
+                        $"Downloading v{_availableUpdateVersion}… {UpdateDownloadProgress}%");
+                });
+            }, _lifetime.Token);
+
+            await RunOnUiAsync(() =>
+            {
+                UpdateDownloadProgress = 100;
+                IsUpdateReadyToRestart = true;
+                UpdateBannerMessage = SystemLanguage.Select(
+                    $"v{_availableUpdateVersion} 已下载完成，点击“重启并更新”即可完成升级。",
+                    $"v{_availableUpdateVersion} is ready. Click \"Restart to update\" to finish.");
+            });
+        }
+        catch (OperationCanceledException) when (_lifetime.IsCancellationRequested)
+        {
+        }
+        catch (Exception ex)
+        {
+            _engine.Logger.Error(SystemLanguage.Select("下载更新失败", "Failed to download update"), ex);
+            await RunOnUiAsync(() =>
+            {
+                UpdateBannerMessage = SystemLanguage.Select(
+                    $"下载更新失败：{ex.Message}",
+                    $"Failed to download update: {ex.Message}");
+            });
+        }
+        finally
+        {
+            await RunOnUiAsync(() => IsDownloadingUpdate = false);
+        }
+    }
+
+    private async Task RestartToUpdateAsync()
+    {
+        if (!IsUpdateReadyToRestart) return;
+        try
+        {
+            if (IsCasting)
+            {
+                await _engine.StopAllAsync();
+            }
+            _updateService.ApplyUpdateAndRestart();
+        }
+        catch (Exception ex)
+        {
+            _engine.Logger.Error(SystemLanguage.Select("应用更新并重启失败", "Failed to apply update and restart"), ex);
+            UpdateBannerMessage = SystemLanguage.Select(
+                $"更新安装失败：{ex.Message}",
+                $"Failed to apply update: {ex.Message}");
+        }
+    }
+
+    private void DismissUpdateBanner()
+    {
+        if (IsDownloadingUpdate) return;
+        UpdateBannerMessage = string.Empty;
     }
 
     public void ReportInitializationFailure(Exception exception)
@@ -486,132 +806,63 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
     private void NotifyVirtualDriverStateChanged()
     {
         OnPropertyChanged(nameof(IsVirtualSpeakerAvailable));
-        OnPropertyChanged(nameof(HasVirtualDriverPackage));
         OnPropertyChanged(nameof(VirtualDriverInstallBannerVisibility));
+        OnPropertyChanged(nameof(SilentOutputStatusText));
+        OnPropertyChanged(nameof(SilentOutputStatusVisibility));
     }
 
-    public async Task InstallVirtualDriverAsync()
+    public void OpenVbCableDownload()
     {
-        var package = VirtualSpeakerDriverPackage.TryLocate();
-        if (package is null)
-        {
-            ErrorText = Text.VirtualDriverPackageMissingMessage;
-            NotifyVirtualDriverStateChanged();
-            return;
-        }
-
-        VirtualSpeakerDriverPackageInfo staged;
         try
         {
-            staged = VirtualSpeakerDriverPackage.StageForUserAccess(package);
-        }
-        catch (Exception ex)
-        {
-            ErrorText = ex.Message;
-            _engine.Logger.Error(SystemLanguage.Select("准备虚拟驱动安装包失败", "Failed to stage virtual driver installer"), ex);
-            return;
-        }
-
-        IsBusy = true;
-        ErrorText = string.Empty;
-        StatusText = SystemLanguage.Select("正在安装虚拟音频驱动…", "Installing virtual audio driver…");
-        try
-        {
-            var startInfo = new ProcessStartInfo("powershell.exe")
-            {
-                Arguments = $"-NoProfile -ExecutionPolicy Bypass -File \"{staged.InstallScriptPath}\" -PackageDirectory \"{staged.PackageDirectory}\"",
-                UseShellExecute = true,
-                Verb = "runas",
-                WindowStyle = ProcessWindowStyle.Hidden,
-            };
-
-            using var process = Process.Start(startInfo);
-            if (process is null)
-            {
-                ErrorText = SystemLanguage.Select("无法启动虚拟驱动安装程序。", "Unable to start the virtual driver installer.");
-                return;
-            }
-
-            await process.WaitForExitAsync(_lifetime.Token);
-            if (process.ExitCode == 0)
-            {
-                StatusText = SystemLanguage.Select("虚拟音频驱动已安装完成", "Virtual audio driver installed");
-                ErrorText = string.Empty;
-            }
-            else if (process.ExitCode == 3010)
-            {
-                StatusText = SystemLanguage.Select("虚拟驱动已就绪，请重启 Windows 生效", "Virtual driver staged. Restart Windows to finish setup");
-            }
-            else
-            {
-                var details = ReadInstallLogTail(VirtualSpeakerDriverPackage.GetInstallLogPath());
-                ErrorText = string.IsNullOrWhiteSpace(details)
-                    ? SystemLanguage.Select($"虚拟驱动安装失败（退出码 {process.ExitCode}）。", $"Virtual driver installation failed (exit code {process.ExitCode}).")
-                    : SystemLanguage.Select($"虚拟驱动安装失败（退出码 {process.ExitCode}）：{details}", $"Virtual driver installation failed (exit code {process.ExitCode}): {details}");
-                _engine.Logger.Error(ErrorText);
-            }
-        }
-        catch (Win32Exception ex) when (ex.NativeErrorCode == 1223)
-        {
-            StatusText = SystemLanguage.Select("已取消虚拟驱动安装", "Virtual driver installation was canceled");
-        }
-        catch (OperationCanceledException) when (_lifetime.IsCancellationRequested)
-        {
-        }
-        catch (Exception ex)
-        {
-            ErrorText = ex.Message;
-            _engine.Logger.Error(SystemLanguage.Select("虚拟驱动安装失败", "Virtual driver installation failed"), ex);
-        }
-        finally
-        {
-            IsBusy = false;
-            UpdateProcessSpeakerOnlyDriverNotice();
-        }
-    }
-
-    public void OpenVirtualDriverPackage()
-    {
-        var package = VirtualSpeakerDriverPackage.TryLocate();
-        if (package is null)
-        {
-            ErrorText = Text.VirtualDriverPackageMissingMessage;
-            NotifyVirtualDriverStateChanged();
-            return;
-        }
-
-        try
-        {
-            var staged = VirtualSpeakerDriverPackage.StageForUserAccess(package);
-            var target = staged.InstallLauncherPath ?? staged.ZipArchivePath ?? staged.InstallScriptPath;
-            Process.Start(new ProcessStartInfo("explorer.exe", $"/select,\"{target}\"")
+            Process.Start(new ProcessStartInfo(VbCableDownloadUrl)
             {
                 UseShellExecute = true,
             });
-            StatusText = SystemLanguage.Select("已打开虚拟驱动安装包目录", "Opened virtual driver installer folder");
+            StatusText = SystemLanguage.Select("已打开 VB-Cable 下载页面", "Opened VB-Cable download page");
         }
         catch (Exception ex)
         {
             ErrorText = ex.Message;
-            _engine.Logger.Error(SystemLanguage.Select("打开虚拟驱动安装包失败", "Failed to open virtual driver installer"), ex);
+            _engine.Logger.Error(SystemLanguage.Select("打开 VB-Cable 下载页面失败", "Failed to open VB-Cable download page"), ex);
         }
     }
 
-    private static string ReadInstallLogTail(string logPath)
+    private void RefreshSilentOutputOptions()
     {
+        IReadOnlyList<AudioSourceItem> outputs;
         try
         {
-            if (!File.Exists(logPath)) return string.Empty;
-            var lines = File.ReadLines(logPath)
-                .Where(line => !string.IsNullOrWhiteSpace(line))
-                .TakeLast(4)
-                .Select(line => line.Trim());
-            return string.Join(" ", lines);
+            outputs = _engine.GetAudioSources(processMode: false);
         }
         catch
         {
-            return string.Empty;
+            outputs = [];
         }
+
+        _suppressSilentOutputEvents = true;
+        try
+        {
+            SilentOutputOptions.Clear();
+            var autoOption = new AudioSourceItem(string.Empty, Text.SilentOutputAutoOption);
+            SilentOutputOptions.Add(autoOption);
+            foreach (var output in outputs)
+            {
+                SilentOutputOptions.Add(output);
+            }
+
+            var targetId = _settings.SilentOutputEndpointId;
+            var match = !string.IsNullOrWhiteSpace(targetId)
+                ? SilentOutputOptions.FirstOrDefault(o => string.Equals(o.Id, targetId, StringComparison.OrdinalIgnoreCase))
+                : null;
+            _selectedSilentOutputOption = match ?? autoOption;
+            OnPropertyChanged(nameof(SelectedSilentOutputOption));
+        }
+        finally
+        {
+            _suppressSilentOutputEvents = false;
+        }
+        NotifyVirtualDriverStateChanged();
     }
 
     private bool SetProcessModeCore(bool value)
@@ -624,11 +875,23 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
         return true;
     }
 
+    private void ReconcileCaptureModeSelection()
+    {
+        _dispatcher.TryEnqueue(() =>
+        {
+            OnPropertyChanged(nameof(IsProcessMode));
+            OnPropertyChanged(nameof(IsSystemMode));
+        });
+    }
+
     private void BeginProcessModeSwitch(bool processMode)
     {
-        if (processMode && !_engine.IsVirtualSpeakerAvailable)
+        if (processMode && _isSpeakerOnlyPlayback && !_engine.IsVirtualSpeakerAvailable)
         {
+            ErrorText = WindowsLocalOutputManager.GetSingleAppDriverRequiredMessage();
+            ReconcileCaptureModeSelection();
             VirtualDriverInstallPromptRequested?.Invoke(this, EventArgs.Empty);
+            return;
         }
 
         IReadOnlyList<AudioSourceItem> items;
@@ -639,8 +902,7 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
         catch (Exception exception)
         {
             ErrorText = exception.Message;
-            OnPropertyChanged(nameof(IsProcessMode));
-            OnPropertyChanged(nameof(IsSystemMode));
+            ReconcileCaptureModeSelection();
             return;
         }
 
@@ -650,8 +912,7 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
         if (source is null)
         {
             ErrorText = SystemLanguage.Select("当前模式没有可用的音频来源。", "The selected mode has no available audio source.");
-            OnPropertyChanged(nameof(IsProcessMode));
-            OnPropertyChanged(nameof(IsSystemMode));
+            ReconcileCaptureModeSelection();
             return;
         }
 
@@ -776,6 +1037,7 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
             : Sources.FirstOrDefault();
         if (isCasting) SetSelectedSource(refreshed ?? previousSource);
         else SelectedSource = refreshed;
+        RefreshSilentOutputOptions();
     }
 
     private async Task RefreshRenderersAsync()
@@ -1191,6 +1453,7 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
             await RunOnUiAsync(() =>
             {
                 SpeakerPlaybackStatusText = GetSpeakerPlaybackStatusText();
+                SyncActiveCastSpeakers();
                 StatusText = resumed
                     ? SystemLanguage.Select("音箱已继续播放", "Speaker playback resumed")
                     : SystemLanguage.Select("音箱已暂停", "Speaker playback paused");
@@ -1333,7 +1596,109 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
         };
         ProfileText = count > 1 ? GetAggregateProfileText(dlna, miPlay) : singleProfile;
         DiagnosticsText = count > 1 ? GetAggregateDiagnosticsText(dlna, miPlay) : singleDiagnostics;
+        SyncActiveCastSpeakers();
         ErrorText = lastError ?? ErrorText;
+    }
+
+    private void SyncActiveCastSpeakers()
+    {
+        var snapshots = _engine.GetActiveSpeakerStatuses();
+        var activeUdns = new HashSet<string>(snapshots.Select(s => s.Udn), StringComparer.OrdinalIgnoreCase);
+
+        for (var i = ActiveCastSpeakers.Count - 1; i >= 0; i--)
+        {
+            if (!activeUdns.Contains(ActiveCastSpeakers[i].Udn))
+            {
+                ActiveCastSpeakers.RemoveAt(i);
+            }
+        }
+
+        for (var i = 0; i < snapshots.Count; i++)
+        {
+            var snap = snapshots[i];
+            var existingIndex = -1;
+            for (var j = 0; j < ActiveCastSpeakers.Count; j++)
+            {
+                if (string.Equals(ActiveCastSpeakers[j].Udn, snap.Udn, StringComparison.OrdinalIgnoreCase))
+                {
+                    existingIndex = j;
+                    break;
+                }
+            }
+
+            if (existingIndex >= 0)
+            {
+                ActiveCastSpeakers[existingIndex].Update(snap);
+                if (existingIndex != i)
+                {
+                    ActiveCastSpeakers.Move(existingIndex, i);
+                }
+            }
+            else
+            {
+                ActiveCastSpeakers.Insert(i, new ActiveCastSpeakerItemViewModel(snap));
+            }
+        }
+
+        OnPropertyChanged(nameof(ActiveCastSpeakersVisibility));
+        UpdateCastSummaryMetrics(snapshots);
+    }
+
+    private void UpdateCastSummaryMetrics(IReadOnlyList<ActiveCastSpeakerStatus> snapshots)
+    {
+        if (snapshots.Count == 0)
+        {
+            CastSummarySubtitleText = string.Empty;
+            SummarySpeakersValue = "0";
+            SummaryBufferValue = "--";
+            SummaryLatencyValue = "--";
+            SummaryDropsValue = "0 / 0";
+            return;
+        }
+
+        var sourceName = _isProcessMode
+            ? (_selectedSource?.DisplayName ?? SystemLanguage.Select("应用音频", "App audio"))
+            : SystemLanguage.Select("系统全部声音", "All system audio");
+        var outputMode = _isSpeakerOnlyPlayback
+            ? SystemLanguage.Select("仅音箱播放", "Speakers only")
+            : SystemLanguage.Select("电脑同步发声", "PC audio on");
+        CastSummarySubtitleText = SystemLanguage.Select(
+            $"来源：{sourceName} · {outputMode}",
+            $"Source: {sourceName} · {outputMode}");
+
+        var leftCount = snapshots.Count(s => s.ChannelRoute == AudioChannelRoute.LeftAsMono);
+        var rightCount = snapshots.Count(s => s.ChannelRoute == AudioChannelRoute.RightAsMono);
+        if (leftCount > 0 || rightCount > 0)
+        {
+            SummarySpeakersValue = SystemLanguage.Select($"左 {leftCount} · 右 {rightCount}", $"L {leftCount} · R {rightCount}");
+        }
+        else
+        {
+            var streamingCount = snapshots.Count(s => s.DisplayState == CastSpeakerDisplayState.Streaming);
+            SummarySpeakersValue = streamingCount == snapshots.Count
+                ? SystemLanguage.Select($"{snapshots.Count} 台", $"{snapshots.Count}")
+                : $"{streamingCount}/{snapshots.Count}";
+        }
+
+        var maxBuf = snapshots.Max(s => s.BufferedMilliseconds);
+        SummaryBufferValue = snapshots.Count > 1
+            ? SystemLanguage.Select($"最大 {maxBuf} ms", $"Max {maxBuf} ms")
+            : $"{maxBuf} ms";
+
+        var latencies = snapshots
+            .Where(s => s.ReceiverLatencyMilliseconds.HasValue)
+            .Select(s => s.ReceiverLatencyMilliseconds!.Value)
+            .ToArray();
+        SummaryLatencyValue = latencies.Length switch
+        {
+            0 => "--",
+            1 => $"{latencies[0]} ms",
+            _ => $"{latencies.Min()}–{latencies.Max()} ms",
+        };
+
+        var totalOver = snapshots.Sum(s => s.Overruns);
+        var totalUnder = snapshots.Sum(s => s.Underruns);
+        SummaryDropsValue = $"{totalOver} / {totalUnder}";
     }
 
     private string GetMultiRendererStatusText(int activeSessionCount)
@@ -1547,6 +1912,7 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
     {
         UpdateCastDurationState(IsCasting);
         SpeakerPlaybackStatusText = GetSpeakerPlaybackStatusText();
+        SyncActiveCastSpeakers();
         foreach (var renderer in Renderers) renderer.IsSelectionEnabled = !IsBusy;
         if (!IsCasting) ProfileText = SelectedTransportProfileText;
         OnPropertyChanged(nameof(IsCasting));

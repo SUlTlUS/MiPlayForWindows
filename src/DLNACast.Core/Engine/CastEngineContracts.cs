@@ -12,6 +12,34 @@ public enum CastProtocol
     MiPlay,
 }
 
+public enum CastSpeakerDisplayState
+{
+    Preparing,
+    Connecting,
+    AwaitingReceiver,
+    Streaming,
+    Paused,
+    Recovering,
+    Stopping,
+    Error,
+}
+
+public sealed record ActiveCastSpeakerStatus(
+    string Udn,
+    string FriendlyName,
+    CastProtocol Protocol,
+    AudioChannelRoute ChannelRoute,
+    CastSpeakerDisplayState DisplayState,
+    string ProtocolSummary,
+    int BufferedMilliseconds,
+    int? ReceiverLatencyMilliseconds,
+    int? BitrateKbps,
+    long AccessUnits,
+    long RtpFrames,
+    long Overruns,
+    long Underruns,
+    string? LastError);
+
 public sealed record CastTargetRequest(
     RendererDevice Renderer,
     AudioChannelRoute ChannelRoute = AudioChannelRoute.Stereo);
@@ -58,6 +86,8 @@ public interface ICastEngine : IAsyncDisposable
 {
     CastEngineStateSnapshot State { get; }
     bool IsVirtualSpeakerAvailable { get; }
+    string? PreferredSilentOutputEndpointId { get; set; }
+    string? ResolvedVirtualSpeakerName { get; }
     IReadOnlyList<RendererDevice> Renderers { get; }
     IReadOnlyList<AudioSourceItem> AudioSources { get; }
     AppSettingsStore SettingsStore { get; }
@@ -138,7 +168,9 @@ public interface ICastEngine : IAsyncDisposable
     (CastDiagnostics[] Dlna, MiPlayCastDiagnostics[] MiPlay) GetActiveDiagnostics();
     IReadOnlyList<MiPlayCastDiagnostics> GetAllMiPlayDiagnostics();
     IReadOnlyList<MiPlayMemberStatus> GetMiPlayMemberStatuses();
+    IReadOnlyList<ActiveCastSpeakerStatus> GetActiveSpeakerStatuses();
     IReadOnlyList<(RendererDevice Device, AudioChannelRoute ChannelRoute)> GetPendingMiPlayRejoins();
+    void CopyAudioSpectrumLevels(Span<float> destination);
 
     Task<bool> TryRejoinPendingMiPlayMemberAsync(
         RendererDevice device,

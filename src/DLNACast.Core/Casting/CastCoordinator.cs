@@ -110,12 +110,12 @@ public sealed class CastCoordinator(
                 captureSelection = _localOutputLease.CaptureSelection;
                 TryUpdate(generation, CastSessionState.Preparing, null, !Equals(captureSelection, selection)
                     ? SystemLanguage.Select(
-                        "音频已切换到 DLNA Cast 虚拟扬声器，正在启动捕获…",
-                        "Audio is routed to the DLNA Cast virtual speaker. Starting capture…")
+                        "音频已切换到 MiPlay Cast 虚拟扬声器，正在启动捕获…",
+                        "Audio is routed to the MiPlay Cast virtual speaker. Starting capture…")
                     : selection is CaptureSelection.Process
                         ? SystemLanguage.Select(
-                            "应用音频已切换到 DLNA Cast 虚拟扬声器，正在启动捕获…",
-                            "App audio is routed to the DLNA Cast virtual speaker. Starting capture…")
+                            "应用音频已切换到 MiPlay Cast 虚拟扬声器，正在启动捕获…",
+                            "App audio is routed to the MiPlay Cast virtual speaker. Starting capture…")
                         : SystemLanguage.Select(
                             "本机输出已静音，正在启动捕获…",
                             "Local output is muted. Starting capture…"));

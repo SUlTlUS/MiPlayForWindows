@@ -7,9 +7,24 @@ namespace DLNACast.Core.Audio;
 
 public sealed class WindowsLocalOutputManager : ILocalOutputManager, ILocalOutputCapabilities
 {
-    internal const string VirtualSpeakerName = "DLNA Cast Virtual Speaker";
+    internal const string VirtualSpeakerName = "MiPlay Cast Virtual Speaker";
+    internal const string LegacyVirtualSpeakerName = "DLNA Cast Virtual Speaker";
+
+    private static readonly string[] KnownVirtualSpeakerPatterns =
+    [
+        VirtualSpeakerName,
+        LegacyVirtualSpeakerName,
+        "CABLE Input",
+        "VB-Audio Virtual Cable",
+        "Hi-Fi Cable Input",
+        "VoiceMeeter Input",
+        "Virtual Audio Cable",
+        "Steam Streaming Speakers",
+    ];
+
     private static readonly Role[] Roles = [Role.Console, Role.Multimedia, Role.Communications];
     private readonly IWindowsAudioOutputBackend _backend;
+    private string? _preferredSilentOutputEndpointId;
 
     public WindowsLocalOutputManager()
         : this(LiveWindowsAudioOutputBackend.Instance)
@@ -21,11 +36,45 @@ public sealed class WindowsLocalOutputManager : ILocalOutputManager, ILocalOutpu
         _backend = backend ?? throw new ArgumentNullException(nameof(backend));
     }
 
-    public bool IsVirtualSpeakerAvailable => _backend.TryFindVirtualSpeaker() is not null;
+    public string? PreferredSilentOutputEndpointId
+    {
+        get => Volatile.Read(ref _preferredSilentOutputEndpointId);
+        set => Volatile.Write(
+            ref _preferredSilentOutputEndpointId,
+            string.IsNullOrWhiteSpace(value) ? null : value.Trim());
+    }
+
+    public bool IsVirtualSpeakerAvailable => TryResolveSilentEndpoint() is not null;
+
+    public string? ResolvedVirtualSpeakerName => TryResolveSilentEndpoint()?.FriendlyName;
+
+    public static int GetVirtualSpeakerPriority(string friendlyName)
+    {
+        if (string.IsNullOrWhiteSpace(friendlyName)) return -1;
+        for (var i = 0; i < KnownVirtualSpeakerPatterns.Length; i++)
+        {
+            if (friendlyName.Contains(KnownVirtualSpeakerPatterns[i], StringComparison.OrdinalIgnoreCase))
+            {
+                return i;
+            }
+        }
+        return -1;
+    }
 
     public static string GetSingleAppDriverRequiredMessage() => SystemLanguage.Select(
-        "单应用模式的“仅音箱播放”需要先安装虚拟音频驱动并重启 Windows；未安装驱动时仅全局模式支持，或关闭“仅音箱播放”。",
-        "Speaker-only playback in single-app mode requires installing the bundled virtual audio driver and restarting Windows. Without it, use all-output mode or turn off speaker-only playback.");
+        "单应用模式的“仅音箱播放”需要无声输出设备：建议安装微软签名的 VB-Cable（免关安全启动），或在下方选择电脑空闲输出口（如显示器音频）；也可关闭“仅音箱播放”。",
+        "Single-app speaker-only playback needs a silent output endpoint: install Microsoft-signed VB-Cable (no Secure Boot changes), pick an unused PC audio output below (e.g. monitor HDMI), or turn off speaker-only playback.");
+
+    private VirtualSpeakerEndpoint? TryResolveSilentEndpoint()
+    {
+        var preferredId = PreferredSilentOutputEndpointId;
+        if (!string.IsNullOrWhiteSpace(preferredId))
+        {
+            var preferred = _backend.TryFindEndpointById(preferredId);
+            if (preferred is not null) return preferred;
+        }
+        return _backend.TryFindVirtualSpeaker();
+    }
 
     public ValueTask<ILocalOutputLease> RouteForCastAsync(
         CaptureSelection selection,
@@ -33,7 +82,7 @@ public sealed class WindowsLocalOutputManager : ILocalOutputManager, ILocalOutpu
     {
         ArgumentNullException.ThrowIfNull(selection);
         cancellationToken.ThrowIfCancellationRequested();
-        var virtualSpeaker = _backend.TryFindVirtualSpeaker();
+        var virtualSpeaker = TryResolveSilentEndpoint();
 
         return ValueTask.FromResult(selection switch
         {
@@ -202,6 +251,7 @@ public sealed class WindowsLocalOutputManager : ILocalOutputManager, ILocalOutpu
     internal interface IWindowsAudioOutputBackend
     {
         VirtualSpeakerEndpoint? TryFindVirtualSpeaker();
+        VirtualSpeakerEndpoint? TryFindEndpointById(string endpointId);
         IReadOnlyDictionary<Role, string> GetDefaultSystemEndpoints(IReadOnlyList<Role> roles);
         void SetDefaultSystemEndpoint(string endpointId, Role role);
         string? GetPersistedProcessEndpoint(int processId, Role role);
@@ -216,12 +266,35 @@ public sealed class WindowsLocalOutputManager : ILocalOutputManager, ILocalOutpu
 
         public VirtualSpeakerEndpoint? TryFindVirtualSpeaker()
         {
+            VirtualSpeakerEndpoint? bestMatch = null;
+            var bestPriority = int.MaxValue;
             using var enumerator = new MMDeviceEnumerator();
             foreach (var device in enumerator.EnumerateAudioEndPoints(DataFlow.Render, DeviceState.Active))
             {
                 using (device)
                 {
-                    if (device.FriendlyName.Contains(VirtualSpeakerName, StringComparison.OrdinalIgnoreCase))
+                    var priority = GetVirtualSpeakerPriority(device.FriendlyName);
+                    if (priority >= 0 && priority < bestPriority)
+                    {
+                        bestPriority = priority;
+                        bestMatch = new VirtualSpeakerEndpoint(device.ID, device.FriendlyName);
+                        if (bestPriority == 0) break;
+                    }
+                }
+            }
+
+            return bestMatch;
+        }
+
+        public VirtualSpeakerEndpoint? TryFindEndpointById(string endpointId)
+        {
+            if (string.IsNullOrWhiteSpace(endpointId)) return null;
+            using var enumerator = new MMDeviceEnumerator();
+            foreach (var device in enumerator.EnumerateAudioEndPoints(DataFlow.Render, DeviceState.Active))
+            {
+                using (device)
+                {
+                    if (string.Equals(device.ID, endpointId, StringComparison.OrdinalIgnoreCase))
                     {
                         return new VirtualSpeakerEndpoint(device.ID, device.FriendlyName);
                     }

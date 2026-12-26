@@ -50,6 +50,7 @@ public sealed class PcmFrameAssembler(PcmFrameBuffer destination)
                     _pending,
                     _pendingPresentationTimeMicroseconds,
                     captureDiscontinuity: captureDiscontinuity);
+                AudioSpectrumMonitor.Default.AnalyzePcm16Stereo(_pending, _destination.SampleRateHz);
                 _previousFramePresentationTimeMicroseconds =
                     _pendingPresentationTimeMicroseconds;
                 _hasPreviousFrame = true;
