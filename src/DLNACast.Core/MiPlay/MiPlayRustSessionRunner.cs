@@ -294,7 +294,9 @@ public sealed class MiPlayRustSessionRunner :
             var negotiated = engine.GetStats();
             if (negotiated.State != (uint)MiPlayRustEngineState.Streaming)
             {
-                throw new TimeoutException("The receiver did not complete reverse RTSP handshake within ten seconds.");
+                throw new TimeoutException(SystemLanguage.Select(
+                    $"{request.Renderer.FriendlyName} 在 10 秒内未完成反向 RTSP 握手（若音箱异常可尝试重启该音箱）。",
+                    $"{request.Renderer.FriendlyName} did not complete reverse RTSP handshake within 10 seconds (try restarting the speaker if it stays unresponsive)."));
             }
 
             var isLpcm = negotiated.NegotiatedEncodeType == (uint)MiPlayAudioEncodeType.Lpcm;

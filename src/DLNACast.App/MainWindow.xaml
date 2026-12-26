@@ -477,13 +477,27 @@
                                     <Grid.ColumnDefinitions>
                                         <ColumnDefinition Width="Auto" />
                                         <ColumnDefinition Width="*" />
+                                        <ColumnDefinition Width="Auto" />
                                     </Grid.ColumnDefinitions>
                                     <FontIcon Width="16" Glyph="&#xEA39;" FontSize="12"
                                               Foreground="{ThemeResource ErrorTextBrush}"
                                               VerticalAlignment="Center" />
                                     <TextBlock Grid.Column="1" Text="{Binding ErrorText}" FontSize="11"
                                                Foreground="{ThemeResource ErrorTextBrush}"
-                                               TextWrapping="Wrap" MaxLines="2" TextTrimming="CharacterEllipsis" />
+                                               TextWrapping="Wrap" MaxLines="2" TextTrimming="CharacterEllipsis"
+                                               VerticalAlignment="Center" />
+                                    <Button Grid.Column="2"
+                                            Width="24"
+                                            Height="24"
+                                            MinHeight="24"
+                                            Padding="0"
+                                            Background="Transparent"
+                                            BorderThickness="0"
+                                            Command="{Binding DismissErrorCommand}"
+                                            ToolTipService.ToolTip="{Binding Text.Dismiss}"
+                                            AutomationProperties.Name="{Binding Text.Dismiss}">
+                                        <FontIcon Glyph="&#xE711;" FontSize="10" Foreground="{ThemeResource ErrorTextBrush}" />
+                                    </Button>
                                 </Grid>
                             </Border>
                         </Grid>

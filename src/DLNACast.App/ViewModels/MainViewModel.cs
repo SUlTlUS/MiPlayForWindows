@@ -107,6 +107,7 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
         DownloadUpdateCommand = new AsyncRelayCommand(DownloadUpdateAsync, () => HasAvailableUpdate && !IsDownloadingUpdate && !IsUpdateReadyToRestart);
         RestartToUpdateCommand = new AsyncRelayCommand(RestartToUpdateAsync, () => IsUpdateReadyToRestart);
         DismissUpdateBannerCommand = new RelayCommand(DismissUpdateBanner);
+        DismissErrorCommand = new RelayCommand(() => ErrorText = string.Empty);
         ToggleMiPlayPlaybackCommand = new AsyncRelayCommand(
             ToggleMiPlayPlaybackAsync,
             CanToggleMiPlayPlayback);
@@ -128,6 +129,7 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
     public AsyncRelayCommand DownloadUpdateCommand { get; }
     public AsyncRelayCommand RestartToUpdateCommand { get; }
     public RelayCommand DismissUpdateBannerCommand { get; }
+    public RelayCommand DismissErrorCommand { get; }
     public AsyncRelayCommand ToggleMiPlayPlaybackCommand { get; }
 
     public AudioSourceItem? SelectedSource
@@ -1298,6 +1300,7 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
         try
         {
             await _engine.StopTargetAsync(renderer.Udn);
+            ErrorText = string.Empty;
             var count = _engine.GetActiveSessionCount();
             StatusText = count == 0
                 ? SystemLanguage.Select("投送已停止", "Casting stopped")
@@ -1502,7 +1505,18 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
         ProfileText = count > 1 ? GetAggregateProfileText(dlna, miPlay) : singleProfile;
         DiagnosticsText = count > 1 ? GetAggregateDiagnosticsText(dlna, miPlay) : singleDiagnostics;
         SyncActiveCastSpeakers();
-        ErrorText = lastError ?? ErrorText;
+        if (!string.IsNullOrWhiteSpace(lastError))
+        {
+            ErrorText = lastError.Contains(renderer.FriendlyName, StringComparison.OrdinalIgnoreCase)
+                ? lastError
+                : SystemLanguage.Select($"{renderer.FriendlyName}：{lastError}", $"{renderer.FriendlyName}: {lastError}");
+        }
+        else if (count > 0 &&
+                 dlna.All(d => d.State == CastSessionState.Streaming && string.IsNullOrWhiteSpace(d.LastError)) &&
+                 miPlay.All(m => m.State == MiPlayCastState.Streaming && string.IsNullOrWhiteSpace(m.LastError)))
+        {
+            ErrorText = string.Empty;
+        }
     }
 
     private void SyncActiveCastSpeakers()
