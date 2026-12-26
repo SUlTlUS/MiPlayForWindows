@@ -54,6 +54,7 @@ if ($LASTEXITCODE -ne 0) {
     --packDir $publishDir `
     --mainExe DLNACast.App.exe `
     --icon $iconPath `
+    --runtime $Runtime `
     --channel $Channel `
     --outputDir $outputDir
 if ($LASTEXITCODE -ne 0) {

@@ -16,6 +16,8 @@ jobs:
     steps:
       - name: Check out source
         uses: actions/checkout@v4
+        with:
+          submodules: recursive
 
       - name: Install .NET 10 SDK
         uses: actions/setup-dotnet@v4
@@ -25,6 +27,10 @@ jobs:
       - name: Install Velopack CLI (vpk)
         shell: pwsh
         run: dotnet tool install -g vpk
+
+      - name: Build Rust MiPlay core (miplay_core.dll)
+        shell: pwsh
+        run: cargo build --release --manifest-path rust/Cargo.toml
 
       - name: Resolve and validate release version
         shell: pwsh
@@ -91,6 +97,7 @@ jobs:
               --packDir artifacts\velopack-publish `
               --mainExe DLNACast.App.exe `
               --icon src\DLNACast.App\Assets\MiPlay.ico `
+              --runtime win-x64 `
               --channel win `
               --outputDir artifacts\velopack-releases
 
