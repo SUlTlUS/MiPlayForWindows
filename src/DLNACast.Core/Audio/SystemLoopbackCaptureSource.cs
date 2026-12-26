@@ -9,10 +9,10 @@ namespace DLNACast.Core.Audio;
 public sealed class SystemLoopbackCaptureSource(CaptureSelection.SystemMix selection) : IAudioCaptureSource
 {
     // A 100 ms WASAPI shared-mode ring buffer prevents silent frame drops when
-    // OS scheduling jitters, while polling every 5 ms with a high-resolution
-    // waitable timer keeps capture latency low (~5 ms average).
+    // OS scheduling jitters, while polling every 2 ms with a high-resolution
+    // waitable timer keeps capture latency low (~1-2 ms average).
     internal const int RingBufferMilliseconds = 100;
-    internal const int PollIntervalMilliseconds = 5;
+    internal const int PollIntervalMilliseconds = 2;
 
     private readonly CaptureSelection.SystemMix _selection = selection;
     private MMDevice? _device;

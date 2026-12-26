@@ -188,7 +188,7 @@ public sealed class MiPlayRustSessionRunner :
         var bindAddress = _bindAddressOverride ?? ResolveLocalIpv4For(request.Renderer.Address);
         var delayUs = (ulong)Math.Max(0, request.PlaybackDelayMicroseconds);
         using var engine = new MiPlayRustStreamEngine(bindAddress, _advertiseV2, _preference, delayUs);
-        await using var pcmBuffer = new PcmFrameBuffer(request.ChannelRoute, PcmFrameFormat.MiPlayAac);
+        PcmFrameBuffer? pcmBuffer = null;
         await using var capture = new SwitchableAudioCaptureSource(_audioSources, request.Selection);
 
         _userPaused = false;
@@ -196,7 +196,7 @@ public sealed class MiPlayRustSessionRunner :
         {
             _activeEngine = engine;
             _activeCapture = capture;
-            _activePcmBuffer = pcmBuffer;
+            _activePcmBuffer = null;
             _isStreaming = false;
         }
 
@@ -316,6 +316,9 @@ public sealed class MiPlayRustSessionRunner :
             var codecLabel = isLpcm ? "LPCM" : isAacEld ? "AAC-ELD" : "AAC";
             var sampleRate = (int)negotiated.NegotiatedSampleRate;
             var negotiationSummary = engine.GetLastNegotiation();
+            var pcmFormat = (isAacEld || isLpcm) ? PcmFrameFormat.MiPlayAacEld : PcmFrameFormat.MiPlayAac;
+            pcmBuffer = new PcmFrameBuffer(request.ChannelRoute, pcmFormat);
+            lock (_engineGate) _activePcmBuffer = pcmBuffer;
             ulong lpcmSampleIndex = 0;
 
             if (isLpcm)
@@ -442,8 +445,9 @@ public sealed class MiPlayRustSessionRunner :
 
             // Start live capture only once RTSP is Streaming so pcmBuffer never overflows
             // while waiting for the speaker handshake (eliminates startup overruns).
+            var startupTargetMs = (isAacEld || isLpcm) ? 10 : 20;
             await capture.StartAsync(pcmBuffer, sessionCts.Token).ConfigureAwait(false);
-            await pcmBuffer.PrepareForPlaybackAsync(targetMilliseconds: 20, cancellationToken: sessionCts.Token)
+            await pcmBuffer.PrepareForPlaybackAsync(targetMilliseconds: startupTargetMs, cancellationToken: sessionCts.Token)
                 .ConfigureAwait(false);
 
             lock (_engineGate) _isStreaming = true;
@@ -511,10 +515,11 @@ public sealed class MiPlayRustSessionRunner :
                         : 45;
                     if (pcmBuffer.BufferedMilliseconds > targetBufferMs + 20)
                     {
+                        var maxKeepFrames = (isAacEld || isLpcm) ? 4 : 2;
                         var keepFrames = Math.Clamp(
-                            (int)Math.Ceiling(targetBufferMs / PcmFrameFormat.MiPlayAac.FrameDurationMilliseconds),
+                            (int)Math.Ceiling(targetBufferMs / pcmBuffer.FrameDurationMilliseconds),
                             1,
-                            2);
+                            maxKeepFrames);
                         pcmBuffer.TrimToLatest(keepFrames);
                     }
                     report(new MiPlayCastDiagnostics(
@@ -558,11 +563,15 @@ public sealed class MiPlayRustSessionRunner :
             }
             try { await capture.StopAsync().ConfigureAwait(false); } catch { }
             engine.Stop();
+            if (pcmBuffer is not null)
+            {
+                await pcmBuffer.DisposeAsync().ConfigureAwait(false);
+            }
             lock (_engineGate)
             {
                 if (ReferenceEquals(_activeEngine, engine)) _activeEngine = null;
                 if (ReferenceEquals(_activeCapture, capture)) _activeCapture = null;
-                if (ReferenceEquals(_activePcmBuffer, pcmBuffer)) _activePcmBuffer = null;
+                if (pcmBuffer is not null && ReferenceEquals(_activePcmBuffer, pcmBuffer)) _activePcmBuffer = null;
             }
         }
     }

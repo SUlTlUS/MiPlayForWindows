@@ -10,6 +10,10 @@ public sealed record PcmFrameFormat
         sampleRate: 48_000,
         samplesPerFrame: 1_024);
 
+    public static PcmFrameFormat MiPlayAacEld { get; } = new(
+        sampleRate: 48_000,
+        samplesPerFrame: 512);
+
     public PcmFrameFormat(int sampleRate, int samplesPerFrame)
     {
         if (sampleRate <= 0) throw new ArgumentOutOfRangeException(nameof(sampleRate));

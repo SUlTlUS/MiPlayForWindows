@@ -58,7 +58,7 @@ public sealed class MiPlayFdkAacEldEncoder : IMiPlayAacEncoder
     {
         SingleReader = true,
         SingleWriter = false,
-        AllowSynchronousContinuations = false,
+        AllowSynchronousContinuations = true,
     });
     private readonly int _frameBytes;
     private readonly byte[] _pending;
