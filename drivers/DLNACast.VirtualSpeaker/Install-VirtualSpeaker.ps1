@@ -7,7 +7,13 @@ param(
 
 $ErrorActionPreference = 'Stop'
 if ([string]::IsNullOrWhiteSpace($PackageDirectory)) {
-    $PackageDirectory = Join-Path $PSScriptRoot 'x64\Release\package'
+    $bundledPackage = Join-Path $PSScriptRoot 'package'
+    if (Test-Path -LiteralPath (Join-Path $bundledPackage 'VirtualAudioDriver.inf')) {
+        $PackageDirectory = $bundledPackage
+    }
+    else {
+        $PackageDirectory = Join-Path $PSScriptRoot 'x64\Release\package'
+    }
 }
 $resultPath = Join-Path $env:TEMP 'DLNACast-VirtualSpeaker-install.log'
 Start-Transcript -Path $resultPath -Force | Out-Null
@@ -116,14 +122,196 @@ if ($restartRequired) {
 
 }
 
-$devCon = Join-Path ${env:ProgramFiles(x86)} 'Windows Kits\10\Tools\10.0.28000.0\x64\devcon.exe'
-if (-not (Test-Path -LiteralPath $devCon)) {
-    throw "WDK devcon.exe was not found at $devCon"
+function Install-RootVirtualSpeakerDevice {
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$InfPath,
+        [Parameter(Mandatory = $true)]
+        [string]$HardwareId
+    )
+
+    if (-not ('DLNACast.NativeDriverInstaller' -as [type])) {
+        Add-Type -TypeDefinition @'
+using System;
+using System.ComponentModel;
+using System.Runtime.InteropServices;
+using System.Text;
+
+namespace DLNACast
+{
+    public static class NativeDriverInstaller
+    {
+        private const uint DICD_GENERATE_ID = 0x00000001;
+        private const uint SPDRP_HARDWAREID = 0x00000001;
+        private const uint DIF_REGISTERDEVICE = 0x00000019;
+        private const uint INSTALLFLAG_FORCE = 0x00000001;
+        private const int ERROR_NO_SUCH_DEVINST = unchecked((int)0xE000020B);
+        private static readonly IntPtr INVALID_HANDLE_VALUE = new IntPtr(-1);
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct SP_DEVINFO_DATA
+        {
+            public uint cbSize;
+            public Guid ClassGuid;
+            public uint DevInst;
+            public IntPtr Reserved;
+        }
+
+        [DllImport("setupapi.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        private static extern bool SetupDiGetINFClassW(
+            string infName,
+            out Guid classGuid,
+            StringBuilder className,
+            uint classNameSize,
+            out uint requiredSize);
+
+        [DllImport("setupapi.dll", SetLastError = true)]
+        private static extern IntPtr SetupDiCreateDeviceInfoList(
+            ref Guid classGuid,
+            IntPtr hwndParent);
+
+        [DllImport("setupapi.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        private static extern bool SetupDiCreateDeviceInfoW(
+            IntPtr deviceInfoSet,
+            string deviceName,
+            ref Guid classGuid,
+            string deviceDescription,
+            IntPtr hwndParent,
+            uint creationFlags,
+            ref SP_DEVINFO_DATA deviceInfoData);
+
+        [DllImport("setupapi.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        private static extern bool SetupDiSetDeviceRegistryPropertyW(
+            IntPtr deviceInfoSet,
+            ref SP_DEVINFO_DATA deviceInfoData,
+            uint property,
+            byte[] propertyBuffer,
+            uint propertyBufferSize);
+
+        [DllImport("setupapi.dll", SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        private static extern bool SetupDiCallClassInstaller(
+            uint installFunction,
+            IntPtr deviceInfoSet,
+            ref SP_DEVINFO_DATA deviceInfoData);
+
+        [DllImport("setupapi.dll", SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        private static extern bool SetupDiDestroyDeviceInfoList(IntPtr deviceInfoSet);
+
+        [DllImport("newdev.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        private static extern bool UpdateDriverForPlugAndPlayDevicesW(
+            IntPtr hwndParent,
+            string hardwareId,
+            string fullInfPath,
+            uint installFlags,
+            [MarshalAs(UnmanagedType.Bool)] out bool rebootRequired);
+
+        public static bool InstallOrUpdate(string infPath, string hardwareId)
+        {
+            bool rebootRequired;
+            if (UpdateDriverForPlugAndPlayDevicesW(
+                IntPtr.Zero,
+                hardwareId,
+                infPath,
+                INSTALLFLAG_FORCE,
+                out rebootRequired))
+            {
+                return rebootRequired;
+            }
+
+            int updateError = Marshal.GetLastWin32Error();
+            if (updateError != ERROR_NO_SUCH_DEVINST)
+            {
+                throw new Win32Exception(updateError, "UpdateDriverForPlugAndPlayDevicesW failed with error 0x" + updateError.ToString("X"));
+            }
+
+            Guid classGuid;
+            var className = new StringBuilder(64);
+            uint requiredSize;
+            if (!SetupDiGetINFClassW(infPath, out classGuid, className, (uint)className.Capacity, out requiredSize))
+            {
+                int err = Marshal.GetLastWin32Error();
+                throw new Win32Exception(err, "SetupDiGetINFClassW failed with error 0x" + err.ToString("X"));
+            }
+
+            IntPtr deviceInfoSet = SetupDiCreateDeviceInfoList(ref classGuid, IntPtr.Zero);
+            if (deviceInfoSet == INVALID_HANDLE_VALUE)
+            {
+                int err = Marshal.GetLastWin32Error();
+                throw new Win32Exception(err, "SetupDiCreateDeviceInfoList failed with error 0x" + err.ToString("X"));
+            }
+
+            try
+            {
+                var deviceInfoData = new SP_DEVINFO_DATA();
+                deviceInfoData.cbSize = (uint)Marshal.SizeOf(typeof(SP_DEVINFO_DATA));
+
+                string deviceName = className.Length > 0 ? className.ToString() : "MEDIA";
+                if (!SetupDiCreateDeviceInfoW(
+                    deviceInfoSet,
+                    deviceName,
+                    ref classGuid,
+                    null,
+                    IntPtr.Zero,
+                    DICD_GENERATE_ID,
+                    ref deviceInfoData))
+                {
+                    int err = Marshal.GetLastWin32Error();
+                    throw new Win32Exception(err, "SetupDiCreateDeviceInfoW failed with error 0x" + err.ToString("X"));
+                }
+
+                byte[] multiSzHardwareId = Encoding.Unicode.GetBytes(hardwareId + "\0\0");
+                if (!SetupDiSetDeviceRegistryPropertyW(
+                    deviceInfoSet,
+                    ref deviceInfoData,
+                    SPDRP_HARDWAREID,
+                    multiSzHardwareId,
+                    (uint)multiSzHardwareId.Length))
+                {
+                    int err = Marshal.GetLastWin32Error();
+                    throw new Win32Exception(err, "SetupDiSetDeviceRegistryPropertyW(SPDRP_HARDWAREID) failed with error 0x" + err.ToString("X"));
+                }
+
+                if (!SetupDiCallClassInstaller(DIF_REGISTERDEVICE, deviceInfoSet, ref deviceInfoData))
+                {
+                    int err = Marshal.GetLastWin32Error();
+                    throw new Win32Exception(err, "SetupDiCallClassInstaller(DIF_REGISTERDEVICE) failed with error 0x" + err.ToString("X"));
+                }
+            }
+            finally
+            {
+                SetupDiDestroyDeviceInfoList(deviceInfoSet);
+            }
+
+            if (!UpdateDriverForPlugAndPlayDevicesW(
+                IntPtr.Zero,
+                hardwareId,
+                infPath,
+                INSTALLFLAG_FORCE,
+                out rebootRequired))
+            {
+                int err = Marshal.GetLastWin32Error();
+                throw new Win32Exception(err, "UpdateDriverForPlugAndPlayDevicesW (after register) failed with error 0x" + err.ToString("X"));
+            }
+
+            return rebootRequired;
+        }
+    }
+}
+'@
+    }
+
+    return [DLNACast.NativeDriverInstaller]::InstallOrUpdate($InfPath, $HardwareId)
 }
 
-& $devCon install $inf 'ROOT\DLNACastVirtualSpeaker'
-if ($LASTEXITCODE -notin 0, 1) {
-    throw "Driver installation failed with exit code $LASTEXITCODE."
+$pnpRebootRequired = Install-RootVirtualSpeakerDevice -InfPath $inf -HardwareId 'ROOT\DLNACastVirtualSpeaker'
+if ($pnpRebootRequired) {
+    $restartRequired = $true
 }
 
 if ($restartRequired) {

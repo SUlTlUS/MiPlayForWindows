@@ -26,6 +26,7 @@ public sealed partial class MainWindow : Microsoft.UI.Xaml.Window
     private readonly Storyboard _activeWaveformStoryboard;
     private bool _initialized;
     private bool _waveformAnimationRunning;
+    private bool _isVirtualDriverDialogOpen;
 
     public MainWindow(MainViewModel viewModel, App application)
     {
@@ -38,6 +39,7 @@ public sealed partial class MainWindow : Microsoft.UI.Xaml.Window
         Root.DataContext = viewModel;
         Root.SizeChanged += OnRootSizeChanged;
         _viewModel.PropertyChanged += OnViewModelPropertyChanged;
+        _viewModel.VirtualDriverInstallPromptRequested += OnVirtualDriverInstallPromptRequested;
 
         ExtendsContentIntoTitleBar = true;
         SetTitleBar(AppTitleBar);
@@ -58,6 +60,42 @@ public sealed partial class MainWindow : Microsoft.UI.Xaml.Window
     private void OnViewModelPropertyChanged(object? sender, PropertyChangedEventArgs args)
     {
         if (args.PropertyName == nameof(MainViewModel.IsCasting)) UpdateWaveformAnimation();
+    }
+
+    private async void OnVirtualDriverInstallPromptRequested(object? sender, EventArgs args)
+    {
+        if (_isVirtualDriverDialogOpen || Root.XamlRoot is null) return;
+        _isVirtualDriverDialogOpen = true;
+        try
+        {
+            var hasPackage = _viewModel.HasVirtualDriverPackage;
+            var dialog = new ContentDialog
+            {
+                XamlRoot = Root.XamlRoot,
+                Title = _viewModel.Text.VirtualDriverDialogTitle,
+                Content = hasPackage
+                    ? _viewModel.Text.VirtualDriverDialogMessage
+                    : _viewModel.Text.VirtualDriverPackageMissingMessage,
+                PrimaryButtonText = hasPackage ? _viewModel.Text.InstallVirtualDriver : null,
+                SecondaryButtonText = hasPackage ? _viewModel.Text.OpenVirtualDriverPackage : null,
+                CloseButtonText = _viewModel.Text.Later,
+                DefaultButton = hasPackage ? ContentDialogButton.Primary : ContentDialogButton.Close,
+            };
+
+            var result = await dialog.ShowAsync();
+            if (result == ContentDialogResult.Primary)
+            {
+                await _viewModel.InstallVirtualDriverAsync();
+            }
+            else if (result == ContentDialogResult.Secondary)
+            {
+                _viewModel.OpenVirtualDriverPackage();
+            }
+        }
+        finally
+        {
+            _isVirtualDriverDialogOpen = false;
+        }
     }
 
     private void UpdateWaveformAnimation()

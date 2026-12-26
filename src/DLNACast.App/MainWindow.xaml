@@ -352,6 +352,35 @@
                                     </StackPanel>
                                 </Button>
                             </Grid>
+                            <Border Padding="12,10"
+                                    CornerRadius="{ThemeResource OverlayCornerRadius}"
+                                    Background="{ThemeResource SubtleSurfaceBrush}"
+                                    BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}"
+                                    BorderThickness="1"
+                                    Visibility="{Binding VirtualDriverInstallBannerVisibility}">
+                                <Grid ColumnSpacing="10" RowSpacing="8">
+                                    <Grid.RowDefinitions>
+                                        <RowDefinition Height="Auto" />
+                                        <RowDefinition Height="Auto" />
+                                    </Grid.RowDefinitions>
+                                    <StackPanel Orientation="Horizontal" Spacing="8">
+                                        <FontIcon Glyph="&#xE7BA;" FontSize="14"
+                                                  Foreground="{ThemeResource TextFillColorSecondaryBrush}"
+                                                  VerticalAlignment="Center" />
+                                        <TextBlock Text="{Binding Text.VirtualDriverBannerMessage}"
+                                                   FontSize="12"
+                                                   TextWrapping="Wrap"
+                                                   VerticalAlignment="Center" />
+                                    </StackPanel>
+                                    <StackPanel Grid.Row="1" Orientation="Horizontal" Spacing="8" HorizontalAlignment="Right">
+                                        <Button Command="{Binding OpenVirtualDriverPackageCommand}"
+                                                Content="{Binding Text.DriverPackageShort}" />
+                                        <Button Style="{ThemeResource AccentButtonStyle}"
+                                                Command="{Binding InstallVirtualDriverCommand}"
+                                                Content="{Binding Text.InstallDriverShort}" />
+                                    </StackPanel>
+                                </Grid>
+                            </Border>
                         </StackPanel>
                     </Border>
 

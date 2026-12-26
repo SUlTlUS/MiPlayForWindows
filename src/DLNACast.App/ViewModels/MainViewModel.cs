@@ -90,11 +90,15 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
         RefreshSourcesCommand = new RelayCommand(RefreshSources, () => !IsBusy);
         RefreshNetworkCommand = new RelayCommand(RefreshNetworkStatus);
         OpenNetworkSettingsCommand = new RelayCommand(OpenNetworkSettings);
+        InstallVirtualDriverCommand = new AsyncRelayCommand(InstallVirtualDriverAsync, () => !IsBusy);
+        OpenVirtualDriverPackageCommand = new RelayCommand(OpenVirtualDriverPackage, () => !IsBusy);
         TestLatencyCommand = new AsyncRelayCommand(RunLatencyTestAsync, () => CanTestLatency);
         ToggleMiPlayPlaybackCommand = new AsyncRelayCommand(
             ToggleMiPlayPlaybackAsync,
             CanToggleMiPlayPlayback);
     }
+
+    public event EventHandler? VirtualDriverInstallPromptRequested;
 
     public ObservableCollection<RendererItemViewModel> Renderers => _renderers;
     public ObservableCollection<AudioSourceItem> Sources { get; } = [];
@@ -103,6 +107,8 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
     public RelayCommand RefreshSourcesCommand { get; }
     public RelayCommand RefreshNetworkCommand { get; }
     public RelayCommand OpenNetworkSettingsCommand { get; }
+    public AsyncRelayCommand InstallVirtualDriverCommand { get; }
+    public RelayCommand OpenVirtualDriverPackageCommand { get; }
     public AsyncRelayCommand TestLatencyCommand { get; }
     public AsyncRelayCommand ToggleMiPlayPlaybackCommand { get; }
 
@@ -139,6 +145,9 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
     public bool CanUseProcessCapture => !IsBusy;
     public bool CanUseSpeakerOnlyPlayback => !IsBusy;
     public bool CanUseStereoSplit => !IsBusy;
+    public bool IsVirtualSpeakerAvailable => _engine.IsVirtualSpeakerAvailable;
+    public bool HasVirtualDriverPackage => VirtualSpeakerDriverPackage.TryLocate() is not null;
+    public Visibility VirtualDriverInstallBannerVisibility => IsProcessMode && !IsVirtualSpeakerAvailable ? Visibility.Visible : Visibility.Collapsed;
     public Visibility MiPlayPlaybackControlVisibility => IsCasting && _engine.GetMiPlayMemberStatuses().Count > 0 ? Visibility.Visible : Visibility.Collapsed;
     public Visibility AudioSourceSelectorVisibility => IsProcessMode ? Visibility.Visible : Visibility.Collapsed;
     public Visibility NormalRendererListVisibility => IsStereoSplitMode ? Visibility.Collapsed : Visibility.Visible;
@@ -237,6 +246,8 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
             if (!SetField(ref _isBusy, value)) return;
             RefreshRenderersCommand.RaiseCanExecuteChanged();
             RefreshSourcesCommand.RaiseCanExecuteChanged();
+            InstallVirtualDriverCommand.RaiseCanExecuteChanged();
+            OpenVirtualDriverPackageCommand.RaiseCanExecuteChanged();
             TestLatencyCommand.RaiseCanExecuteChanged();
             ToggleMiPlayPlaybackCommand.RaiseCanExecuteChanged();
             foreach (var renderer in Renderers) renderer.IsSelectionEnabled = !value;
@@ -451,10 +462,15 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
         if (!SetProcessModeCore(value)) return;
         RefreshSources();
         UpdateProcessSpeakerOnlyDriverNotice();
+        if (value && !_engine.IsVirtualSpeakerAvailable)
+        {
+            VirtualDriverInstallPromptRequested?.Invoke(this, EventArgs.Empty);
+        }
     }
 
     private void UpdateProcessSpeakerOnlyDriverNotice()
     {
+        NotifyVirtualDriverStateChanged();
         if (IsCasting) return;
         var notice = WindowsLocalOutputManager.GetSingleAppDriverRequiredMessage();
         if (_isProcessMode && _isSpeakerOnlyPlayback && !_engine.IsVirtualSpeakerAvailable)
@@ -467,17 +483,154 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
         }
     }
 
+    private void NotifyVirtualDriverStateChanged()
+    {
+        OnPropertyChanged(nameof(IsVirtualSpeakerAvailable));
+        OnPropertyChanged(nameof(HasVirtualDriverPackage));
+        OnPropertyChanged(nameof(VirtualDriverInstallBannerVisibility));
+    }
+
+    public async Task InstallVirtualDriverAsync()
+    {
+        var package = VirtualSpeakerDriverPackage.TryLocate();
+        if (package is null)
+        {
+            ErrorText = Text.VirtualDriverPackageMissingMessage;
+            NotifyVirtualDriverStateChanged();
+            return;
+        }
+
+        VirtualSpeakerDriverPackageInfo staged;
+        try
+        {
+            staged = VirtualSpeakerDriverPackage.StageForUserAccess(package);
+        }
+        catch (Exception ex)
+        {
+            ErrorText = ex.Message;
+            _engine.Logger.Error(SystemLanguage.Select("准备虚拟驱动安装包失败", "Failed to stage virtual driver installer"), ex);
+            return;
+        }
+
+        IsBusy = true;
+        ErrorText = string.Empty;
+        StatusText = SystemLanguage.Select("正在安装虚拟音频驱动…", "Installing virtual audio driver…");
+        try
+        {
+            var startInfo = new ProcessStartInfo("powershell.exe")
+            {
+                Arguments = $"-NoProfile -ExecutionPolicy Bypass -File \"{staged.InstallScriptPath}\" -PackageDirectory \"{staged.PackageDirectory}\"",
+                UseShellExecute = true,
+                Verb = "runas",
+                WindowStyle = ProcessWindowStyle.Hidden,
+            };
+
+            using var process = Process.Start(startInfo);
+            if (process is null)
+            {
+                ErrorText = SystemLanguage.Select("无法启动虚拟驱动安装程序。", "Unable to start the virtual driver installer.");
+                return;
+            }
+
+            await process.WaitForExitAsync(_lifetime.Token);
+            if (process.ExitCode == 0)
+            {
+                StatusText = SystemLanguage.Select("虚拟音频驱动已安装完成", "Virtual audio driver installed");
+                ErrorText = string.Empty;
+            }
+            else if (process.ExitCode == 3010)
+            {
+                StatusText = SystemLanguage.Select("虚拟驱动已就绪，请重启 Windows 生效", "Virtual driver staged. Restart Windows to finish setup");
+            }
+            else
+            {
+                var details = ReadInstallLogTail(VirtualSpeakerDriverPackage.GetInstallLogPath());
+                ErrorText = string.IsNullOrWhiteSpace(details)
+                    ? SystemLanguage.Select($"虚拟驱动安装失败（退出码 {process.ExitCode}）。", $"Virtual driver installation failed (exit code {process.ExitCode}).")
+                    : SystemLanguage.Select($"虚拟驱动安装失败（退出码 {process.ExitCode}）：{details}", $"Virtual driver installation failed (exit code {process.ExitCode}): {details}");
+                _engine.Logger.Error(ErrorText);
+            }
+        }
+        catch (Win32Exception ex) when (ex.NativeErrorCode == 1223)
+        {
+            StatusText = SystemLanguage.Select("已取消虚拟驱动安装", "Virtual driver installation was canceled");
+        }
+        catch (OperationCanceledException) when (_lifetime.IsCancellationRequested)
+        {
+        }
+        catch (Exception ex)
+        {
+            ErrorText = ex.Message;
+            _engine.Logger.Error(SystemLanguage.Select("虚拟驱动安装失败", "Virtual driver installation failed"), ex);
+        }
+        finally
+        {
+            IsBusy = false;
+            UpdateProcessSpeakerOnlyDriverNotice();
+        }
+    }
+
+    public void OpenVirtualDriverPackage()
+    {
+        var package = VirtualSpeakerDriverPackage.TryLocate();
+        if (package is null)
+        {
+            ErrorText = Text.VirtualDriverPackageMissingMessage;
+            NotifyVirtualDriverStateChanged();
+            return;
+        }
+
+        try
+        {
+            var staged = VirtualSpeakerDriverPackage.StageForUserAccess(package);
+            var target = staged.InstallLauncherPath ?? staged.ZipArchivePath ?? staged.InstallScriptPath;
+            Process.Start(new ProcessStartInfo("explorer.exe", $"/select,\"{target}\"")
+            {
+                UseShellExecute = true,
+            });
+            StatusText = SystemLanguage.Select("已打开虚拟驱动安装包目录", "Opened virtual driver installer folder");
+        }
+        catch (Exception ex)
+        {
+            ErrorText = ex.Message;
+            _engine.Logger.Error(SystemLanguage.Select("打开虚拟驱动安装包失败", "Failed to open virtual driver installer"), ex);
+        }
+    }
+
+    private static string ReadInstallLogTail(string logPath)
+    {
+        try
+        {
+            if (!File.Exists(logPath)) return string.Empty;
+            var lines = File.ReadLines(logPath)
+                .Where(line => !string.IsNullOrWhiteSpace(line))
+                .TakeLast(4)
+                .Select(line => line.Trim());
+            return string.Join(" ", lines);
+        }
+        catch
+        {
+            return string.Empty;
+        }
+    }
+
     private bool SetProcessModeCore(bool value)
     {
         if (!SetField(ref _isProcessMode, value, nameof(IsProcessMode))) return false;
         OnPropertyChanged(nameof(IsSystemMode));
         OnPropertyChanged(nameof(AudioSourceSelectorVisibility));
         OnPropertyChanged(nameof(CanUseSpeakerOnlyPlayback));
+        OnPropertyChanged(nameof(VirtualDriverInstallBannerVisibility));
         return true;
     }
 
     private void BeginProcessModeSwitch(bool processMode)
     {
+        if (processMode && !_engine.IsVirtualSpeakerAvailable)
+        {
+            VirtualDriverInstallPromptRequested?.Invoke(this, EventArgs.Empty);
+        }
+
         IReadOnlyList<AudioSourceItem> items;
         try
         {

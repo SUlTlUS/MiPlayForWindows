@@ -43,4 +43,21 @@ public sealed class UiText
     public string TrayHint => SystemLanguage.Select(
         "关闭窗口后，应用仍会在系统托盘运行。",
         "The app keeps running in the system tray after the window is closed.");
+    public string VirtualDriverDialogTitle => SystemLanguage.Select(
+        "安装虚拟音频驱动",
+        "Install virtual audio driver");
+    public string VirtualDriverDialogMessage => SystemLanguage.Select(
+        "单独投送应用（特别是开启“仅音箱播放”让电脑静音、仅音箱发声）需要安装 DLNA Cast Virtual Speaker 虚拟音频驱动。\n\n应用已内置驱动安装包：点击“立即安装”将以管理员身份运行安装程序（测试签名驱动可能需要关闭安全启动并重启 Windows），也可以点击“打开安装包”手动查看或使用安装包。",
+        "Casting a single app (especially with \"Speakers only\" enabled so your PC stays silent) requires installing the DLNA Cast Virtual Speaker driver.\n\nA driver installer package is bundled with the app: click \"Install now\" to run the installer as administrator (test-signed drivers may require disabling Secure Boot and restarting Windows), or click \"Open installer\" to inspect or run the package manually.");
+    public string VirtualDriverPackageMissingMessage => SystemLanguage.Select(
+        "未在应用目录中找到内置虚拟驱动安装包，请先构建或打包驱动安装包。",
+        "The bundled virtual audio driver installer package was not found. Build or package the driver installer first.");
+    public string InstallVirtualDriver => SystemLanguage.Select("立即安装", "Install now");
+    public string OpenVirtualDriverPackage => SystemLanguage.Select("打开安装包", "Open installer");
+    public string Later => SystemLanguage.Select("稍后再说", "Later");
+    public string VirtualDriverBannerMessage => SystemLanguage.Select(
+        "未检测到虚拟音频驱动，单应用“仅音箱播放”需要安装驱动。",
+        "Virtual audio driver not detected. Single-app speaker-only playback requires installing the driver.");
+    public string InstallDriverShort => SystemLanguage.Select("安装驱动", "Install driver");
+    public string DriverPackageShort => SystemLanguage.Select("安装包", "Installer");
 }

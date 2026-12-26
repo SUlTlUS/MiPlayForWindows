@@ -25,4 +25,10 @@
     <ProjectReference Include="..\DLNACast.Core\DLNACast.Core.csproj" />
     <PackageReference Include="Microsoft.WindowsAppSDK" Version="2.2.0" />
   </ItemGroup>
+  <ItemGroup Condition="Exists('..\..\drivers\DLNACast.VirtualSpeaker\x64\Release\installer\DLNACast-VirtualSpeaker-x64\Install-VirtualSpeaker.ps1')">
+    <Content Include="..\..\drivers\DLNACast.VirtualSpeaker\x64\Release\installer\DLNACast-VirtualSpeaker-x64\**\*">
+      <Link>VirtualSpeakerDriver\%(RecursiveDir)%(Filename)%(Extension)</Link>
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+    </Content>
+  </ItemGroup>
 </Project>

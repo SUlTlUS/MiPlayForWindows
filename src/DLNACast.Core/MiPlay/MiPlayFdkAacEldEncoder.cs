@@ -23,7 +23,7 @@ public sealed class MiPlayFdkAacEldEncoder : IMiPlayAacEncoder
     private const uint AacEncSampleRate = 0x0103;
     private const uint AacEncChannelMode = 0x0106;
     private const uint AacEncChannelOrder = 0x0107;
-    private const uint AacEncTransmux = 0x010B;
+    private const uint AacEncTransmux = 0x0300;
     private const uint AacEncAfterburner = 0x0200;
 
     private const uint AotErAacEld = 39;
@@ -416,6 +416,12 @@ public sealed class MiPlayFdkAacEldEncoder : IMiPlayAacEncoder
             Marshal.SizeOf<AacEncOutArgs>(),
             Marshal.SizeOf<AacEncInfoStruct>()
         );
+
+    /// <summary>
+    /// Returns the configured FDK-AAC `AACENC_PARAM` IDs for regression verification against `aacenc_lib.h`.
+    /// </summary>
+    public static (uint Aot, uint Bitrate, uint SampleRate, uint ChannelMode, uint ChannelOrder, uint Transmux, uint Afterburner) GetNativeParamIds() =>
+        (AacEncAot, AacEncBitrate, AacEncSampleRate, AacEncChannelMode, AacEncChannelOrder, AacEncTransmux, AacEncAfterburner);
 
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
     private delegate int AacEncOpenDelegate(out IntPtr phAacEncoder, uint encModules, uint maxChannels);
