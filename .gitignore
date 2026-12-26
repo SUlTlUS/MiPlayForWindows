@@ -23,3 +23,13 @@ drivers/**/RC[0-9A-Fa-f]*
 # Reverse-engineering scratch inputs and extracted SystemUI files.
 /$dest/
 /android/.tmp-systemui/
+
+# Android local build outputs and caches.
+android/build/
+android/app/build/
+android/.gradle/
+android/.kotlin/
+android/artifacts/
+android/local.properties
+
+*.tmp
