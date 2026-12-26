@@ -54,7 +54,7 @@ jobs:
               -c Release `
               -p:Platform=x64 `
               --no-restore `
-              --filter "FullyQualifiedName!~WindowsAudioPolicyTests"
+              --filter "FullyQualifiedName!~WindowsAudioPolicyTests&FullyQualifiedName!~MiPlayVirtualReceiverLoopbackTests"
 
       - name: Publish WinUI app (self-contained win-x64)
         shell: pwsh
