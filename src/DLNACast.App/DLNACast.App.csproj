@@ -23,6 +23,7 @@
   <ItemGroup>
     <Content Include="Assets\MiPlay.ico" CopyToOutputDirectory="PreserveNewest" />
     <Content Include="Assets\MiPlayMark.png" CopyToOutputDirectory="PreserveNewest" />
+    <Content Include="..\..\packaging\THIRD-PARTY-NOTICES.txt" Link="THIRD-PARTY-NOTICES.txt" CopyToOutputDirectory="PreserveNewest" />
     <PackageReference Include="Velopack" Version="1.2.161" />
     <ProjectReference Include="..\DLNACast.Core\DLNACast.Core.csproj" />
     <PackageReference Include="Microsoft.WindowsAppSDK" Version="2.2.0" />

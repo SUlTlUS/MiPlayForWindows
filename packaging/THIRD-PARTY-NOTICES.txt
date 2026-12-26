@@ -22,3 +22,20 @@ Rssdp 5.0.0
 Copyright Troy Willmot.
 Licensed under the MIT License.
 https://github.com/Yortw/RSSDP
+
+Fraunhofer FDK AAC Codec Library (fdk-aac v2.0.3)
+Copyright (C) 1995 - 2018 Fraunhofer-Gesellschaft zur Foerderung der
+angewandten Forschung e.V. All rights reserved.
+Distributed under the Software License for The Fraunhofer FDK AAC Codec Library
+for Android (built from upstream source with no modifications).
+https://github.com/mstorsjo/fdk-aac
+
+Important notice: The FDK AAC software license does NOT grant any patent
+licenses for AAC / AAC-ELD technologies. Distribution in this project is free
+of charge; recipients should review applicable patent requirements in their
+jurisdiction for commercial redistribution.
+
+Velopack
+Copyright (c) Velopack contributors.
+Licensed under the MIT License.
+https://github.com/velopack/velopack

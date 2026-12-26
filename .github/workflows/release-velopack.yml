@@ -31,9 +31,24 @@ jobs:
         shell: pwsh
         run: cargo build --release --manifest-path rust/Cargo.toml
 
+      - name: Build Fraunhofer FDK-AAC (fdk-aac.dll)
+        shell: pwsh
+        run: |
+          git clone --depth 1 --branch v2.0.3 https://github.com/mstorsjo/fdk-aac.git artifacts/fdk-aac-src
+          cmake -S artifacts/fdk-aac-src -B artifacts/fdk-aac-build -A x64 -DBUILD_SHARED_LIBS=ON
+          cmake --build artifacts/fdk-aac-build --config Release --parallel
+          $dll = Get-ChildItem artifacts/fdk-aac-build -Recurse -Filter "fdk-aac.dll" | Select-Object -First 1
+          if ($null -eq $dll) {
+              throw "fdk-aac.dll was not produced by CMake build."
+          }
+          New-Item -ItemType Directory -Path artifacts/native -Force | Out-Null
+          Copy-Item -LiteralPath $dll.FullName -Destination artifacts/native/fdk-aac.dll -Force
+          Write-Host "Built: $($dll.FullName) ($($dll.Length) bytes)"
+
       - name: Run tests
         shell: pwsh
         run: |
+          $env:PATH = "$((Resolve-Path artifacts\native).Path);$env:PATH"
           dotnet restore DLNACast.slnx
           dotnet test tests\DLNACast.Tests\DLNACast.Tests.csproj `
               -c Release `
@@ -53,6 +68,7 @@ jobs:
               -p:DebugType=None `
               -p:DebugSymbols=false `
               -o artifacts\velopack-publish
+          Copy-Item -LiteralPath artifacts\native\fdk-aac.dll -Destination artifacts\velopack-publish\fdk-aac.dll -Force
 
       - name: Install Velopack CLI (vpk)
         if: github.event_name == 'workflow_dispatch'

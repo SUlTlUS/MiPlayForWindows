@@ -2,7 +2,8 @@
 param(
     [string]$Version,
     [string]$Runtime = 'win-x64',
-    [string]$Channel = 'win'
+    [string]$Channel = 'win',
+    [string]$FdkAacDllPath
 )
 
 Set-StrictMode -Version Latest
@@ -45,6 +46,31 @@ New-Item -ItemType Directory -Path $outputDir -Force | Out-Null
     -o $publishDir
 if ($LASTEXITCODE -ne 0) {
     throw "dotnet publish failed with exit code $LASTEXITCODE."
+}
+
+$resolvedFdkDll = $null
+if (-not [string]::IsNullOrWhiteSpace($FdkAacDllPath)) {
+    if (-not (Test-Path -LiteralPath $FdkAacDllPath)) {
+        throw "Specified FDK-AAC library was not found at $FdkAacDllPath"
+    }
+    $resolvedFdkDll = (Resolve-Path -LiteralPath $FdkAacDllPath).Path
+}
+else {
+    $candidateDlls = @(
+        (Join-Path $repoRoot 'artifacts\native\fdk-aac.dll'),
+        (Join-Path $repoRoot 'artifacts\native\libfdk-aac-2.dll'),
+        (Join-Path $repoRoot 'src\DLNACast.App\bin\x64\Release\net10.0-windows10.0.26100.0\win-x64\fdk-aac.dll'),
+        (Join-Path $repoRoot 'src\DLNACast.App\bin\x64\Release\net10.0-windows10.0.26100.0\win-x64\libfdk-aac-2.dll')
+    )
+    $resolvedFdkDll = $candidateDlls | Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
+}
+
+if ($null -ne $resolvedFdkDll) {
+    Copy-Item -LiteralPath $resolvedFdkDll -Destination (Join-Path $publishDir ([IO.Path]::GetFileName($resolvedFdkDll))) -Force
+    Write-Host "Bundled FDK-AAC encoder: $resolvedFdkDll"
+}
+else {
+    Write-Warning "No local fdk-aac.dll / libfdk-aac-2.dll found; the package will fall back to Windows Media Foundation AAC."
 }
 
 & vpk pack `
