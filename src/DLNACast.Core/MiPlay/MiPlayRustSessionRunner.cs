@@ -36,6 +36,7 @@ public sealed class MiPlayRustSessionRunner :
     private SwitchableAudioCaptureSource? _activeCapture;
     private PcmFrameBuffer? _activePcmBuffer;
     private bool _isStreaming;
+    private volatile bool _userPaused;
 
     public MiPlayRustSessionRunner(
         IAudioSourceCatalog audioSources,
@@ -57,6 +58,7 @@ public sealed class MiPlayRustSessionRunner :
     {
         get
         {
+            if (_userPaused) return true;
             lock (_engineGate) return _activeEngine?.IsPaused ?? false;
         }
     }
@@ -76,7 +78,9 @@ public sealed class MiPlayRustSessionRunner :
         cancellationToken.ThrowIfCancellationRequested();
         lock (_engineGate)
         {
-            (_activeEngine ?? throw new InvalidOperationException("No active Rust MiPlay session.")).Pause();
+            var engine = _activeEngine ?? throw new InvalidOperationException("No active Rust MiPlay session.");
+            _userPaused = true;
+            engine.Pause();
         }
         return Task.CompletedTask;
     }
@@ -86,7 +90,9 @@ public sealed class MiPlayRustSessionRunner :
         cancellationToken.ThrowIfCancellationRequested();
         lock (_engineGate)
         {
-            (_activeEngine ?? throw new InvalidOperationException("No active Rust MiPlay session.")).Resume();
+            var engine = _activeEngine ?? throw new InvalidOperationException("No active Rust MiPlay session.");
+            _userPaused = false;
+            engine.Resume();
         }
         return Task.CompletedTask;
     }
@@ -94,6 +100,7 @@ public sealed class MiPlayRustSessionRunner :
     public Task CloseAsync(CancellationToken cancellationToken = default)
     {
         cancellationToken.ThrowIfCancellationRequested();
+        _userPaused = false;
         lock (_engineGate)
         {
             _activeEngine?.Stop();
@@ -182,6 +189,7 @@ public sealed class MiPlayRustSessionRunner :
         await using var pcmBuffer = new PcmFrameBuffer(request.ChannelRoute, PcmFrameFormat.MiPlayAac);
         await using var capture = new SwitchableAudioCaptureSource(_audioSources, request.Selection);
 
+        _userPaused = false;
         lock (_engineGate)
         {
             _activeEngine = engine;
@@ -462,15 +470,17 @@ public sealed class MiPlayRustSessionRunner :
                 }, sessionCts.Token).ConfigureAwait(false);
             }
 
+            var pausedSilenceFrame = new byte[PcmFrameFormat.MiPlayAac.BytesPerFrame];
             var lastReport = DateTime.UtcNow;
             while (!sessionCts.Token.IsCancellationRequested)
             {
                 var frame = await pcmBuffer.ReadFrameWithTimingOrSilenceAsync(sessionCts.Token).ConfigureAwait(false);
+                var payloadBytes = (_userPaused || engine.IsPaused) ? pausedSilenceFrame : frame.Bytes;
                 if (isLpcm)
                 {
                     var lpcmPtsUs = lpcmSampleIndex * 1_000_000UL / (ulong)Math.Max(1, sampleRate);
-                    lpcmSampleIndex += (ulong)(frame.Bytes.Length / 4);
-                    engine.PushPcm16(frame.Bytes, sampleRate, lpcmPtsUs);
+                    lpcmSampleIndex += (ulong)(payloadBytes.Length / 4);
+                    engine.PushPcm16(payloadBytes, sampleRate, lpcmPtsUs);
                 }
                 else
                 {
@@ -478,7 +488,7 @@ public sealed class MiPlayRustSessionRunner :
                     {
                         await aacReaderTask.ConfigureAwait(false);
                     }
-                    await aacEncoder!.WritePcmAsync(frame.Bytes, sessionCts.Token).ConfigureAwait(false);
+                    await aacEncoder!.WritePcmAsync(payloadBytes, sessionCts.Token).ConfigureAwait(false);
                 }
 
                 var now = DateTime.UtcNow;

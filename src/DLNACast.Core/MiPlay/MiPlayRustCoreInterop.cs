@@ -1340,14 +1340,26 @@ public sealed class MiPlayRustStreamEngine : IDisposable
     {
         ThrowIfDisposed();
         var rc = MiPlayRustCore.miplay_engine_pause(_handle);
-        if (rc != 0) throw new InvalidOperationException($"Rust miplay_engine_pause failed with code {rc}.");
+        if (rc != 0)
+        {
+            var detail = GetLastError();
+            throw new InvalidOperationException(string.IsNullOrEmpty(detail)
+                ? $"Rust miplay_engine_pause failed with code {rc}."
+                : $"Rust miplay_engine_pause failed with code {rc}: {detail}");
+        }
     }
 
     public void Resume()
     {
         ThrowIfDisposed();
         var rc = MiPlayRustCore.miplay_engine_resume(_handle);
-        if (rc != 0) throw new InvalidOperationException($"Rust miplay_engine_resume failed with code {rc}.");
+        if (rc != 0)
+        {
+            var detail = GetLastError();
+            throw new InvalidOperationException(string.IsNullOrEmpty(detail)
+                ? $"Rust miplay_engine_resume failed with code {rc}."
+                : $"Rust miplay_engine_resume failed with code {rc}: {detail}");
+        }
     }
 
     public void SetVolume(int volume)
@@ -1355,7 +1367,13 @@ public sealed class MiPlayRustStreamEngine : IDisposable
         if (volume is < 0 or > 100) throw new ArgumentOutOfRangeException(nameof(volume));
         ThrowIfDisposed();
         var rc = MiPlayRustCore.miplay_engine_set_volume(_handle, (uint)volume);
-        if (rc != 0) throw new InvalidOperationException($"Rust miplay_engine_set_volume failed with code {rc}.");
+        if (rc != 0)
+        {
+            var detail = GetLastError();
+            throw new InvalidOperationException(string.IsNullOrEmpty(detail)
+                ? $"Rust miplay_engine_set_volume failed with code {rc}."
+                : $"Rust miplay_engine_set_volume failed with code {rc}: {detail}");
+        }
     }
 
     public void SetMediaInfo(string sourceName, int volume = 24)
