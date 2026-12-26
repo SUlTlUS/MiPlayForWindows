@@ -33,7 +33,8 @@ https://github.com/mstorsjo/fdk-aac
 Important notice: The FDK AAC software license does NOT grant any patent
 licenses for AAC / AAC-ELD technologies. Distribution in this project is free
 of charge; recipients should review applicable patent requirements in their
-jurisdiction for commercial redistribution.
+jurisdiction for commercial redistribution. See LICENSE-FDK-AAC-EXCEPTION for
+the GPLv3 Section 7 linking exception governing combination with this program.
 
 Velopack
 Copyright (c) Velopack contributors.

@@ -145,3 +145,5 @@ GitHub Actions 工作流（`Release Velopack`）会在推送 / PR 到 `main` 时
 ## 许可证
 
 本项目基于 [GNU General Public License v3.0 (GPL-3.0)](LICENSE) 开源发布。
+
+附带 [GPLv3 第 7 条链接例外条款（LICENSE-FDK-AAC-EXCEPTION）](LICENSE-FDK-AAC-EXCEPTION)：允许本程序与遵循 Fraunhofer FDK AAC 许可证的 `fdk-aac.dll` / `libfdk-aac-2.dll` 动态库链接与组合分发。

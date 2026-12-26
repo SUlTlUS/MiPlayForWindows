@@ -1,0 +1,20 @@
+Additional Permission under GNU GPL version 3 section 7 (FDK AAC Exception)
+=============================================================================
+
+As a special exception under section 7 of the GNU General Public License
+version 3 (the "GPLv3"), the copyright holders of MiPlayForWindows grant you
+permission to dynamically load, link, combine, and distribute MiPlayForWindows
+with the Fraunhofer FDK AAC Codec Library (including `fdk-aac.dll`,
+`libfdk-aac-2.dll`, or `libfdk-aac.dll`), or with modified versions of that
+library, distributed under the Software License for The Fraunhofer FDK AAC
+Codec Library for Android (the "FDK AAC License").
+
+You must obey the GNU General Public License version 3 in all respects for all
+of the code used other than the Fraunhofer FDK AAC Codec Library itself.
+
+This additional permission does NOT modify the terms of the FDK AAC License,
+nor does it grant any patent licenses for AAC or AAC-ELD technologies.
+
+If you modify MiPlayForWindows, you may extend this exception to your version
+of the program, but you are not obligated to do so. If you do not wish to do
+so, delete this exception statement from your version.
