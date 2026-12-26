@@ -32,7 +32,6 @@
 | `docs/` | 文档索引；历史逆向与抓包分析归档在 `docs/research/` |
 | `packaging/` | MSIX 清单与第三方声明 |
 | `drivers/` | 可选测试签名虚拟音频驱动 |
-| `android/` | 伴随 Android 工程 |
 
 ## 环境与克隆
 
