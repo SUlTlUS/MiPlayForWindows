@@ -482,7 +482,9 @@ public sealed class MiPlayRustSessionRunner :
                 }
                 else
                 {
-                    var frame = await pcmBuffer.ReadFrameWithTimingOrSilenceAsync(sessionCts.Token).ConfigureAwait(false);
+                    var frame = await pcmBuffer
+                        .ReadNextFrameOrSilenceOnStallAsync(stallTimeoutMilliseconds: 50, sessionCts.Token)
+                        .ConfigureAwait(false);
                     if (isLpcm)
                     {
                         var lpcmPtsUs = lpcmSampleIndex * 1_000_000UL / (ulong)Math.Max(1, sampleRate);
@@ -504,17 +506,16 @@ public sealed class MiPlayRustSessionRunner :
                 {
                     lastReport = now;
                     var st = engine.GetStats();
-                    if (st.VideoLatencyReports > 0 && st.RecommendedBufferMs > 0)
+                    var targetBufferMs = (st.VideoLatencyReports > 0 && st.RecommendedBufferMs > 0)
+                        ? Math.Clamp((int)st.RecommendedBufferMs, 20, 45)
+                        : 45;
+                    if (pcmBuffer.BufferedMilliseconds > targetBufferMs + 20)
                     {
-                        var recMs = (int)st.RecommendedBufferMs;
-                        if (pcmBuffer.BufferedMilliseconds > recMs + 25)
-                        {
-                            var keepFrames = Math.Clamp(
-                                (int)Math.Ceiling(recMs / PcmFrameFormat.MiPlayAac.FrameDurationMilliseconds),
-                                1,
-                                4);
-                            pcmBuffer.TrimToLatest(keepFrames);
-                        }
+                        var keepFrames = Math.Clamp(
+                            (int)Math.Ceiling(targetBufferMs / PcmFrameFormat.MiPlayAac.FrameDurationMilliseconds),
+                            1,
+                            2);
+                        pcmBuffer.TrimToLatest(keepFrames);
                     }
                     report(new MiPlayCastDiagnostics(
                         MiPlayCastState.Streaming,

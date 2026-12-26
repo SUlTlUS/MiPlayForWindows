@@ -431,6 +431,97 @@ public sealed class PcmFrameBuffer : IAsyncDisposable
         }
     }
 
+    /// <summary>
+    /// Single-clock event-driven read: follows the capture producer directly with
+    /// zero independent pacing timer. Returns immediately when a frame is queued,
+    /// waits asynchronously for the next captured frame when empty, and only emits
+    /// silence (counting an underrun) when the producer stalls past
+    /// <paramref name="stallTimeoutMilliseconds"/>.
+    /// </summary>
+    public async ValueTask<PcmFrameRead> ReadNextFrameOrSilenceOnStallAsync(
+        int stallTimeoutMilliseconds,
+        CancellationToken cancellationToken)
+    {
+        var timeout = TimeSpan.FromMilliseconds(Math.Max(1, stallTimeoutMilliseconds));
+        await _readClockGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            while (true)
+            {
+                Task available;
+                lock (_queueGate)
+                {
+                    if (TryDequeueOrProbeLocked(out var ready))
+                    {
+                        return ready;
+                    }
+                    if (_completed)
+                    {
+                        cancellationToken.ThrowIfCancellationRequested();
+                        return CreateLiveFrame(_silenceFrame, isBufferUnderrunSilence: true);
+                    }
+                    if (_frameAvailable.Task.IsCompleted)
+                    {
+                        _frameAvailable = new(TaskCreationOptions.RunContinuationsAsynchronously);
+                    }
+                    available = _frameAvailable.Task;
+                }
+
+                try
+                {
+                    await available.WaitAsync(timeout, cancellationToken).ConfigureAwait(false);
+                }
+                catch (TimeoutException)
+                {
+                    lock (_queueGate)
+                    {
+                        if (TryDequeueOrProbeLocked(out var readyAfterTimeout))
+                        {
+                            return readyAfterTimeout;
+                        }
+                    }
+
+                    Interlocked.Increment(ref _underruns);
+                    return CreateLiveFrame(_silenceFrame, isBufferUnderrunSilence: true);
+                }
+            }
+        }
+        finally
+        {
+            _readClockGate.Release();
+        }
+    }
+
+    private bool TryDequeueOrProbeLocked(out PcmFrameRead frame)
+    {
+        var capturedFrame = _queue.Count > 0
+            ? _queue.Dequeue()
+            : (PcmFrameRead?)null;
+        if (_latencyProbe is { } probe)
+        {
+            var frameIndex = probe.FrameIndex++;
+            if (frameIndex == AcousticLatencyProbeSignal.ProbeStartFrame)
+            {
+                probe.Playback.MarkStarted(Stopwatch.GetTimestamp());
+            }
+            var probeFrame = probe.Frames[frameIndex];
+            if (probe.FrameIndex == probe.Frames.Count)
+            {
+                _latencyProbe = null;
+            }
+            frame = CreateLiveFrame(probeFrame);
+            return true;
+        }
+        if (capturedFrame is PcmFrameRead captured)
+        {
+            _writableSlots?.Release();
+            frame = captured;
+            return true;
+        }
+        frame = default;
+        return false;
+    }
+
     private PcmFrameRead CreateLiveFrame(
         byte[] bytes,
         bool isBufferUnderrunSilence = false) => new(
