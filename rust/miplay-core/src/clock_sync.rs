@@ -175,3 +175,153 @@ impl ClockSync {
         self.accepted_count = 0;
     }
 }
+
+// --- Official 40-byte little-endian WFD UDP timer packet codec ---
+
+pub const WFD_TIMER_PACKET_LEN: usize = 40;
+pub const PROGRAM_CLOCK_RATE: u64 = 90_000;
+pub const MICROSECONDS_PER_SECOND: u64 = 1_000_000;
+pub const PROGRAM_CLOCK_MODULUS: u64 = 1u64 << 33;
+pub const PROGRAM_CLOCK_MODULUS_27MHZ: u128 = (1u128 << 33) * 300;
+
+#[repr(u32)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TimerResponseLayout {
+    /// ARM64 `TimerService::Sync`: send timestamp at +16, receive timestamp at +24.
+    Tablet = 0,
+    /// Legacy layout: receive timestamp at +16, send timestamp at +24.
+    Legacy = 1,
+}
+
+impl TimerResponseLayout {
+    pub fn from_u32(value: u32) -> Self {
+        match value {
+            1 => Self::Legacy,
+            _ => Self::Tablet,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WfdTimerPacket {
+    pub remote_ts0: u64,
+    pub remote_ts1: u64,
+    pub source_slot0: u64,
+    pub source_slot1: u64,
+    pub sequence: u32,
+    pub reserved: u32,
+}
+
+impl WfdTimerPacket {
+    pub fn decode(packet: &[u8]) -> Result<Self, &'static str> {
+        if packet.len() != WFD_TIMER_PACKET_LEN {
+            return Err("WFD timer packet must be exactly 40 bytes");
+        }
+        Ok(Self {
+            remote_ts0: u64::from_le_bytes(packet[0..8].try_into().unwrap()),
+            remote_ts1: u64::from_le_bytes(packet[8..16].try_into().unwrap()),
+            source_slot0: u64::from_le_bytes(packet[16..24].try_into().unwrap()),
+            source_slot1: u64::from_le_bytes(packet[24..32].try_into().unwrap()),
+            sequence: u32::from_le_bytes(packet[32..36].try_into().unwrap()),
+            reserved: u32::from_le_bytes(packet[36..40].try_into().unwrap()),
+        })
+    }
+
+    pub fn encode(&self) -> [u8; WFD_TIMER_PACKET_LEN] {
+        let mut out = [0u8; WFD_TIMER_PACKET_LEN];
+        out[0..8].copy_from_slice(&self.remote_ts0.to_le_bytes());
+        out[8..16].copy_from_slice(&self.remote_ts1.to_le_bytes());
+        out[16..24].copy_from_slice(&self.source_slot0.to_le_bytes());
+        out[24..32].copy_from_slice(&self.source_slot1.to_le_bytes());
+        out[32..36].copy_from_slice(&self.sequence.to_le_bytes());
+        out[36..40].copy_from_slice(&self.reserved.to_le_bytes());
+        out
+    }
+
+    /// Mirrors ARM64 `TimerService::Sync`: copies up to 40 bytes into a zeroed buffer,
+    /// writes `source_send_us` at +16 and `source_recv_us` at +24 (little-endian).
+    pub fn create_tablet_response(
+        request: &[u8],
+        source_recv_us: u64,
+        source_send_us: u64,
+    ) -> Result<[u8; WFD_TIMER_PACKET_LEN], &'static str> {
+        if request.is_empty() {
+            return Err("WFD timer request must contain at least one byte");
+        }
+        let mut resp = [0u8; WFD_TIMER_PACKET_LEN];
+        let copy_len = request.len().min(WFD_TIMER_PACKET_LEN);
+        resp[..copy_len].copy_from_slice(&request[..copy_len]);
+        resp[16..24].copy_from_slice(&source_send_us.to_le_bytes());
+        resp[24..32].copy_from_slice(&source_recv_us.to_le_bytes());
+        Ok(resp)
+    }
+
+    /// Legacy 40-byte response: requires exact 40-byte request, writes
+    /// `source_recv_us` at +16 and `source_send_us` at +24 (little-endian).
+    pub fn create_legacy_response(
+        request: &[u8],
+        source_recv_us: u64,
+        source_send_us: u64,
+    ) -> Result<[u8; WFD_TIMER_PACKET_LEN], &'static str> {
+        if request.len() != WFD_TIMER_PACKET_LEN {
+            return Err("legacy WFD timer request must be exactly 40 bytes");
+        }
+        let mut resp = [0u8; WFD_TIMER_PACKET_LEN];
+        resp.copy_from_slice(request);
+        resp[16..24].copy_from_slice(&source_recv_us.to_le_bytes());
+        resp[24..32].copy_from_slice(&source_send_us.to_le_bytes());
+        Ok(resp)
+    }
+
+    pub fn create_response(
+        request: &[u8],
+        source_recv_us: u64,
+        source_send_us: u64,
+        layout: TimerResponseLayout,
+    ) -> Result<[u8; WFD_TIMER_PACKET_LEN], &'static str> {
+        match layout {
+            TimerResponseLayout::Tablet => Self::create_tablet_response(request, source_recv_us, source_send_us),
+            TimerResponseLayout::Legacy => Self::create_legacy_response(request, source_recv_us, source_send_us),
+        }
+    }
+}
+
+/// Official media-clock conversions matching `MultiMirrorDisplay::updateTimeOffset`
+/// and `TSPacketizer::packetize` (90 kHz base + 27 MHz extension).
+pub struct WfdMediaClock;
+
+impl WfdMediaClock {
+    pub fn create_tablet_time_offset_us(
+        server_now_us: u64,
+        first_audio_pts_us: u64,
+        playback_delay_us: u64,
+    ) -> Option<u64> {
+        server_now_us.checked_sub(first_audio_pts_us)?.checked_add(playback_delay_us)
+    }
+
+    pub fn create_initial_pcr_90khz(
+        time_offset_us: u64,
+        playback_delay_us: u64,
+    ) -> Option<u64> {
+        let origin_us = time_offset_us.checked_sub(playback_delay_us)?;
+        let whole_s = origin_us / MICROSECONDS_PER_SECOND;
+        let rem_us = origin_us % MICROSECONDS_PER_SECOND;
+        let unwrapped = whole_s
+            .checked_mul(PROGRAM_CLOCK_RATE)?
+            .checked_add((rem_us.checked_mul(PROGRAM_CLOCK_RATE)?) / MICROSECONDS_PER_SECOND)?;
+        Some(unwrapped % PROGRAM_CLOCK_MODULUS)
+    }
+
+    pub fn create_pcr_27mhz(
+        monotonic_us: u64,
+        playback_delay_us: u64,
+    ) -> Option<(u64, u16)> {
+        let origin_us = monotonic_us.checked_sub(playback_delay_us)?;
+        Some(Self::create_tablet_pcr_27mhz(origin_us))
+    }
+
+    pub fn create_tablet_pcr_27mhz(native_now_us: u64) -> (u64, u16) {
+        let ticks = ((native_now_us as u128) * 27) % PROGRAM_CLOCK_MODULUS_27MHZ;
+        ((ticks / 300) as u64, (ticks % 300) as u16)
+    }
+}

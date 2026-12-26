@@ -149,7 +149,7 @@ public sealed class MiPlayRustSessionRunner :
         return await probe.StartedAt.WaitAsync(cancellationToken).ConfigureAwait(false);
     }
 
-    public async Task RunAsync(
+    public Task RunAsync(
         MiPlaySystemAudioRequest request,
         Action receiverReady,
         Action<MiPlayCastDiagnostics> report,
@@ -159,6 +159,19 @@ public sealed class MiPlayRustSessionRunner :
         ArgumentNullException.ThrowIfNull(receiverReady);
         ArgumentNullException.ThrowIfNull(report);
 
+        // Always execute Media Foundation COM encoding and blocking socket setup on an MTA
+        // ThreadPool thread rather than the caller's WinUI STA thread.
+        return Task.Run(
+            () => RunCoreAsync(request, receiverReady, report, cancellationToken),
+            cancellationToken);
+    }
+
+    private async Task RunCoreAsync(
+        MiPlaySystemAudioRequest request,
+        Action receiverReady,
+        Action<MiPlayCastDiagnostics> report,
+        CancellationToken cancellationToken)
+    {
         var bindAddress = _bindAddressOverride ?? ResolveLocalIpv4For(request.Renderer.Address);
         var delayUs = (ulong)Math.Max(0, request.PlaybackDelayMicroseconds);
         using var engine = new MiPlayRustStreamEngine(bindAddress, _advertiseV2, _preference, delayUs);
@@ -176,9 +189,20 @@ public sealed class MiPlayRustSessionRunner :
         IMiPlayAacEncoder? aacEncoder = null;
         Task? aacReaderTask = null;
         var preWarmQueue = new ConcurrentQueue<byte[]>();
+        var aacSendGate = new Lock();
         var aacPumpActive = 0; // 0 = pre-warming into queue, 1 = streaming directly to engine
         ulong aacFrameIndex = 0;
         using var sessionCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+
+        void PushAacOrdered(byte[] au)
+        {
+            lock (aacSendGate)
+            {
+                var ptsUs = aacFrameIndex * 1_024_000UL / (ulong)MiPlayProtocolConstants.SampleRate;
+                aacFrameIndex++;
+                engine.PushAdts(au, ptsUs);
+            }
+        }
 
         try
         {
@@ -187,12 +211,10 @@ public sealed class MiPlayRustSessionRunner :
                 SystemLanguage.Select("正在启动 Rust MiPlay 内核…", "Starting Rust MiPlay core…")));
 
             engine.Start();
-            await capture.StartAsync(pcmBuffer, sessionCts.Token).ConfigureAwait(false);
-            await pcmBuffer.PrepareForPlaybackAsync(targetMilliseconds: 20, cancellationToken: sessionCts.Token)
-                .ConfigureAwait(false);
 
-            // Pre-warm AAC encoder BEFORE Open/TIME_OFFSET when AAC is possible so
-            // legacy LX06 speakers receive their initial media burst immediately (< 25 ms).
+            // Pre-warm AAC encoder BEFORE Open/TIME_OFFSET using silence so legacy LX06
+            // speakers receive their initial media burst immediately (< 25 ms) without
+            // filling/overrunning live pcmBuffer during the RTSP handshake.
             var shouldPreWarmAac = !_advertiseV2 || _preference != MiPlayAudioCodecPreference.LpcmPreferred;
             if (shouldPreWarmAac)
             {
@@ -212,20 +234,20 @@ public sealed class MiPlayRustSessionRunner :
                             }
                             else
                             {
-                                var ptsUs = aacFrameIndex * 1_024_000UL / (ulong)MiPlayProtocolConstants.SampleRate;
-                                aacFrameIndex++;
-                                engine.PushAdts(au, ptsUs);
+                                PushAacOrdered(au);
                             }
                         }
                     }, sessionCts.Token);
 
-                    // Single-reader loop on pcmBuffer during pre-warm (max 800 ms guard).
+                    var silenceFrame = new byte[PcmFrameFormat.MiPlayAac.BytesPerFrame];
                     var warmDeadline = DateTime.UtcNow.AddMilliseconds(800);
                     while (preWarmQueue.Count < AacPreWarmFrameCount && DateTime.UtcNow < warmDeadline)
                     {
-                        var warmFrame = await pcmBuffer.ReadFrameWithTimingOrSilenceAsync(sessionCts.Token)
-                            .ConfigureAwait(false);
-                        await aacEncoder.WritePcmAsync(warmFrame.Bytes, sessionCts.Token).ConfigureAwait(false);
+                        await aacEncoder.WritePcmAsync(silenceFrame, sessionCts.Token).ConfigureAwait(false);
+                        if (preWarmQueue.Count < AacPreWarmFrameCount)
+                        {
+                            await Task.Delay(5, sessionCts.Token).ConfigureAwait(false);
+                        }
                     }
                 }
                 catch when (_advertiseV2)
@@ -253,7 +275,10 @@ public sealed class MiPlayRustSessionRunner :
                 if (st.State == (uint)MiPlayRustEngineState.Streaming) break;
                 if (st.State is (uint)MiPlayRustEngineState.Error or (uint)MiPlayRustEngineState.Stopped)
                 {
-                    throw new InvalidOperationException("Rust MiPlay engine failed during RTSP handshake.");
+                    var detail = engine.GetLastError();
+                    throw new InvalidOperationException(string.IsNullOrEmpty(detail)
+                        ? "Rust MiPlay engine failed during RTSP handshake."
+                        : $"Rust MiPlay engine failed during RTSP handshake: {detail}");
                 }
                 await Task.Delay(10, sessionCts.Token).ConfigureAwait(false);
             }
@@ -288,44 +313,59 @@ public sealed class MiPlayRustSessionRunner :
                         {
                             var au = await enc.ReadAccessUnitAsync(sessionCts.Token).ConfigureAwait(false);
                             if (au is null) break;
-                            var ptsUs = aacFrameIndex * 1_024_000UL / (ulong)MiPlayProtocolConstants.SampleRate;
-                            aacFrameIndex++;
-                            engine.PushAdts(au, ptsUs);
+                            PushAacOrdered(au);
                         }
                     }, sessionCts.Token);
                 }
                 else
                 {
-                    // Flush pre-warmed AAC frames immediately after TIME_OFFSET=0.
-                    while (preWarmQueue.TryDequeue(out var warmed))
+                    // Flush pre-warmed AAC frames immediately after TIME_OFFSET=0 under aacSendGate
+                    // so live encoder output can never overtake queued frames.
+                    lock (aacSendGate)
                     {
-                        var ptsUs = aacFrameIndex * 1_024_000UL / (ulong)MiPlayProtocolConstants.SampleRate;
-                        aacFrameIndex++;
-                        engine.PushAdts(warmed, ptsUs);
-                    }
-                    Volatile.Write(ref aacPumpActive, 1);
-                    while (preWarmQueue.TryDequeue(out var lateWarmed))
-                    {
-                        var ptsUs = aacFrameIndex * 1_024_000UL / (ulong)MiPlayProtocolConstants.SampleRate;
-                        aacFrameIndex++;
-                        engine.PushAdts(lateWarmed, ptsUs);
+                        while (preWarmQueue.TryDequeue(out var warmed))
+                        {
+                            var ptsUs = aacFrameIndex * 1_024_000UL / (ulong)MiPlayProtocolConstants.SampleRate;
+                            aacFrameIndex++;
+                            engine.PushAdts(warmed, ptsUs);
+                        }
+                        Volatile.Write(ref aacPumpActive, 1);
+                        while (preWarmQueue.TryDequeue(out var lateWarmed))
+                        {
+                            var ptsUs = aacFrameIndex * 1_024_000UL / (ulong)MiPlayProtocolConstants.SampleRate;
+                            aacFrameIndex++;
+                            engine.PushAdts(lateWarmed, ptsUs);
+                        }
                     }
                 }
             }
 
+            // Start live capture only once RTSP is Streaming so pcmBuffer never overflows
+            // while waiting for the speaker handshake (eliminates startup overruns).
+            await capture.StartAsync(pcmBuffer, sessionCts.Token).ConfigureAwait(false);
+            await pcmBuffer.PrepareForPlaybackAsync(targetMilliseconds: 20, cancellationToken: sessionCts.Token)
+                .ConfigureAwait(false);
+
             lock (_engineGate) _isStreaming = true;
             receiverReady();
 
+            ulong lpcmSampleIndex = 0;
             var lastReport = DateTime.UtcNow;
             while (!sessionCts.Token.IsCancellationRequested)
             {
                 var frame = await pcmBuffer.ReadFrameWithTimingOrSilenceAsync(sessionCts.Token).ConfigureAwait(false);
                 if (isLpcm)
                 {
-                    engine.PushPcm16(frame.Bytes, sampleRate, frame.PresentationTimeMicroseconds);
+                    var lpcmPtsUs = lpcmSampleIndex * 1_000_000UL / (ulong)Math.Max(1, sampleRate);
+                    lpcmSampleIndex += (ulong)(frame.Bytes.Length / 4);
+                    engine.PushPcm16(frame.Bytes, sampleRate, lpcmPtsUs);
                 }
                 else
                 {
+                    if (aacReaderTask is { IsFaulted: true })
+                    {
+                        await aacReaderTask.ConfigureAwait(false);
+                    }
                     await aacEncoder!.WritePcmAsync(frame.Bytes, sessionCts.Token).ConfigureAwait(false);
                 }
 

@@ -30,11 +30,14 @@ public static class CastEngineFactory
             () => new CastCoordinator(
                 audioCatalog,
                 new RendererController(),
-                new LiveStreamServer(),
+                enableRust && MiPlayRustCore.IsAvailable ? new RustLiveStreamServer() : new LiveStreamServer(),
                 localOutputs),
             () => new MiPlaySystemAudioTransmitter(
                 enableRust && MiPlayRustCore.IsAvailable
-                    ? new MiPlayRustSessionRunner(audioCatalog)
+                    ? new MiPlayRustSessionRunner(
+                        audioCatalog,
+                        advertiseV2: false,
+                        preference: MiPlayAudioCodecPreference.AacOnly)
                     : new MiPlayLegacySystemAudioSessionRunner(audioCatalog)),
             localOutputs,
             controller,

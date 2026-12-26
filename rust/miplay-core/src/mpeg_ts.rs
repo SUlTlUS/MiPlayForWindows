@@ -1,4 +1,7 @@
-//! MPEG-TS audio muxer (AAC-LC & HyperOS 2.0 LPCM) and RTP/TCP interleaved packetizer.
+//! MPEG-TS audio muxer (AAC-LC, HyperOS 2.0 LPCM, AAC-ELD, FLAC, LHDC)
+//! and RTP/TCP interleaved packetizer.
+
+use crate::audio_formats::AudioEncodeType;
 
 pub const TS_PACKET_LENGTH: usize = 188;
 pub const TS_PACKETS_PER_RTP: usize = 7;
@@ -19,6 +22,127 @@ pub const AUDIO_STREAM_ID: u8 = 0xC0;
 pub const PRIVATE_STREAM_1_ID: u8 = 0xBD;
 
 pub const RTP_PAYLOAD_TYPE_MP2T: u8 = 33;
+pub const DEFAULT_SSRC: u32 = 0xDEAD_BEEF;
+pub const FIRST_PERIODIC_TABLE_AU: u64 = 13;
+pub const PERIODIC_TABLE_AU_INTERVAL: u64 = 5;
+pub const ADTS_HEADER_LEN: usize = 7;
+
+/// Canonical 48 kHz stereo MPEG-2 AAC-LC silent access unit from the rooted capture.
+pub const AAC_SILENCE_48K_STEREO: [u8; 13] = [
+    0xFF, 0xF9, 0x4C, 0x80, 0x01, 0xBF, 0xFC, 0x21, 0x10, 0x04, 0x60, 0x8C, 0x1C,
+];
+
+#[inline]
+pub fn should_include_program_tables(au_index: u64) -> bool {
+    au_index == 0
+        || (au_index >= FIRST_PERIODIC_TABLE_AU
+            && (au_index - FIRST_PERIODIC_TABLE_AU) % PERIODIC_TABLE_AU_INTERVAL == 0)
+}
+
+pub fn write_adts_header(
+    dst: &mut [u8],
+    complete_frame_len: usize,
+    sample_rate: u32,
+) -> Result<(), &'static str> {
+    if dst.len() < ADTS_HEADER_LEN {
+        return Err("ADTS destination buffer too short");
+    }
+    if !(ADTS_HEADER_LEN..=0x1FFF).contains(&complete_frame_len) {
+        return Err("ADTS frame length out of 13-bit range");
+    }
+    let freq_idx: u8 = match sample_rate {
+        96_000 => 0,
+        48_000 => 3,
+        44_100 => 4,
+        32_000 => 5,
+        24_000 => 6,
+        22_050 => 7,
+        16_000 => 8,
+        11_025 => 10,
+        8_000 => 11,
+        _ => return Err("unsupported ADTS sample rate"),
+    };
+    dst[0] = 0xFF;
+    dst[1] = 0xF9;
+    dst[2] = 0x40 | (freq_idx << 2);
+    dst[3] = 0x80 | ((complete_frame_len >> 11) as u8);
+    dst[4] = ((complete_frame_len & 0x7FF) >> 3) as u8;
+    dst[5] = (((complete_frame_len & 0x07) << 5) as u8) | 0x1F;
+    dst[6] = 0xFC;
+    Ok(())
+}
+
+/// Normalizes a complete AAC-LC stereo ADTS frame (48 kHz or 44.1 kHz, MPEG-2/4, with or
+/// without CRC) to the canonical 7-byte MPEG-2 `0xFF 0xF9` ADTS header shape.
+pub fn normalize_adts_frame(adts: &[u8]) -> Result<Vec<u8>, &'static str> {
+    if adts.len() < ADTS_HEADER_LEN || adts[0] != 0xFF || (adts[1] & 0xF6) != 0xF0 {
+        return Err("invalid ADTS sync header");
+    }
+    let header_len = if (adts[1] & 1) != 0 { 7 } else { 9 };
+    let frame_len =
+        (((adts[3] & 0x03) as usize) << 11) | ((adts[4] as usize) << 3) | ((adts[5] >> 5) as usize);
+    let profile = adts[2] >> 6;
+    let freq_idx = (adts[2] >> 2) & 0x0F;
+    let channels = ((adts[2] & 0x01) << 2) | (adts[3] >> 6);
+    let sample_rate = match freq_idx {
+        3 => 48_000,
+        4 => 44_100,
+        _ => return Err("ADTS sample rate must be 48000 or 44100 Hz"),
+    };
+    if frame_len != adts.len() || adts.len() < header_len || profile != 1 || channels != 2 {
+        return Err("ADTS frame must be a complete AAC-LC stereo access unit");
+    }
+    let payload = &adts[header_len..];
+    let total_len = ADTS_HEADER_LEN + payload.len();
+    let mut out = vec![0u8; total_len];
+    write_adts_header(&mut out, total_len, sample_rate)?;
+    out[ADTS_HEADER_LEN..].copy_from_slice(payload);
+    Ok(out)
+}
+
+/// Incremental ADTS byte-stream parser producing normalized MPEG-2 AAC-LC frames.
+#[derive(Default)]
+pub struct AdtsStreamParser {
+    pending: Vec<u8>,
+}
+
+impl AdtsStreamParser {
+    pub fn new() -> Self {
+        Self { pending: Vec::with_capacity(8 * 1024) }
+    }
+
+    pub fn pending_len(&self) -> usize {
+        self.pending.len()
+    }
+
+    pub fn push(&mut self, bytes: &[u8]) -> Result<Vec<Vec<u8>>, &'static str> {
+        self.pending.extend_from_slice(bytes);
+        let mut units = Vec::new();
+        let mut offset = 0usize;
+        while self.pending.len() - offset >= ADTS_HEADER_LEN {
+            let frame = &self.pending[offset..];
+            if frame[0] != 0xFF || (frame[1] & 0xF6) != 0xF0 {
+                return Err("ADTS stream lost synchronization");
+            }
+            let header_len = if (frame[1] & 1) != 0 { 7 } else { 9 };
+            let frame_len = (((frame[3] & 0x03) as usize) << 11)
+                | ((frame[4] as usize) << 3)
+                | ((frame[5] >> 5) as usize);
+            if frame_len < header_len || frame_len > 0x1FFF {
+                return Err("ADTS frame length outside 13-bit boundary");
+            }
+            if frame.len() < frame_len {
+                break;
+            }
+            units.push(normalize_adts_frame(&frame[..frame_len])?);
+            offset += frame_len;
+        }
+        if offset > 0 {
+            self.pending.drain(..offset);
+        }
+        Ok(units)
+    }
+}
 
 pub struct MpegTsAudioMuxer {
     pat_cc: u8,
@@ -34,7 +158,15 @@ impl Default for MpegTsAudioMuxer {
 
 impl MpegTsAudioMuxer {
     pub fn new() -> Self {
-        Self { pat_cc: 0, pmt_cc: 0, audio_cc: 0 }
+        Self { pat_cc: 1, pmt_cc: 1, audio_cc: 0 }
+    }
+
+    pub fn new_with_continuity(pat_cc: u8, pmt_cc: u8, audio_cc: u8) -> Self {
+        Self {
+            pat_cc: pat_cc & 0x0F,
+            pmt_cc: pmt_cc & 0x0F,
+            audio_cc: audio_cc & 0x0F,
+        }
     }
 
     pub fn mux_adts_access_unit(
@@ -44,13 +176,18 @@ impl MpegTsAudioMuxer {
         pcr_90khz: Option<u64>,
         pcr_ext: u16,
     ) -> Result<Vec<u8>, &'static str> {
-        if adts.len() < 7 || adts[0] != 0xFF || (adts[1] & 0xF0) != 0xF0 {
+        if adts.len() < ADTS_HEADER_LEN || adts[0] != 0xFF || (adts[1] & 0xF0) != 0xF0 {
             return Err("invalid ADTS access unit");
         }
         if pcr_ext >= 300 {
             return Err("pcr_ext out of range");
         }
-        let pes = build_adts_pes(adts, pts_90khz)?;
+        let normalized = normalize_adts_frame(adts);
+        let au_bytes = match &normalized {
+            Ok(norm) => norm.as_slice(),
+            Err(_) => adts,
+        };
+        let pes = build_adts_pes(au_bytes, pts_90khz)?;
         let mut out = Vec::with_capacity(((pes.len() / 184) + 5) * TS_PACKET_LENGTH);
         if let Some(pcr) = pcr_90khz {
             self.write_pat(&mut out);
@@ -93,6 +230,76 @@ impl MpegTsAudioMuxer {
         Ok(out)
     }
 
+    /// Unified HyperOS 2.0 `TSPacketizer` muxing entry point supporting AAC-LC (`0x0F`),
+    /// LPCM (`0x83`), AAC-ELD (`0x8C`), FLAC (`0x91`), and LHDC (`0x93`).
+    pub fn mux_codec_access_unit(
+        &mut self,
+        encode_type: AudioEncodeType,
+        payload: &[u8],
+        sample_rate: u32,
+        pts_90khz: u64,
+        pcr_90khz: Option<u64>,
+        pcr_ext: u16,
+    ) -> Result<Vec<u8>, &'static str> {
+        match encode_type {
+            AudioEncodeType::Aac => self.mux_adts_access_unit(payload, pts_90khz, pcr_90khz, pcr_ext),
+            AudioEncodeType::Lpcm => {
+                self.mux_lpcm_access_unit(payload, sample_rate, pts_90khz, pcr_90khz, pcr_ext)
+            }
+            AudioEncodeType::AacEld => self.mux_extended_codec(
+                AAC_ELD_STREAM_TYPE,
+                AUDIO_STREAM_ID,
+                payload,
+                pts_90khz,
+                pcr_90khz,
+                pcr_ext,
+            ),
+            AudioEncodeType::Flac => self.mux_extended_codec(
+                FLAC_STREAM_TYPE,
+                PRIVATE_STREAM_1_ID,
+                payload,
+                pts_90khz,
+                pcr_90khz,
+                pcr_ext,
+            ),
+            AudioEncodeType::Lhdc => self.mux_extended_codec(
+                LHDC_STREAM_TYPE,
+                PRIVATE_STREAM_1_ID,
+                payload,
+                pts_90khz,
+                pcr_90khz,
+                pcr_ext,
+            ),
+            AudioEncodeType::Opus => Err("Opus MPEG-TS muxing is not supported"),
+        }
+    }
+
+    fn mux_extended_codec(
+        &mut self,
+        stream_type: u8,
+        stream_id: u8,
+        payload: &[u8],
+        pts_90khz: u64,
+        pcr_90khz: Option<u64>,
+        pcr_ext: u16,
+    ) -> Result<Vec<u8>, &'static str> {
+        if payload.is_empty() {
+            return Err("codec access unit must not be empty");
+        }
+        if pcr_ext >= 300 {
+            return Err("pcr_ext out of range");
+        }
+        let pes = build_generic_pes(stream_id, payload, pts_90khz)?;
+        let mut out = Vec::with_capacity(((pes.len() / 184) + 5) * TS_PACKET_LENGTH);
+        if let Some(pcr) = pcr_90khz {
+            self.write_pat(&mut out);
+            self.write_simple_pmt(&mut out, stream_type);
+            write_pcr(&mut out, pcr, pcr_ext);
+        }
+        self.packetize_pes(&pes, &mut out);
+        Ok(out)
+    }
+
     fn write_pat(&mut self, out: &mut Vec<u8>) {
         let mut section = [0u8; 16];
         section[0] = 0x00;
@@ -111,6 +318,10 @@ impl MpegTsAudioMuxer {
     }
 
     fn write_aac_pmt(&mut self, out: &mut Vec<u8>) {
+        self.write_simple_pmt(out, AAC_STREAM_TYPE);
+    }
+
+    fn write_simple_pmt(&mut self, out: &mut Vec<u8>, stream_type: u8) {
         let mut section = [0u8; 21];
         section[0] = 0x02;
         section[1] = 0xB0;
@@ -123,7 +334,7 @@ impl MpegTsAudioMuxer {
         section[9] = (PCR_PID & 0xFF) as u8;
         section[10] = 0xF0;
         section[11] = 0;
-        section[12] = AAC_STREAM_TYPE;
+        section[12] = stream_type;
         section[13] = 0xE0 | ((AUDIO_PID >> 8) as u8);
         section[14] = (AUDIO_PID & 0xFF) as u8;
         section[15] = 0xF0;
@@ -199,10 +410,13 @@ impl RtpTcpPacketizer {
 
     /// Splits a complete MPEG-TS buffer into RTSP interleaved `$` frames
     /// (channel 0), each carrying 1..=7 TS packets inside one RTP packet.
+    /// The RTP marker bit (`0x80`) is set on the final fragment only.
     pub fn packetize_interleaved(&mut self, ts: &[u8], rtp_timestamp_90khz: u32) -> Vec<Vec<u8>> {
         let mut frames = Vec::new();
         let max_payload = TS_PACKETS_PER_RTP * TS_PACKET_LENGTH;
-        for chunk in ts.chunks(max_payload) {
+        let chunk_count = ts.chunks(max_payload).len();
+        for (idx, chunk) in ts.chunks(max_payload).enumerate() {
+            let is_last = idx + 1 == chunk_count;
             let rtp_len = 12 + chunk.len();
             let mut frame = Vec::with_capacity(4 + rtp_len);
             frame.push(0x24); // '$'
@@ -210,7 +424,7 @@ impl RtpTcpPacketizer {
             frame.extend_from_slice(&(rtp_len as u16).to_be_bytes());
             // RTP header
             frame.push(0x80); // V=2
-            frame.push(RTP_PAYLOAD_TYPE_MP2T);
+            frame.push((if is_last { 0x80 } else { 0 }) | RTP_PAYLOAD_TYPE_MP2T);
             frame.extend_from_slice(&self.sequence.to_be_bytes());
             frame.extend_from_slice(&rtp_timestamp_90khz.to_be_bytes());
             frame.extend_from_slice(&self.ssrc.to_be_bytes());
@@ -247,19 +461,23 @@ fn write_pcr(out: &mut Vec<u8>, pcr_90khz: u64, ext: u16) {
 }
 
 fn build_adts_pes(adts: &[u8], pts_90khz: u64) -> Result<Vec<u8>, &'static str> {
-    let pes_len = 10 + adts.len();
+    build_generic_pes(AUDIO_STREAM_ID, adts, pts_90khz)
+}
+
+fn build_generic_pes(stream_id: u8, payload: &[u8], pts_90khz: u64) -> Result<Vec<u8>, &'static str> {
+    let pes_len = 10 + payload.len();
     if pes_len > u16::MAX as usize {
-        return Err("ADTS access unit too large for PES");
+        return Err("audio access unit too large for PES");
     }
     let mut pes = Vec::with_capacity(6 + pes_len);
-    pes.extend_from_slice(&[0x00, 0x00, 0x01, AUDIO_STREAM_ID]);
+    pes.extend_from_slice(&[0x00, 0x00, 0x01, stream_id]);
     pes.extend_from_slice(&(pes_len as u16).to_be_bytes());
     pes.extend_from_slice(&[0x84, 0x80, 0x07]);
     let mut pts = [0u8; 5];
     write_pts(&mut pts, pts_90khz);
     pes.extend_from_slice(&pts);
     pes.extend_from_slice(&[0xFF, 0xFF]);
-    pes.extend_from_slice(adts);
+    pes.extend_from_slice(payload);
     Ok(pes)
 }
 

@@ -119,7 +119,8 @@ fn loopback_legacy_lx06_aac_streams_valid_rtp_mpeg_ts() {
         let (mut sock, mut buf, selected) = run_virtual_receiver_handshake(port, m3);
         assert!(selected.contains("wfd_audio_codecs: AAC 00000001 00"));
         let rtp = read_exact_interleaved_rtp(&mut sock, &mut buf);
-        assert_eq!(rtp[1], 33); // MP2T
+        assert_eq!(rtp[1] & 0x7F, 33); // MP2T
+        assert_ne!(rtp[1] & 0x80, 0);  // final-fragment marker bit
         // TS starts at rtp[12], packet 0 = PAT, packet 1 = PMT (stream_type 0x0F)
         let pmt = &rtp[12 + 188..12 + 376];
         assert_eq!(pmt[5 + 12], 0x0F);
@@ -326,8 +327,10 @@ fn multi_room_hub_broadcasts_and_replays_history_to_late_joiner() {
         let (mut sock, mut buf, _) = run_virtual_receiver_handshake(p1, m3);
         let rtp1 = read_exact_interleaved_rtp(&mut sock, &mut buf);
         let rtp2 = read_exact_interleaved_rtp(&mut sock, &mut buf);
-        assert_eq!(rtp1[1], 33);
-        assert_eq!(rtp2[1], 33);
+        assert_eq!(rtp1[1] & 0x7F, 33);
+        assert_ne!(rtp1[1] & 0x80, 0);
+        assert_eq!(rtp2[1] & 0x7F, 33);
+        assert_ne!(rtp2[1] & 0x80, 0);
     });
     wait_until_streaming(&e1);
 
@@ -345,8 +348,10 @@ fn multi_room_hub_broadcasts_and_replays_history_to_late_joiner() {
         // Should receive replayed packet 0 AND live packet 1
         let rtp_replay = read_exact_interleaved_rtp(&mut sock, &mut buf);
         let rtp_live = read_exact_interleaved_rtp(&mut sock, &mut buf);
-        assert_eq!(rtp_replay[1], 33);
-        assert_eq!(rtp_live[1], 33);
+        assert_eq!(rtp_replay[1] & 0x7F, 33);
+        assert_ne!(rtp_replay[1] & 0x80, 0);
+        assert_eq!(rtp_live[1] & 0x7F, 33);
+        assert_ne!(rtp_live[1] & 0x80, 0);
     });
     wait_until_streaming(&e2);
     hub.add_member(2, e2);
@@ -391,4 +396,911 @@ fn dlna_http_server_serves_head_and_live_wav_stream() {
     assert_eq!(&data[header_end + 8..header_end + 12], b"WAVE");
     assert!(server.stats().frames_sent >= 1);
     server.stop();
+}
+
+#[test]
+fn safety_aes128_fips_vector_and_chained_v1_roundtrip() {
+    use miplay_core::safety::{aes128_decrypt_block, aes128_encrypt_block, derive_type1_key, SafetyDataSessionCipher};
+
+    // FIPS 197 Appendix B test vector
+    let key: [u8; 16] = [
+        0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07,
+        0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f,
+    ];
+    let pt: [u8; 16] = [
+        0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77,
+        0x88, 0x99, 0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff,
+    ];
+    let expected_ct: [u8; 16] = [
+        0x69, 0xc4, 0xe0, 0xd8, 0x6a, 0x7b, 0x04, 0x30,
+        0xd8, 0xcd, 0xb7, 0x80, 0x70, 0xb4, 0xc5, 0x5a,
+    ];
+    let ct = aes128_encrypt_block(&key, &pt);
+    assert_eq!(ct, expected_ct);
+    assert_eq!(aes128_decrypt_block(&key, &ct), pt);
+
+    // Derive type-1 key and run chained v1 encrypt/decrypt
+    let derived = derive_type1_key("192.168.10.58", 8899, "192.168.10.99", 7236);
+    assert_eq!(derived.len(), 32);
+    let iv: [u8; 16] = derived.as_bytes()[..16].try_into().unwrap();
+    let mut enc = SafetyDataSessionCipher::new(key, iv, iv);
+    let mut dec = SafetyDataSessionCipher::new(key, iv, iv);
+
+    for plain in [b"".as_slice(), b"hello world 123", b"0123456789abcdef"] {
+        let c = enc.encrypt_v1(plain);
+        // Tamper test must fail without advancing decrypt IV
+        let mut bad = c.clone();
+        *bad.last_mut().unwrap() ^= 0x01;
+        assert!(dec.decrypt_v1(&bad).is_err());
+        assert_eq!(dec.decrypt_v1(&c).unwrap(), plain);
+    }
+}
+
+#[test]
+fn wfd_timer_40byte_le_tablet_and_legacy_plus_live_udp_loopback() {
+    use miplay_core::clock_sync::{
+        TimerResponseLayout, WfdMediaClock, WfdTimerPacket, WFD_TIMER_PACKET_LEN,
+    };
+    use std::net::UdpSocket;
+
+    // Tablet layout: send at +16, recv at +24 (LE)
+    let mut req = [0u8; WFD_TIMER_PACKET_LEN];
+    req[0..8].copy_from_slice(&111u64.to_le_bytes());
+    req[8..16].copy_from_slice(&222u64.to_le_bytes());
+    req[32..36].copy_from_slice(&7u32.to_le_bytes());
+    req[36..40].copy_from_slice(&9u32.to_le_bytes());
+
+    let tablet_resp = WfdTimerPacket::create_tablet_response(&req, 333, 444).unwrap();
+    let decoded_tablet = WfdTimerPacket::decode(&tablet_resp).unwrap();
+    assert_eq!(decoded_tablet.remote_ts0, 111);
+    assert_eq!(decoded_tablet.remote_ts1, 222);
+    assert_eq!(decoded_tablet.source_slot0, 444); // send at +16
+    assert_eq!(decoded_tablet.source_slot1, 333); // recv at +24
+    assert_eq!(decoded_tablet.sequence, 7);
+    assert_eq!(decoded_tablet.reserved, 9);
+
+    // Short probe accepted by tablet layout, zero-filled remainder
+    let short_resp = WfdTimerPacket::create_tablet_response(&req[..8], 555, 666).unwrap();
+    let decoded_short = WfdTimerPacket::decode(&short_resp).unwrap();
+    assert_eq!(decoded_short.remote_ts0, 111);
+    assert_eq!(decoded_short.remote_ts1, 0);
+    assert_eq!(decoded_short.source_slot0, 666);
+    assert_eq!(decoded_short.source_slot1, 555);
+
+    // Legacy layout: recv at +16, send at +24 (LE)
+    let legacy_resp = WfdTimerPacket::create_legacy_response(&req, 333, 444).unwrap();
+    let decoded_legacy = WfdTimerPacket::decode(&legacy_resp).unwrap();
+    assert_eq!(decoded_legacy.source_slot0, 333);
+    assert_eq!(decoded_legacy.source_slot1, 444);
+    assert!(WfdTimerPacket::create_legacy_response(&req[..8], 333, 444).is_err());
+
+    // MediaClock 27 MHz math
+    assert_eq!(WfdMediaClock::create_tablet_time_offset_us(2_000_000, 500_000, 1_000_000), Some(2_500_000));
+    assert_eq!(WfdMediaClock::create_initial_pcr_90khz(2_500_000, 1_000_000), Some(135_000));
+    let (base, ext) = WfdMediaClock::create_tablet_pcr_27mhz(1_000_001);
+    assert_eq!(base, 90_000);
+    assert_eq!(ext, 27);
+
+    // Live UDP loopback against MiPlayStreamEngine timer_port
+    let mut engine = MiPlayStreamEngine::new(
+        Ipv4Addr::LOCALHOST,
+        true,
+        AudioCodecPreference::AutoPreferLowLatency,
+        0,
+    );
+    engine.set_timer_layout(TimerResponseLayout::Tablet);
+    engine.start(0).unwrap();
+    let udp = UdpSocket::bind(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)).unwrap();
+    udp.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+    udp.send_to(&req, SocketAddrV4::new(Ipv4Addr::LOCALHOST, engine.timer_port())).unwrap();
+    let mut resp_buf = [0u8; 64];
+    let (n, _) = udp.recv_from(&mut resp_buf).unwrap();
+    assert_eq!(n, WFD_TIMER_PACKET_LEN);
+    let live_pkt = WfdTimerPacket::decode(&resp_buf[..n]).unwrap();
+    assert_eq!(live_pkt.remote_ts0, 111);
+    assert_eq!(live_pkt.remote_ts1, 222);
+    assert!(live_pkt.source_slot0 >= live_pkt.source_slot1); // send >= recv in tablet layout
+    assert_eq!(live_pkt.sequence, 7);
+    engine.stop();
+}
+
+#[test]
+fn rtsp_date_header_and_runtime_time_offset_over_loopback() {
+    use miplay_core::rtsp::format_utc_date_from_unix_secs;
+
+    assert_eq!(format_utc_date_from_unix_secs(0), "Thu, 01 Jan 1970 00:00:00 +0000");
+    assert_eq!(format_utc_date_from_unix_secs(1_700_000_000), "Tue, 14 Nov 2023 22:13:20 +0000");
+
+    let mut engine = MiPlayStreamEngine::new(
+        Ipv4Addr::LOCALHOST,
+        true,
+        AudioCodecPreference::AutoPreferLowLatency,
+        0,
+    );
+    engine.start(0).unwrap();
+    let port = engine.control_port();
+
+    let rx = thread::spawn(move || {
+        let mut sock = TcpStream::connect(SocketAddrV4::new(Ipv4Addr::LOCALHOST, port)).unwrap();
+        sock.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let mut buf = Vec::new();
+
+        let src_opt = read_next_rtsp(&mut sock, &mut buf);
+        let date = src_opt.get_header("Date").expect("missing RFC 1123 Date header");
+        assert!(date.ends_with(" +0000"));
+        sock.write_all(b"RTSP/1.0 200 OK\r\nCSeq: 1\r\n\r\n").unwrap();
+        sock.write_all(b"OPTIONS * RTSP/1.0\r\nCSeq: 1\r\nRequire: org.wfa.wfd1.0\r\nlib_version: 2.0\r\n\r\n").unwrap();
+        let _ = read_next_rtsp(&mut sock, &mut buf);
+        let _ = read_next_rtsp(&mut sock, &mut buf);
+        let m3 = "wfd_audio_codecs_v2: 3 3 0\r\nwfd_video_formats: none\r\nwfd_client_rtp_ports: RTP/AVP/TCP;interleaved mode=play\r\n";
+        sock.write_all(
+            format!(
+                "RTSP/1.0 200 OK\r\nCSeq: 2\r\nContent-Type: text/parameters\r\nContent-Length: {}\r\n\r\n{}",
+                m3.len(),
+                m3
+            )
+            .as_bytes(),
+        )
+        .unwrap();
+        let _ = read_next_rtsp(&mut sock, &mut buf);
+        sock.write_all(b"RTSP/1.0 200 OK\r\nCSeq: 3\r\n\r\n").unwrap();
+        let _ = read_next_rtsp(&mut sock, &mut buf);
+        sock.write_all(b"RTSP/1.0 200 OK\r\nCSeq: 4\r\n\r\n").unwrap();
+        sock.write_all(b"SETUP rtsp://127.0.0.1/wfd1.0/streamid=0 RTSP/1.0\r\nCSeq: 2\r\nTransport: RTP/AVP/TCP;interleaved=0-1\r\n\r\n").unwrap();
+        let setup_ok = read_next_rtsp(&mut sock, &mut buf);
+        let session = setup_ok.get_header("Session").unwrap().split(';').next().unwrap().to_string();
+        sock.write_all(format!("PLAY rtsp://127.0.0.1/wfd1.0/streamid=0 RTSP/1.0\r\nCSeq: 3\r\nSession: {}\r\n\r\n", session).as_bytes()).unwrap();
+        let _ = read_next_rtsp(&mut sock, &mut buf);
+        let _ = read_next_rtsp(&mut sock, &mut buf);
+        sock.write_all(b"RTSP/1.0 200 OK\r\nCSeq: 5\r\n\r\n").unwrap();
+
+        // Wait for runtime TIME_OFFSET CSeq 6
+        let rt_to = read_next_rtsp(&mut sock, &mut buf);
+        assert!(rt_to.start_line.starts_with("TIME_OFFSET "));
+        assert_eq!(rt_to.cseq(), Some(6));
+        assert_eq!(rt_to.get_header("TimeOffset"), Some("750000"));
+        assert!(rt_to.get_header("Date").unwrap().ends_with(" +0000"));
+        sock.write_all(b"RTSP/1.0 200 OK\r\nCSeq: 6\r\n\r\n").unwrap();
+    });
+
+    wait_until_streaming(&engine);
+    engine.update_time_offset_us(750_000).unwrap();
+    rx.join().unwrap();
+    engine.stop();
+}
+
+#[test]
+fn safety_sha1_sha256_hmac_envelope_info_auth_and_audio_cipher() {
+    use miplay_core::safety::{
+        hmac_md5, hmac_sha1, hmac_sha256, sha1_digest, sha256_digest, to_lower_hex,
+        AudioAccessUnitCipher, SafetyAuthAck, SafetyAuthChallenge, SafetyCommandFrame,
+        SafetyEnvelope, SafetyHashAlgorithm, SafetyInfoAck, SafetyInfoOffer, SAFETY_VALUE_TYPE,
+    };
+
+    // FIPS 180-4 vectors for "abc"
+    assert_eq!(
+        to_lower_hex(&sha1_digest(b"abc")),
+        "a9993e364706816aba3e25717850c26c9cd0d89d"
+    );
+    assert_eq!(
+        to_lower_hex(&sha256_digest(b"abc")),
+        "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    );
+
+    // RFC 2104 / RFC 4231 test case 2 (key="Jefe", data="what do ya want for nothing?")
+    assert_eq!(
+        to_lower_hex(&hmac_md5(b"Jefe", b"what do ya want for nothing?")),
+        "750c783e6ab0b503eaa86e310a5db738"
+    );
+    assert_eq!(
+        to_lower_hex(&hmac_sha1(b"Jefe", b"what do ya want for nothing?")),
+        "effcdf6ae5eb2fa2d27416d5f184df9c259a7c79"
+    );
+    assert_eq!(
+        to_lower_hex(&hmac_sha256(b"Jefe", b"what do ya want for nothing?")),
+        "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843"
+    );
+
+    // SafetyEnvelope + SafetyInfoOffer + SafetyCommandFrame roundtrip
+    let offer = SafetyInfoOffer::NATIVE_18_0_0_3;
+    let offer_json = offer.encode_json();
+    assert_eq!(SafetyInfoOffer::try_decode_json(&offer_json), Some(offer));
+    let env = SafetyEnvelope::encode(false, SAFETY_VALUE_TYPE, &offer_json).unwrap();
+    let (dec_env, consumed) = SafetyEnvelope::try_decode(&env).unwrap();
+    assert_eq!(consumed, env.len());
+    assert!(!dec_env.is_ack);
+    assert_eq!(dec_env.payload, offer_json);
+
+    let cmd_frame = SafetyCommandFrame::encode(0x1400, 3, &offer_json).unwrap();
+    let (dec_cmd, cmd_consumed) = SafetyCommandFrame::try_decode(&cmd_frame).unwrap();
+    assert_eq!(cmd_consumed, cmd_frame.len());
+    assert_eq!(dec_cmd.command, 0x1400);
+    assert_eq!(dec_cmd.json_payload, offer_json);
+
+    let ack_info_json = br#"{"result":"0","authKeyType":"1","authAlgorithmType":"4","integrityType":"1","aesKeyType":"1","aesIvType":"2"}"#;
+    let ack_info = SafetyInfoAck::try_decode_json(ack_info_json).unwrap();
+    assert_eq!(ack_info.result, "0");
+    assert_eq!(ack_info.selection.aes_iv_type, Some(2));
+
+    // SafetyAuth challenge/ack/verify
+    let ch = SafetyAuthChallenge::create(123_456_789);
+    let ch_json = ch.encode_json().unwrap();
+    assert_eq!(SafetyAuthChallenge::try_decode_json(&ch_json).unwrap(), ch);
+    let auth_ack = SafetyAuthAck::create(&ch.auth_message, "secret_key", SafetyHashAlgorithm::Sha256);
+    assert!(auth_ack.verify(&ch.auth_message, "secret_key", SafetyHashAlgorithm::Sha256));
+    assert!(!auth_ack.verify(&ch.auth_message, "wrong_key", SafetyHashAlgorithm::Sha256));
+    let auth_ack_json = auth_ack.encode_json().unwrap();
+    assert_eq!(SafetyAuthAck::try_decode_json(&auth_ack_json).unwrap(), auth_ack);
+
+    // AudioAccessUnitCipher rolling CBC + clear tail
+    let key = [0x11u8; 16];
+    let iv = [0x22u8; 16];
+    let mut enc = AudioAccessUnitCipher::new(key, iv);
+    let mut dec = AudioAccessUnitCipher::new(key, iv);
+    let sample = b"0123456789abcdefTAIL!";
+    let (start_iv, ct) = enc.encrypt(sample);
+    assert_eq!(start_iv, iv);
+    assert_eq!(&ct[16..], b"TAIL!");
+    assert_ne!(&ct[..16], &sample[..16]);
+    assert_eq!(dec.decrypt(&ct), sample);
+    // Second frame uses rolled IV
+    let (start_iv2, ct2) = enc.encrypt(sample);
+    assert_eq!(start_iv2, &ct[..16]);
+    assert_eq!(dec.decrypt(&ct2), sample);
+}
+
+#[test]
+fn control_channel_safety_data_encrypted_loopback() {
+    use miplay_core::control::{
+        CommandFrame, MiPlayControlClient, CMD_PAUSE, CMD_SET_MEDIA_INFO, CMD_SET_VOLUME,
+        CMD_SET_VOLUME_ACK,
+    };
+    use miplay_core::safety::SafetyDataSessionCipher;
+    use std::net::TcpListener;
+
+    let key = [0x33u8; 16];
+    let enc_iv = [0x44u8; 16];
+    let dec_iv = [0x55u8; 16];
+
+    let listener = TcpListener::bind(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let port = listener.local_addr().unwrap().port();
+
+    let server = thread::spawn(move || {
+        let (mut sock, _) = listener.accept().unwrap();
+        sock.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let mut peer_cipher = SafetyDataSessionCipher::new(key, dec_iv, enc_iv);
+        let mut buf = Vec::new();
+        let mut tmp = [0u8; 1024];
+        let mut received = Vec::new();
+
+        while received.len() < 3 {
+            let n = sock.read(&mut tmp).unwrap();
+            assert!(n > 0);
+            buf.extend_from_slice(&tmp[..n]);
+            while let Some((frame, consumed)) = CommandFrame::try_decode(&buf) {
+                buf.drain(..consumed);
+                let plain = peer_cipher.decrypt_v1(&frame.payload).expect("expected valid SafetyData v1");
+                if frame.command == CMD_SET_VOLUME {
+                    let enc_ack = peer_cipher.encrypt_v1(&72u32.to_be_bytes());
+                    let ack_frame = CommandFrame::encode(CMD_SET_VOLUME_ACK, frame.sequence, &enc_ack).unwrap();
+                    sock.write_all(&ack_frame).unwrap();
+                }
+                received.push((frame.command, plain));
+            }
+        }
+        received
+    });
+
+    let mut client = MiPlayControlClient::connect(Ipv4Addr::LOCALHOST, port).unwrap();
+    client.enable_safety_cipher(key, enc_iv, dec_iv).unwrap();
+    client.pause().unwrap();
+    client.set_volume(72).unwrap();
+    client.send_set_media_info("Test Source", 72).unwrap();
+    thread::sleep(Duration::from_millis(100));
+    assert_eq!(client.last_volume(), Some(72));
+    client.close();
+
+    let got = server.join().unwrap();
+    assert_eq!(got[0].0, CMD_PAUSE);
+    assert!(got[0].1.is_empty());
+    assert_eq!(got[1].0, CMD_SET_VOLUME);
+    assert_eq!(got[1].1, 72u32.to_be_bytes());
+    assert_eq!(got[2].0, CMD_SET_MEDIA_INFO);
+    let info = String::from_utf8(got[2].1.clone()).unwrap();
+    assert!(info.contains("\"mArtist\":\"MiPlay\""));
+    assert!(info.contains("\"mSourceName\":\"Test Source\""));
+}
+
+#[test]
+fn adts_normalizer_stream_parser_and_mdns_response_parser() {
+    use miplay_core::discovery::parse_mdns_response;
+    use miplay_core::mpeg_ts::{normalize_adts_frame, AdtsStreamParser, AAC_SILENCE_48K_STEREO};
+
+    // Build an MPEG-4 AAC-LC 48 kHz stereo ADTS frame WITH 2-byte CRC (9-byte header)
+    let raw_payload = [0x21u8, 0x10, 0x04, 0x60, 0x8C, 0x1C];
+    let total_crc_len = 9 + raw_payload.len();
+    let mut crc_frame = vec![
+        0xFF,
+        0xF0, // MPEG-4 (bit3=0), protection_absent=0 (9-byte header)
+        0x4C, // AAC-LC (1), 48 kHz (3)
+        0x80 | ((total_crc_len >> 11) as u8),
+        ((total_crc_len & 0x7FF) >> 3) as u8,
+        (((total_crc_len & 0x07) << 5) as u8) | 0x1F,
+        0xFC,
+        0xAA,
+        0xBB, // CRC bytes stripped on normalize
+    ];
+    crc_frame.extend_from_slice(&raw_payload);
+    let normalized = normalize_adts_frame(&crc_frame).unwrap();
+    assert_eq!(normalized, AAC_SILENCE_48K_STEREO);
+
+    // Incremental parser fed byte-by-byte / split chunks
+    let mut parser = AdtsStreamParser::new();
+    let mut combined = Vec::new();
+    combined.extend_from_slice(&crc_frame);
+    combined.extend_from_slice(&AAC_SILENCE_48K_STEREO);
+    assert!(parser.push(&combined[..5]).unwrap().is_empty());
+    let first = parser.push(&combined[5..crc_frame.len() + 3]).unwrap();
+    assert_eq!(first.len(), 1);
+    assert_eq!(first[0], AAC_SILENCE_48K_STEREO);
+    let second = parser.push(&combined[crc_frame.len() + 3..]).unwrap();
+    assert_eq!(second.len(), 1);
+    assert_eq!(second[0], AAC_SILENCE_48K_STEREO);
+    assert_eq!(parser.pending_len(), 0);
+
+    // Build pointer-compressed mDNS response with PTR + SRV + TXT + A
+    let mut pkt = Vec::new();
+    pkt.extend_from_slice(&[0x00, 0x00, 0x84, 0x00]); // ID=0, QR=1, AA=1
+    pkt.extend_from_slice(&[0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x03]); // AN=1, AR=3
+
+    // Answer: PTR _miplay._tcp.local -> LivingRoom._miplay._tcp.local (uses compression pointer to offset 12)
+    let svc_offset = pkt.len(); // 12
+    pkt.extend_from_slice(b"\x07_miplay\x04_tcp\x05local\x00");
+    pkt.extend_from_slice(&12u16.to_be_bytes()); // PTR
+    pkt.extend_from_slice(&1u16.to_be_bytes());  // IN
+    pkt.extend_from_slice(&120u32.to_be_bytes());
+    let ptr_rdata_len_pos = pkt.len();
+    pkt.extend_from_slice(&0u16.to_be_bytes());
+    let inst_offset = pkt.len();
+    pkt.extend_from_slice(b"\x0ALivingRoom");
+    pkt.push(0xC0);
+    pkt.push(svc_offset as u8);
+    let ptr_len = (pkt.len() - ptr_rdata_len_pos - 2) as u16;
+    pkt[ptr_rdata_len_pos..ptr_rdata_len_pos + 2].copy_from_slice(&ptr_len.to_be_bytes());
+
+    // Additional 1: SRV LivingRoom._miplay._tcp.local -> port 8899, host lx06.local
+    pkt.push(0xC0);
+    pkt.push(inst_offset as u8);
+    pkt.extend_from_slice(&33u16.to_be_bytes()); // SRV
+    pkt.extend_from_slice(&1u16.to_be_bytes());
+    pkt.extend_from_slice(&120u32.to_be_bytes());
+    let srv_len_pos = pkt.len();
+    pkt.extend_from_slice(&0u16.to_be_bytes());
+    pkt.extend_from_slice(&0u16.to_be_bytes()); // prio
+    pkt.extend_from_slice(&0u16.to_be_bytes()); // weight
+    pkt.extend_from_slice(&8899u16.to_be_bytes()); // port
+    let host_offset = pkt.len();
+    pkt.extend_from_slice(b"\x04lx06\x05local\x00");
+    let srv_len = (pkt.len() - srv_len_pos - 2) as u16;
+    pkt[srv_len_pos..srv_len_pos + 2].copy_from_slice(&srv_len.to_be_bytes());
+
+    // Additional 2: TXT LivingRoom._miplay._tcp.local -> model=LX06, ver=2
+    pkt.push(0xC0);
+    pkt.push(inst_offset as u8);
+    pkt.extend_from_slice(&16u16.to_be_bytes()); // TXT
+    pkt.extend_from_slice(&1u16.to_be_bytes());
+    pkt.extend_from_slice(&120u32.to_be_bytes());
+    let txt1 = b"model=LX06";
+    let txt2 = b"ver=2";
+    let txt_rdata_len = (1 + txt1.len() + 1 + txt2.len()) as u16;
+    pkt.extend_from_slice(&txt_rdata_len.to_be_bytes());
+    pkt.push(txt1.len() as u8);
+    pkt.extend_from_slice(txt1);
+    pkt.push(txt2.len() as u8);
+    pkt.extend_from_slice(txt2);
+
+    // Additional 3: A lx06.local -> 192.168.10.58
+    pkt.push(0xC0);
+    pkt.push(host_offset as u8);
+    pkt.extend_from_slice(&1u16.to_be_bytes()); // A
+    pkt.extend_from_slice(&1u16.to_be_bytes());
+    pkt.extend_from_slice(&120u32.to_be_bytes());
+    pkt.extend_from_slice(&4u16.to_be_bytes());
+    pkt.extend_from_slice(&[192, 168, 10, 58]);
+
+    let recs = parse_mdns_response(&pkt);
+    assert_eq!(recs.len(), 1);
+    assert_eq!(recs[0].instance_name, "LivingRoom._miplay._tcp.local");
+    assert_eq!(recs[0].service_type, "_miplay._tcp.local");
+    assert_eq!(recs[0].host_name, "lx06.local");
+    assert_eq!(recs[0].ipv4, Some(Ipv4Addr::new(192, 168, 10, 58)));
+    assert_eq!(recs[0].port, 8899);
+    assert_eq!(
+        recs[0].txt,
+        vec![
+            ("model".to_string(), "LX06".to_string()),
+            ("ver".to_string(), "2".to_string()),
+        ]
+    );
+}
+
+#[test]
+fn multi_room_hub_mixed_codec_isolation_and_runtime_controls() {
+    use miplay_core::mpeg_ts::AAC_SILENCE_48K_STEREO;
+    use miplay_core::multi_room::MiPlayMultiRoomHub;
+
+    let mut e_lpcm = MiPlayStreamEngine::new(
+        Ipv4Addr::LOCALHOST,
+        true,
+        AudioCodecPreference::AutoPreferLowLatency,
+        0,
+    );
+    e_lpcm.start(0).unwrap();
+    let p_lpcm = e_lpcm.control_port();
+    let rx_lpcm = thread::spawn(move || {
+        let m3 = "wfd_audio_codecs_v2: 3 3 0\r\nwfd_video_formats: none\r\nwfd_client_rtp_ports: RTP/AVP/TCP;interleaved mode=play\r\n";
+        let (mut sock, mut buf, _) = run_virtual_receiver_handshake(p_lpcm, m3);
+        let rt_to = read_next_rtsp(&mut sock, &mut buf);
+        assert_eq!(rt_to.cseq(), Some(6));
+        assert_eq!(rt_to.get_header("TimeOffset"), Some("500000"));
+        sock.write_all(b"RTSP/1.0 200 OK\r\nCSeq: 6\r\n\r\n").unwrap();
+        let rtp = read_exact_interleaved_rtp(&mut sock, &mut buf);
+        assert_eq!(rtp[12 + 188 + 5 + 12], LPCM_STREAM_TYPE);
+    });
+    wait_until_streaming(&e_lpcm);
+
+    let mut e_aac = MiPlayStreamEngine::new(
+        Ipv4Addr::LOCALHOST,
+        false,
+        AudioCodecPreference::AacOnly,
+        0,
+    );
+    e_aac.start(0).unwrap();
+    let p_aac = e_aac.control_port();
+    let rx_aac = thread::spawn(move || {
+        let m3 = "wfd_audio_codecs: AAC 00000001 00\r\nwfd_video_formats: none\r\nwfd_client_rtp_ports: RTP/AVP/TCP;interleaved mode=play\r\n";
+        let (mut sock, mut buf, _) = run_virtual_receiver_handshake(p_aac, m3);
+        let rt_to = read_next_rtsp(&mut sock, &mut buf);
+        assert_eq!(rt_to.cseq(), Some(6));
+        assert_eq!(rt_to.get_header("TimeOffset"), Some("500000"));
+        sock.write_all(b"RTSP/1.0 200 OK\r\nCSeq: 6\r\n\r\n").unwrap();
+        let rtp = read_exact_interleaved_rtp(&mut sock, &mut buf);
+        assert_eq!(rtp[12 + 188 + 5 + 12], 0x0F);
+    });
+    wait_until_streaming(&e_aac);
+
+    let mut hub = MiPlayMultiRoomHub::new(250_000);
+    hub.add_member(1, e_lpcm);
+    hub.add_member(2, e_aac);
+
+    assert_eq!(hub.update_time_offset_all(500_000), 2);
+    assert_eq!(hub.broadcast_pcm16(&[0x34, 0x12, 0x00, 0x00], 48_000, 0), 1);
+    assert_eq!(hub.broadcast_adts(&AAC_SILENCE_48K_STEREO, 0), 1);
+    assert_eq!(hub.member_stats(1).unwrap().negotiated_encode_type, AudioEncodeType::Lpcm as u32);
+    assert_eq!(hub.member_stats(2).unwrap().negotiated_encode_type, AudioEncodeType::Aac as u32);
+
+    rx_lpcm.join().unwrap();
+    rx_aac.join().unwrap();
+    hub.stop_all();
+}
+
+#[test]
+fn coap_protobuf_messages_responses_and_session_keys() {
+    use miplay_core::coap::{
+        decode_coap_messages, decode_coap_responses, encode_coap_messages, encode_coap_responses,
+        CoapMessage, CoapMessageType, CoapResponse, SessionKeys,
+    };
+
+    let msg = CoapMessage {
+        msg_type: CoapMessageType::Write,
+        target_id: CoapMessage::create_target_id(0x0012, 0x0034),
+        value: b"payload".to_vec(),
+        ip: 0x0102_0304,
+        port: 8899,
+        id_hash: vec![0xAA, 0xBB, 0xCC],
+    };
+    assert_eq!(msg.application_id(), 0x0012);
+    assert_eq!(msg.attribute_id(), 0x0034);
+    let encoded = encode_coap_messages(&[msg.clone()]).unwrap();
+    let decoded = decode_coap_messages(&encoded).unwrap();
+    assert_eq!(decoded, vec![msg]);
+
+    let resp = CoapResponse {
+        msg_type: CoapMessageType::Notify,
+        target_id: CoapMessage::create_target_id(1, 2),
+        success: true,
+        has_value: true,
+        value: b"ok".to_vec(),
+    };
+    let renc = encode_coap_responses(&[resp.clone()]).unwrap();
+    let rdec = decode_coap_responses(&renc).unwrap();
+    assert_eq!(rdec, vec![resp]);
+
+    let keys = SessionKeys::new(
+        Ipv4Addr::new(192, 168, 10, 58),
+        "0123456789abcdef",
+        "fedcba9876543210",
+        "aaaabbbbccccdddd",
+    )
+    .unwrap();
+    assert_eq!(
+        keys.to_json(),
+        "{\"wlan0ip\":\"192.168.10.58\",\"authKey\":\"0123456789abcdef\",\"streamKey\":\"fedcba9876543210\",\"streamIV\":\"aaaabbbbccccdddd\"}"
+    );
+    assert!(SessionKeys::new(Ipv4Addr::LOCALHOST, "short", "fedcba9876543210", "aaaabbbbccccdddd").is_err());
+}
+
+#[test]
+fn extended_codecs_aac_eld_flac_lhdc_muxing() {
+    use miplay_core::mpeg_ts::{
+        MpegTsAudioMuxer, AAC_ELD_STREAM_TYPE, AUDIO_STREAM_ID, FLAC_STREAM_TYPE,
+        LHDC_STREAM_TYPE, PRIVATE_STREAM_1_ID,
+    };
+
+    let mut muxer = MpegTsAudioMuxer::new();
+    let payload = [0x01u8, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08];
+
+    for (codec, expected_type, expected_sid) in [
+        (AudioEncodeType::AacEld, AAC_ELD_STREAM_TYPE, AUDIO_STREAM_ID),
+        (AudioEncodeType::Flac, FLAC_STREAM_TYPE, PRIVATE_STREAM_1_ID),
+        (AudioEncodeType::Lhdc, LHDC_STREAM_TYPE, PRIVATE_STREAM_1_ID),
+    ] {
+        let ts = muxer
+            .mux_codec_access_unit(codec, &payload, 48_000, 9_000, Some(9_000), 12)
+            .unwrap();
+        assert_eq!(ts.len(), 4 * 188);
+        assert_eq!(ts[188 + 5 + 12], expected_type);
+        let audio_pkt = &ts[3 * 188..4 * 188];
+        let pes_start = 5 + audio_pkt[4] as usize;
+        assert_eq!(audio_pkt[pes_start + 3], expected_sid);
+    }
+    assert!(muxer
+        .mux_codec_access_unit(AudioEncodeType::Opus, &payload, 48_000, 0, None, 0)
+        .is_err());
+}
+
+#[test]
+fn modern_safety_handshake_and_encrypted_post_auth_control_loopback() {
+    use miplay_core::control::{
+        encode_device_info_map, CommandFrame, MiPlayControlClient, CMD_ADD_MIRROR,
+        CMD_GET_DEVICE_INFO, CMD_GET_DEVICE_INFO_ACK, CMD_GET_MIRROR_MODE,
+        CMD_GET_MIRROR_MODE_ACK, CMD_NATIVE_SOURCE_VERSION, CMD_NATIVE_SOURCE_VERSION_ACK,
+        CMD_NOTIFY, CMD_SAFETY_AUTH, CMD_SAFETY_AUTH_ACK, CMD_SAFETY_INFO, CMD_SAFETY_INFO_ACK,
+        NATIVE_SOURCE_VERSION_18_0_0_3_PAYLOAD,
+    };
+    use miplay_core::safety::{
+        SafetyAuthAck, SafetyAuthChallenge, SafetyDataSessionCipher, SafetyEnvelope,
+        SafetyHashAlgorithm, SafetyInfoAck, SafetyInfoOffer, SafetyInfoSelection, SAFETY_VALUE_TYPE,
+    };
+    use std::net::TcpListener;
+
+    let auth_key = "0123456789abcdefABCDEF0123456789"; // 32 ASCII bytes
+    let key: [u8; 16] = auth_key.as_bytes()[..16].try_into().unwrap();
+    let iv: [u8; 16] = auth_key.as_bytes()[16..32].try_into().unwrap();
+
+    let listener = TcpListener::bind(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let auth_key_server = auth_key.to_string();
+
+    let rx = thread::spawn(move || {
+        let (mut sock, _) = listener.accept().unwrap();
+        sock.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let mut buf = Vec::new();
+        let mut tmp = [0u8; 2048];
+        let mut read_frame = |s: &mut TcpStream, b: &mut Vec<u8>| -> CommandFrame {
+            loop {
+                if let Some((f, consumed)) = CommandFrame::try_decode(b) {
+                    b.drain(..consumed);
+                    return f;
+                }
+                let n = s.read(&mut tmp).unwrap();
+                assert!(n > 0);
+                b.extend_from_slice(&tmp[..n]);
+            }
+        };
+
+        // 1. NativeSourceVersion 3.1.6030516
+        let f_ver = read_frame(&mut sock, &mut buf);
+        assert_eq!(f_ver.command, CMD_NATIVE_SOURCE_VERSION);
+        assert_eq!(f_ver.payload, NATIVE_SOURCE_VERSION_18_0_0_3_PAYLOAD);
+        sock.write_all(&CommandFrame::encode(CMD_NATIVE_SOURCE_VERSION_ACK, f_ver.sequence, &[]).unwrap())
+            .unwrap();
+
+        // Interleave a Notify frame before SafetyInfoAck
+        sock.write_all(&CommandFrame::encode(CMD_NOTIFY, 99, b"ready").unwrap()).unwrap();
+
+        // 2. SafetyInfo offer -> reply SafetyInfoAck (SHA-256, key=1, iv=2)
+        let f_info = read_frame(&mut sock, &mut buf);
+        assert_eq!(f_info.command, CMD_SAFETY_INFO);
+        let (info_env, _) = SafetyEnvelope::try_decode(&f_info.payload).unwrap();
+        assert_eq!(SafetyInfoOffer::try_decode_json(&info_env.payload), Some(SafetyInfoOffer::NATIVE_18_0_0_3));
+        let info_ack = SafetyInfoAck {
+            result: "0".to_string(),
+            selection: SafetyInfoSelection {
+                auth_key_type: Some(1),
+                auth_algorithm_type: Some(4), // SHA-256
+                integrity_type: Some(1),
+                aes_key_type: Some(1),
+                aes_iv_type: Some(2),
+            },
+        };
+        let info_ack_env = SafetyEnvelope::encode(true, SAFETY_VALUE_TYPE, &info_ack.encode_json().unwrap()).unwrap();
+        sock.write_all(&CommandFrame::encode(CMD_SAFETY_INFO_ACK, f_info.sequence, &info_ack_env).unwrap())
+            .unwrap();
+
+        // 3. SafetyAuth challenge -> reply HMAC-SHA256 SafetyAuthAck
+        let f_auth = read_frame(&mut sock, &mut buf);
+        assert_eq!(f_auth.command, CMD_SAFETY_AUTH);
+        let (auth_env, _) = SafetyEnvelope::try_decode(&f_auth.payload).unwrap();
+        let ch = SafetyAuthChallenge::try_decode_json(&auth_env.payload).unwrap();
+        let ack = SafetyAuthAck::create(&ch.auth_message, &auth_key_server, SafetyHashAlgorithm::Sha256);
+        let ack_env = SafetyEnvelope::encode(true, SAFETY_VALUE_TYPE, &ack.encode_json().unwrap()).unwrap();
+        sock.write_all(&CommandFrame::encode(CMD_SAFETY_AUTH_ACK, f_auth.sequence, &ack_env).unwrap())
+            .unwrap();
+
+        // 4. Encrypted post-auth channel
+        let mut peer_cipher = SafetyDataSessionCipher::new(key, iv, iv);
+
+        let f_dev = read_frame(&mut sock, &mut buf);
+        assert_eq!(f_dev.command, CMD_GET_DEVICE_INFO);
+        assert!(peer_cipher.decrypt_v1(&f_dev.payload).unwrap().is_empty());
+        let dev_map = encode_device_info_map(&[("model", "S12"), ("name", "LivingRoom")]).unwrap();
+        let enc_dev = peer_cipher.encrypt_v1(&dev_map);
+        sock.write_all(&CommandFrame::encode(CMD_GET_DEVICE_INFO_ACK, f_dev.sequence, &enc_dev).unwrap())
+            .unwrap();
+
+        let f_mm = read_frame(&mut sock, &mut buf);
+        assert_eq!(f_mm.command, CMD_GET_MIRROR_MODE);
+        assert!(peer_cipher.decrypt_v1(&f_mm.payload).unwrap().is_empty());
+        let mm_plain = [0u8, 0x00, 0x00, 0x00, 0x02];
+        let enc_mm = peer_cipher.encrypt_v1(&mm_plain);
+        sock.write_all(&CommandFrame::encode(CMD_GET_MIRROR_MODE_ACK, f_mm.sequence, &enc_mm).unwrap())
+            .unwrap();
+
+        let f_add = read_frame(&mut sock, &mut buf);
+        assert_eq!(f_add.command, CMD_ADD_MIRROR);
+        let add_plain = String::from_utf8(peer_cipher.decrypt_v1(&f_add.payload).unwrap()).unwrap();
+        assert_eq!(add_plain, "192.168.10.58:7236&from:192.168.10.58&islocal:1");
+    });
+
+    let mut client = MiPlayControlClient::connect(Ipv4Addr::LOCALHOST, port).unwrap();
+    let hs = client
+        .perform_safety_handshake(auth_key, 999_888_777, Duration::from_secs(5))
+        .unwrap();
+    assert_eq!(hs.algorithm, SafetyHashAlgorithm::Sha256);
+    assert_eq!(hs.aes_key_type, 1);
+    assert_eq!(hs.aes_iv_type, 2);
+    assert_eq!(client.notify_count(), 1);
+
+    let info = client.get_device_info(Duration::from_secs(5)).unwrap();
+    assert_eq!(
+        info,
+        vec![
+            ("model".to_string(), "S12".to_string()),
+            ("name".to_string(), "LivingRoom".to_string()),
+        ]
+    );
+    assert_eq!(client.get_mirror_mode(Duration::from_secs(5)).unwrap(), 2);
+    client.add_mirror(Ipv4Addr::new(192, 168, 10, 58), 7236).unwrap();
+    client.close();
+    rx.join().unwrap();
+}
+
+#[test]
+fn pcm_ring_routing_resampling_and_probe_burst() {
+    use miplay_core::pcm_ring::{
+        generate_probe_burst_pcm16_stereo, resample_pcm16_stereo, route_pcm16_stereo,
+        ChannelRoute, PcmRingBuffer,
+    };
+
+    // Stereo frame: L = 1000, R = -500
+    let mut frame = [0u8; 4];
+    frame[0..2].copy_from_slice(&1000i16.to_le_bytes());
+    frame[2..4].copy_from_slice(&(-500i16).to_le_bytes());
+
+    let left = route_pcm16_stereo(&frame, ChannelRoute::LeftOnly);
+    assert_eq!(i16::from_le_bytes([left[0], left[1]]), 1000);
+    assert_eq!(i16::from_le_bytes([left[2], left[3]]), 1000);
+
+    let right = route_pcm16_stereo(&frame, ChannelRoute::RightOnly);
+    assert_eq!(i16::from_le_bytes([right[0], right[1]]), -500);
+    assert_eq!(i16::from_le_bytes([right[2], right[3]]), -500);
+
+    let mono = route_pcm16_stereo(&frame, ChannelRoute::MonoMix);
+    assert_eq!(i16::from_le_bytes([mono[0], mono[1]]), 250);
+    assert_eq!(i16::from_le_bytes([mono[2], mono[3]]), 250);
+
+    // Resample 44.1 kHz -> 48 kHz
+    let burst = generate_probe_burst_pcm16_stereo(44_100, 1000.0, 20, 0.5);
+    assert!(!burst.is_empty());
+    let has_energy = burst
+        .chunks_exact(2)
+        .any(|c| i16::from_le_bytes([c[0], c[1]]).abs() > 1000);
+    assert!(has_energy);
+    let resampled = resample_pcm16_stereo(&burst, 44_100, 48_000);
+    let expected_frames = 48_000 * 20 / 1000;
+    let actual_frames = resampled.len() / 4;
+    assert!((actual_frames as i64 - expected_frames as i64).abs() <= 2);
+
+    // Ring buffer overrun & underrun counters
+    let ring = PcmRingBuffer::new(16, 48_000, 2, ChannelRoute::Stereo);
+    ring.write_pcm(&[1u8; 16], 0);
+    ring.write_pcm(&[2u8; 16], 1000);
+    ring.write_pcm(&[3u8; 16], 2000); // drops frame 1 -> overrun = 1
+    assert_eq!(ring.stats().overruns, 1);
+    let (f1, _, u1) = ring.read_frame_or_silence(Duration::from_millis(5));
+    assert!(!u1);
+    assert_eq!(f1[0], 2);
+    let (_, _, u2) = ring.read_frame_or_silence(Duration::from_millis(5));
+    assert!(!u2);
+    let (sil, _, u3) = ring.read_frame_or_silence(Duration::from_millis(5));
+    assert!(u3);
+    assert!(sil.iter().all(|&b| b == 0));
+    assert_eq!(ring.stats().underruns, 1);
+}
+
+#[test]
+fn rfc7252_coap_packet_codec_and_udp_mailbox_loopback() {
+    use miplay_core::coap::{
+        decode_coap_messages, decode_coap_responses, encode_coap_messages, encode_coap_responses,
+        exchange_coap_udp, CoapMessage, CoapMessageType, CoapPacket, CoapPacketType, CoapResponse,
+        COAP_CODE_CONTENT, COAP_MAILBOX_PATH, COAP_OPT_URI_PATH,
+    };
+    use std::net::UdpSocket;
+
+    let msg = CoapMessage {
+        msg_type: CoapMessageType::Read,
+        target_id: CoapMessage::create_target_id(0x0001, 0x0002),
+        value: b"probe".to_vec(),
+        ip: 0x7F00_0001,
+        port: 56666,
+        id_hash: vec![1, 2, 3],
+    };
+    let req_payload = encode_coap_messages(&[msg.clone()]).unwrap();
+    let req = CoapPacket::new_post(0x1234, &[0xAB, 0xCD], COAP_MAILBOX_PATH, req_payload);
+
+    let server_sock = UdpSocket::bind(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)).unwrap();
+    server_sock.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+    let port = server_sock.local_addr().unwrap().port();
+
+    let server = thread::spawn(move || {
+        let mut buf = [0u8; 4096];
+        let (n, peer) = server_sock.recv_from(&mut buf).unwrap();
+        let pkt = CoapPacket::decode(&buf[..n]).unwrap();
+        assert_eq!(pkt.message_id, 0x1234);
+        assert_eq!(pkt.token, vec![0xAB, 0xCD]);
+        assert!(pkt.options.iter().any(|o| o.number == COAP_OPT_URI_PATH && o.value == b"32"));
+        let msgs = decode_coap_messages(&pkt.payload).unwrap();
+        assert_eq!(msgs, vec![msg]);
+
+        let resp_pb = encode_coap_responses(&[CoapResponse {
+            msg_type: CoapMessageType::Read,
+            target_id: CoapMessage::create_target_id(0x0001, 0x0002),
+            success: true,
+            has_value: true,
+            value: b"ok".to_vec(),
+        }])
+        .unwrap();
+        let ack = CoapPacket {
+            packet_type: CoapPacketType::Acknowledgement,
+            code: COAP_CODE_CONTENT,
+            message_id: pkt.message_id,
+            token: pkt.token,
+            options: Vec::new(),
+            payload: resp_pb,
+        };
+        server_sock.send_to(&ack.encode().unwrap(), peer).unwrap();
+    });
+
+    let resp_pkt = exchange_coap_udp(
+        SocketAddrV4::new(Ipv4Addr::LOCALHOST, port),
+        &req,
+        Duration::from_secs(3),
+    )
+    .unwrap();
+    assert_eq!(resp_pkt.packet_type, CoapPacketType::Acknowledgement);
+    assert_eq!(resp_pkt.code, COAP_CODE_CONTENT);
+    let resps = decode_coap_responses(&resp_pkt.payload).unwrap();
+    assert_eq!(resps.len(), 1);
+    assert!(resps[0].success);
+    assert_eq!(resps[0].value, b"ok");
+    server.join().unwrap();
+}
+
+#[test]
+fn engine_records_last_error_on_rejected_handshake() {
+    let mut engine = MiPlayStreamEngine::new(
+        Ipv4Addr::LOCALHOST,
+        false,
+        AudioCodecPreference::AacOnly,
+        0,
+    );
+    engine.start(0).unwrap();
+    let port = engine.control_port();
+
+    let rx = thread::spawn(move || {
+        let mut sock = TcpStream::connect(SocketAddrV4::new(Ipv4Addr::LOCALHOST, port)).unwrap();
+        sock.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let mut buf = Vec::new();
+        let _ = read_next_rtsp(&mut sock, &mut buf);
+        sock.write_all(b"RTSP/1.0 200 OK\r\nCSeq: 1\r\n\r\n").unwrap();
+        sock.write_all(b"OPTIONS * RTSP/1.0\r\nCSeq: 1\r\nRequire: org.wfa.wfd1.0\r\nlib_version: 2.0\r\n\r\n").unwrap();
+        let _ = read_next_rtsp(&mut sock, &mut buf);
+        let _ = read_next_rtsp(&mut sock, &mut buf);
+        // Missing audio-only interleaved profile
+        let bad_m3 = "wfd_video_formats: 00 00 00\r\n";
+        sock.write_all(
+            format!(
+                "RTSP/1.0 200 OK\r\nCSeq: 2\r\nContent-Length: {}\r\n\r\n{}",
+                bad_m3.len(),
+                bad_m3
+            )
+            .as_bytes(),
+        )
+        .unwrap();
+    });
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline && engine.stats().state != EngineState::Error as u32 {
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(engine.stats().state, EngineState::Error as u32);
+    assert!(!engine.last_error().is_empty());
+    rx.join().unwrap();
+    engine.stop();
+}
+
+#[test]
+fn auto_preference_picks_aac_on_legacy_non_v2_and_chunks_large_lpcm_frames() {
+    let src = AudioFormats::default_source();
+    let (legacy, is_v2) =
+        AudioFormats::parse_from_m3_body("wfd_audio_codecs: LPCM 00000002 00, AAC 00000001 00\r\n")
+            .unwrap();
+    assert!(!is_v2);
+    let chosen_legacy =
+        src.pick_best_format(&legacy, AudioCodecPreference::AutoPreferLowLatency, is_v2);
+    assert_eq!(chosen_legacy.encode_type, AudioEncodeType::Aac);
+    assert_eq!(chosen_legacy.legacy_token, Some("AAC 00000001 00"));
+
+    // Explicit LpcmPreferred still selects legacy LPCM when advertised.
+    let chosen_lpcm = src.pick_best_format(&legacy, AudioCodecPreference::LpcmPreferred, is_v2);
+    assert_eq!(chosen_lpcm.encode_type, AudioEncodeType::Lpcm);
+    assert_eq!(chosen_lpcm.legacy_token, Some("LPCM 00000002 00"));
+
+    // V2 sink still prefers low-latency LPCM under AutoPreferLowLatency.
+    let (v2_sink, is_v2) = AudioFormats::parse_from_m3_body("wfd_audio_codecs_v2: 3 3 0\r\n").unwrap();
+    assert!(is_v2);
+    let chosen_v2 =
+        src.pick_best_format(&v2_sink, AudioCodecPreference::AutoPreferLowLatency, is_v2);
+    assert_eq!(chosen_v2.encode_type, AudioEncodeType::Lpcm);
+    assert!(chosen_v2.use_v2_header);
+
+    // 4096-byte (1024-sample) LPCM push must chunk into 5 access units (<= 960 bytes each).
+    let mut engine = MiPlayStreamEngine::new(
+        Ipv4Addr::LOCALHOST,
+        true,
+        AudioCodecPreference::AutoPreferLowLatency,
+        0,
+    );
+    engine.start(0).unwrap();
+    let port = engine.control_port();
+    let rx = thread::spawn(move || {
+        let m3 = "wfd_audio_codecs_v2: 3 3 0\r\nwfd_video_formats: none\r\nwfd_client_rtp_ports: RTP/AVP/TCP;interleaved mode=play\r\n";
+        let (mut sock, mut buf, _) = run_virtual_receiver_handshake(port, m3);
+        let mut received_aus = 0usize;
+        while received_aus < 5 {
+            let rtp = read_exact_interleaved_rtp(&mut sock, &mut buf);
+            assert_eq!(rtp[1] & 0x7F, 33);
+            if (rtp[1] & 0x80) != 0 {
+                received_aus += 1;
+            }
+        }
+        assert_eq!(received_aus, 5);
+    });
+    wait_until_streaming(&engine);
+    let pcm_4096 = vec![0x12u8; 4096];
+    engine.push_pcm16(&pcm_4096, 48_000, 0).unwrap();
+    rx.join().unwrap();
+    assert_eq!(engine.stats().access_units, 5);
+    engine.stop();
 }

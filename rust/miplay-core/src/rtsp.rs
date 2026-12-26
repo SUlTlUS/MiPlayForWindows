@@ -1,8 +1,53 @@
 //! Wire codec and source-side state machine for WFD/RTSP (legacy LX06 AAC and HyperOS 2.0 V2/LPCM).
 
 use std::net::Ipv4Addr;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::audio_formats::{AudioCodecPreference, AudioFormats, NegotiatedAudioFormat};
+
+/// Formats Unix epoch seconds into an RFC 1123 UTC date string (`"ddd, dd MMM yyyy HH:mm:ss +0000"`)
+/// using Howard Hinnant's `civil_from_days` algorithm with zero external dependencies.
+pub fn format_utc_date_from_unix_secs(unix_secs: u64) -> String {
+    const DAYS: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+    const MONTHS: [&str; 12] = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun",
+        "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
+    let secs_of_day = unix_secs % 86_400;
+    let z = (unix_secs / 86_400) as i64;
+    let dow = (z + 4).rem_euclid(7) as usize;
+    let z = z + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097) as u64;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = if m <= 2 { y + 1 } else { y };
+    let hh = secs_of_day / 3_600;
+    let mm = (secs_of_day % 3_600) / 60;
+    let ss = secs_of_day % 60;
+    format!(
+        "{}, {:02} {} {:04} {:02}:{:02}:{:02} +0000",
+        DAYS[dow],
+        d,
+        MONTHS[(m - 1) as usize],
+        y,
+        hh,
+        mm,
+        ss
+    )
+}
+
+fn current_utc_date() -> String {
+    let secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    format_utc_date_from_unix_secs(secs)
+}
 
 pub const WFD_TARGET: &str = "rtsp://localhost/wfd1.0";
 pub const SOURCE_PUBLIC_METHODS: &str =
@@ -132,9 +177,14 @@ pub struct WfdSourceRtspSession {
     preference: AudioCodecPreference,
     source_formats: AudioFormats,
     wait_initial_time_offset_ack: bool,
+    wait_runtime_time_offset_ack: bool,
     source_options_ack: bool,
     receiver_options_seen: bool,
+    time_offset_us: Option<u64>,
     next_runtime_cseq: u32,
+    last_written_runtime_time_offset_cseq: u32,
+    pending_runtime_time_offset_cseq: Option<u32>,
+    pending_runtime_time_offset_us: Option<u64>,
     phase: RtspPhase,
     negotiated: NegotiatedAudioFormat,
 }
@@ -147,6 +197,26 @@ impl WfdSourceRtspSession {
         advertise_v2: bool,
         preference: AudioCodecPreference,
         wait_initial_time_offset_ack: bool,
+    ) -> Self {
+        Self::new_with_ack_policy(
+            source_addr,
+            timer_port,
+            session_id,
+            advertise_v2,
+            preference,
+            wait_initial_time_offset_ack,
+            wait_initial_time_offset_ack,
+        )
+    }
+
+    pub fn new_with_ack_policy(
+        source_addr: Ipv4Addr,
+        timer_port: u16,
+        session_id: impl Into<String>,
+        advertise_v2: bool,
+        preference: AudioCodecPreference,
+        wait_initial_time_offset_ack: bool,
+        wait_runtime_time_offset_ack: bool,
     ) -> Self {
         let source_formats = if preference == AudioCodecPreference::AacOnly {
             AudioFormats::aac_only_source()
@@ -161,9 +231,14 @@ impl WfdSourceRtspSession {
             preference,
             source_formats,
             wait_initial_time_offset_ack,
+            wait_runtime_time_offset_ack,
             source_options_ack: false,
             receiver_options_seen: false,
+            time_offset_us: None,
             next_runtime_cseq: 6,
+            last_written_runtime_time_offset_cseq: 0,
+            pending_runtime_time_offset_cseq: None,
+            pending_runtime_time_offset_us: None,
             phase: RtspPhase::Created,
             negotiated: NegotiatedAudioFormat::legacy_aac_48k(),
         }
@@ -171,6 +246,14 @@ impl WfdSourceRtspSession {
 
     pub fn phase(&self) -> RtspPhase {
         self.phase
+    }
+
+    pub fn time_offset_us(&self) -> Option<u64> {
+        self.time_offset_us
+    }
+
+    pub fn runtime_time_offset_pending(&self) -> bool {
+        self.pending_runtime_time_offset_cseq.is_some()
     }
 
     pub fn negotiated_audio_format(&self) -> &NegotiatedAudioFormat {
@@ -186,6 +269,7 @@ impl WfdSourceRtspSession {
         let msg = RtspMessage::encode(
             "OPTIONS * RTSP/1.0",
             &[
+                ("Date", current_utc_date(), true),
                 ("Server", String::new(), true),
                 ("CSeq", "1".to_string(), true),
                 ("Require", "org.wfa.wfd1.0".to_string(), true),
@@ -214,6 +298,36 @@ impl WfdSourceRtspSession {
         if self.phase == RtspPhase::AwaitingTimeOffsetAck && !self.wait_initial_time_offset_ack {
             self.phase = RtspPhase::Ready;
         }
+    }
+
+    pub fn prepare_runtime_time_offset(&mut self, offset_us: u64) -> RtspTransition {
+        if self.phase != RtspPhase::Ready {
+            return self.reject("runtime TIME_OFFSET requires Ready phase");
+        }
+        if self.wait_runtime_time_offset_ack && self.pending_runtime_time_offset_cseq.is_some() {
+            return self.reject("runtime TIME_OFFSET acknowledgement already pending");
+        }
+        let cseq = self.next_runtime_cseq;
+        self.next_runtime_cseq += 1;
+        self.pending_runtime_time_offset_cseq = Some(cseq);
+        self.pending_runtime_time_offset_us = Some(offset_us);
+        self.accept(vec![encode_time_offset(cseq, offset_us)], "prepared runtime TIME_OFFSET")
+    }
+
+    pub fn mark_runtime_time_offset_sent(&mut self) -> RtspTransition {
+        let Some(cseq) = self.pending_runtime_time_offset_cseq else {
+            return self.reject("no pending runtime TIME_OFFSET");
+        };
+        if self.phase != RtspPhase::Ready {
+            return self.reject("runtime TIME_OFFSET requires Ready phase");
+        }
+        if self.wait_runtime_time_offset_ack {
+            return self.accept(vec![], "awaiting runtime TIME_OFFSET ack");
+        }
+        self.time_offset_us = self.pending_runtime_time_offset_us.take();
+        self.last_written_runtime_time_offset_cseq = cseq;
+        self.pending_runtime_time_offset_cseq = None;
+        self.accept(vec![], "runtime TIME_OFFSET sent")
     }
 
     pub fn encode_runtime_time_offset(&mut self, offset_us: u64) -> Vec<u8> {
@@ -324,6 +438,7 @@ impl WfdSourceRtspSession {
         let resp = RtspMessage::encode(
             "RTSP/1.0 200 OK",
             &[
+                ("Date", current_utc_date(), true),
                 ("Server", String::new(), true),
                 ("CSeq", "2".to_string(), true),
                 ("Session", format!("{};timeout=60", self.session_id), true),
@@ -336,12 +451,16 @@ impl WfdSourceRtspSession {
     }
 
     fn on_play(&mut self, msg: &RtspMessage, time_offset_us: u64) -> RtspTransition {
-        if !msg.start_line.starts_with("PLAY ") || msg.cseq() != Some(3) {
-            return self.stop("expected PLAY CSeq 3");
+        if !msg.start_line.starts_with("PLAY ")
+            || msg.cseq() != Some(3)
+            || !self.session_matches(msg.get_header("Session"))
+        {
+            return self.stop("expected PLAY CSeq 3 for assigned session");
         }
         let play_resp = RtspMessage::encode(
             "RTSP/1.0 200 OK",
             &[
+                ("Date", current_utc_date(), true),
                 ("Server", String::new(), true),
                 ("CSeq", "3".to_string(), true),
                 ("Session", format!("{};timeout=60", self.session_id), true),
@@ -349,6 +468,7 @@ impl WfdSourceRtspSession {
             ],
             b"",
         );
+        self.time_offset_us = Some(time_offset_us);
         let time_offset_req = encode_time_offset(5, time_offset_us);
         self.phase = RtspPhase::AwaitingTimeOffsetAck;
         self.accept(vec![play_resp, time_offset_req], "accepted PLAY and sent TIME_OFFSET")
@@ -364,6 +484,28 @@ impl WfdSourceRtspSession {
 
     fn on_ready_message(&mut self, msg: &RtspMessage) -> RtspTransition {
         if msg.start_line.starts_with("RTSP/") {
+            if let Some(cseq) = msg.cseq() {
+                if (!self.wait_initial_time_offset_ack && cseq == 5)
+                    || (!self.wait_runtime_time_offset_ack
+                        && cseq >= 6
+                        && cseq <= self.last_written_runtime_time_offset_cseq)
+                {
+                    if !is_well_formed_rtsp_response(&msg.start_line) {
+                        return self.stop("invalid async TIME_OFFSET response");
+                    }
+                    return self.accept(vec![], "observed async TIME_OFFSET response");
+                }
+                if self.wait_runtime_time_offset_ack
+                    && self.pending_runtime_time_offset_cseq == Some(cseq)
+                {
+                    if !is_ok(msg, cseq) || !msg.body.is_empty() {
+                        return self.stop("expected empty RTSP 200 runtime TIME_OFFSET ack");
+                    }
+                    self.time_offset_us = self.pending_runtime_time_offset_us.take();
+                    self.pending_runtime_time_offset_cseq = None;
+                    return self.accept(vec![], "acknowledged runtime TIME_OFFSET");
+                }
+            }
             return self.accept(vec![], "ignored async response");
         }
         let cseq = match msg.cseq() {
@@ -378,6 +520,11 @@ impl WfdSourceRtspSession {
             "SET_PARAMETER" => self.accept(vec![encode_simple_ok(cseq, &self.session_id)], "SET_PARAMETER ack"),
             _ => self.accept(vec![], "ignored ready-state request"),
         }
+    }
+
+    fn session_matches(&self, value: Option<&str>) -> bool {
+        let Some(v) = value else { return false };
+        v == self.session_id || v.starts_with(&format!("{};", self.session_id))
     }
 
     fn accept(&self, outbound: Vec<Vec<u8>>, note: &str) -> RtspTransition {
@@ -410,8 +557,19 @@ fn is_ok(msg: &RtspMessage, cseq: u32) -> bool {
     msg.start_line == "RTSP/1.0 200 OK" && msg.cseq() == Some(cseq)
 }
 
+fn is_well_formed_rtsp_response(start_line: &str) -> bool {
+    let b = start_line.as_bytes();
+    b.starts_with(b"RTSP/1.0 ")
+        && b.len() >= 12
+        && (b'1'..=b'5').contains(&b[9])
+        && b[10].is_ascii_digit()
+        && b[11].is_ascii_digit()
+        && (b.len() == 12 || b[12] == b' ')
+}
+
 fn encode_options_response(cseq: u32, session_id: Option<&str>) -> Vec<u8> {
     let mut headers = vec![
+        ("Date", current_utc_date(), true),
         ("Server", String::new(), true),
         ("CSeq", cseq.to_string(), true),
     ];
@@ -426,6 +584,7 @@ fn encode_simple_ok(cseq: u32, session_id: &str) -> Vec<u8> {
     RtspMessage::encode(
         "RTSP/1.0 200 OK",
         &[
+            ("Date", current_utc_date(), true),
             ("Server", String::new(), true),
             ("CSeq", cseq.to_string(), true),
             ("Session", format!("{};timeout=60", session_id), true),
@@ -439,6 +598,7 @@ fn encode_params_request(method: &str, cseq: u32, body: &[u8]) -> Vec<u8> {
     RtspMessage::encode(
         &format!("{} {} RTSP/1.0", method, WFD_TARGET),
         &[
+            ("Date", current_utc_date(), true),
             ("Server", String::new(), true),
             ("CSeq", cseq.to_string(), true),
             ("Content-Type", "text/parameters".to_string(), true),
@@ -452,6 +612,7 @@ fn encode_time_offset(cseq: u32, offset_us: u64) -> Vec<u8> {
     RtspMessage::encode(
         &format!("TIME_OFFSET {} RTSP/1.0", WFD_TARGET),
         &[
+            ("Date", current_utc_date(), true),
             ("Server", String::new(), true),
             ("CSeq", cseq.to_string(), true),
             ("Content-Type", "text/parameters".to_string(), true),

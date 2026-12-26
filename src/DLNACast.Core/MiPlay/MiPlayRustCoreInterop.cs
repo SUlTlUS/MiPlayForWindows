@@ -43,6 +43,17 @@ public struct MiPlayRustDlnaStats
     public ulong BytesSent;
 }
 
+[StructLayout(LayoutKind.Sequential)]
+public struct MiPlayRustPcmRingStats
+{
+    public ulong BufferedFrames;
+    public ulong BufferedMs;
+    public ulong Overruns;
+    public ulong Underruns;
+    public ulong FramesWritten;
+    public ulong FramesRead;
+}
+
 /// <summary>
 /// Safe P/Invoke bridge into the native zero-GC Rust core (`miplay_core.dll`).
 /// Supports format negotiation, AAC/LPCM MPEG-TS muxing, ClockSync drift regression,
@@ -155,6 +166,21 @@ public static class MiPlayRustCore
         return output[..(int)written];
     }
 
+    public static string DeriveSafetyType1Key(string stringA, ushort valueA, string stringB, ushort valueB)
+    {
+        ArgumentNullException.ThrowIfNull(stringA);
+        ArgumentNullException.ThrowIfNull(stringB);
+        var aBytes = Encoding.UTF8.GetBytes(stringA);
+        var bBytes = Encoding.UTF8.GetBytes(stringB);
+        var output = new byte[32];
+        var rc = miplay_safety_derive_type1(aBytes, (nuint)aBytes.Length, valueA, bBytes, (nuint)bBytes.Length, valueB, output);
+        if (rc != 0)
+        {
+            throw new InvalidOperationException($"Rust miplay_safety_derive_type1 failed with code {rc}.");
+        }
+        return Encoding.ASCII.GetString(output);
+    }
+
     public static byte[] BuildMdnsPtrQuery(string serviceName)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(serviceName);
@@ -176,6 +202,291 @@ public static class MiPlayRustCore
         if (rc != 0)
         {
             throw new InvalidOperationException($"Rust miplay_command_encode failed with code {rc}.");
+        }
+        return output[..(int)written];
+    }
+
+    public static byte[] CreateWfdTimerResponse(
+        ReadOnlySpan<byte> request,
+        ulong receiveTimestampUs,
+        ulong sendTimestampUs,
+        bool tabletLayout = true)
+    {
+        var input = request.ToArray();
+        var output = new byte[MiPlayWfdTimerPacketCodec.PacketLength];
+        var rc = miplay_timer_create_response(
+            input,
+            (nuint)input.Length,
+            receiveTimestampUs,
+            sendTimestampUs,
+            tabletLayout ? 0u : 1u,
+            output);
+        if (rc != 0)
+        {
+            throw new InvalidOperationException($"Rust miplay_timer_create_response failed with code {rc}.");
+        }
+        return output;
+    }
+
+    public static string ComputeSafetyHmacHex(
+        string message,
+        string key,
+        MiPlaySafetyHashAlgorithm algorithm)
+    {
+        ArgumentNullException.ThrowIfNull(message);
+        ArgumentNullException.ThrowIfNull(key);
+        var msgBytes = Encoding.UTF8.GetBytes(message);
+        var keyBytes = Encoding.UTF8.GetBytes(key);
+        var output = new byte[64];
+        var rc = miplay_safety_hmac(
+            (uint)algorithm,
+            msgBytes,
+            (nuint)msgBytes.Length,
+            keyBytes,
+            (nuint)keyBytes.Length,
+            output,
+            (nuint)output.Length,
+            out var written);
+        if (rc != 0)
+        {
+            throw new InvalidOperationException($"Rust miplay_safety_hmac failed with code {rc}.");
+        }
+        return Encoding.ASCII.GetString(output, 0, (int)written);
+    }
+
+    public static byte[] EncodeSafetyInfoOffer(MiPlaySafetyInfoOffer offer)
+    {
+        ArgumentNullException.ThrowIfNull(offer);
+        var output = new byte[256];
+        var rc = miplay_safety_info_encode_offer(
+            offer.AuthKeyTypes,
+            offer.AuthAlgorithmTypes,
+            offer.IntegrityTypes,
+            offer.AesKeyTypes,
+            offer.AesIvTypes,
+            output,
+            (nuint)output.Length,
+            out var written);
+        if (rc != 0)
+        {
+            throw new InvalidOperationException($"Rust miplay_safety_info_encode_offer failed with code {rc}.");
+        }
+        return output[..(int)written];
+    }
+
+    public static byte[] CreateSafetyAuthChallengeJson(ulong timestampUs)
+    {
+        var output = new byte[128];
+        var rc = miplay_safety_auth_create_challenge(timestampUs, output, (nuint)output.Length, out var written);
+        if (rc != 0)
+        {
+            throw new InvalidOperationException($"Rust miplay_safety_auth_create_challenge failed with code {rc}.");
+        }
+        return output[..(int)written];
+    }
+
+    public static byte[] CreateSafetyAuthAckJson(
+        string peerAuthMessage,
+        string authKey,
+        MiPlaySafetyHashAlgorithm algorithm)
+    {
+        ArgumentException.ThrowIfNullOrEmpty(peerAuthMessage);
+        ArgumentException.ThrowIfNullOrEmpty(authKey);
+        var peerBytes = Encoding.UTF8.GetBytes(peerAuthMessage);
+        var keyBytes = Encoding.UTF8.GetBytes(authKey);
+        var output = new byte[256];
+        var rc = miplay_safety_auth_create_ack(
+            peerBytes,
+            (nuint)peerBytes.Length,
+            keyBytes,
+            (nuint)keyBytes.Length,
+            (uint)algorithm,
+            output,
+            (nuint)output.Length,
+            out var written);
+        if (rc != 0)
+        {
+            throw new InvalidOperationException($"Rust miplay_safety_auth_create_ack failed with code {rc}.");
+        }
+        return output[..(int)written];
+    }
+
+    public static bool VerifySafetyAuthAckJson(
+        string localAuthMessage,
+        string authKey,
+        MiPlaySafetyHashAlgorithm algorithm,
+        ReadOnlySpan<byte> ackJson)
+    {
+        ArgumentException.ThrowIfNullOrEmpty(localAuthMessage);
+        ArgumentException.ThrowIfNullOrEmpty(authKey);
+        var localBytes = Encoding.UTF8.GetBytes(localAuthMessage);
+        var keyBytes = Encoding.UTF8.GetBytes(authKey);
+        var ackBytes = ackJson.ToArray();
+        var rc = miplay_safety_auth_verify_ack(
+            localBytes,
+            (nuint)localBytes.Length,
+            keyBytes,
+            (nuint)keyBytes.Length,
+            (uint)algorithm,
+            ackBytes,
+            (nuint)ackBytes.Length);
+        return rc == 1;
+    }
+
+    public static string ParseMdnsResponseJson(ReadOnlySpan<byte> packet)
+    {
+        var input = packet.ToArray();
+        var output = new byte[Math.Max(1024, input.Length * 8)];
+        var rc = miplay_parse_mdns_response_json(input, (nuint)input.Length, output, (nuint)output.Length, out var written);
+        if (rc == -3)
+        {
+            output = new byte[(int)written];
+            rc = miplay_parse_mdns_response_json(input, (nuint)input.Length, output, (nuint)output.Length, out written);
+        }
+        if (rc != 0)
+        {
+            throw new InvalidOperationException($"Rust miplay_parse_mdns_response_json failed with code {rc}.");
+        }
+        return Encoding.UTF8.GetString(output, 0, (int)written);
+    }
+
+    public static byte[] MuxCodecToTs(
+        MiPlayAudioEncodeType encodeType,
+        ReadOnlySpan<byte> payload,
+        int sampleRate,
+        ulong pts90Khz,
+        ulong? pcr90Khz = null,
+        ushort pcrExt = 0)
+    {
+        var input = payload.ToArray();
+        var output = new byte[Math.Max(1024, ((input.Length / 184) + 8) * 188)];
+        var rc = miplay_mux_codec_to_ts(
+            (uint)encodeType,
+            input,
+            (nuint)input.Length,
+            (uint)sampleRate,
+            pts90Khz,
+            pcr90Khz.HasValue ? 1u : 0u,
+            pcr90Khz ?? 0,
+            pcrExt,
+            output,
+            (nuint)output.Length,
+            out var written);
+        if (rc != 0)
+        {
+            throw new InvalidOperationException($"Rust miplay_mux_codec_to_ts failed with code {rc}.");
+        }
+        return output[..(int)written];
+    }
+
+    public static byte[] EncodeCoapMessage(MiPlayCoapMessage message)
+    {
+        ArgumentNullException.ThrowIfNull(message);
+        var val = message.Value.Length == 0 ? null : message.Value;
+        var hash = message.IdHash.Length == 0 ? null : message.IdHash;
+        var output = new byte[Math.Max(128, (message.Value.Length + message.IdHash.Length + 64))];
+        var rc = miplay_coap_encode_message(
+            (uint)message.Type,
+            message.TargetId,
+            val,
+            (nuint)message.Value.Length,
+            message.Ip,
+            message.Port,
+            hash,
+            (nuint)message.IdHash.Length,
+            output,
+            (nuint)output.Length,
+            out var written);
+        if (rc != 0)
+        {
+            throw new InvalidOperationException($"Rust miplay_coap_encode_message failed with code {rc}.");
+        }
+        return output[..(int)written];
+    }
+
+    public static string DecodeDeviceInfoToJson(ReadOnlySpan<byte> payload)
+    {
+        var input = payload.ToArray();
+        var output = new byte[Math.Max(512, input.Length * 4)];
+        var rc = miplay_device_info_decode_json(input, (nuint)input.Length, output, (nuint)output.Length, out var written);
+        if (rc == -3)
+        {
+            output = new byte[(int)written];
+            rc = miplay_device_info_decode_json(input, (nuint)input.Length, output, (nuint)output.Length, out written);
+        }
+        if (rc != 0)
+        {
+            throw new InvalidOperationException($"Rust miplay_device_info_decode_json failed with code {rc}.");
+        }
+        return Encoding.UTF8.GetString(output, 0, (int)written);
+    }
+
+    public static byte[] EncodeAddMirrorPayload(IPAddress senderAddress, int mediaPort)
+    {
+        ArgumentNullException.ThrowIfNull(senderAddress);
+        var bytes = senderAddress.GetAddressBytes();
+        if (bytes.Length != 4) throw new NotSupportedException("IPv4 only.");
+        var ipBe = BinaryPrimitives.ReadUInt32BigEndian(bytes);
+        var output = new byte[128];
+        var rc = miplay_encode_add_mirror(ipBe, checked((ushort)mediaPort), output, (nuint)output.Length, out var written);
+        if (rc != 0)
+        {
+            throw new InvalidOperationException($"Rust miplay_encode_add_mirror failed with code {rc}.");
+        }
+        return output[..(int)written];
+    }
+
+    public static byte[] RoutePcm16Stereo(ReadOnlySpan<byte> pcm16Le, uint route)
+    {
+        var input = pcm16Le.ToArray();
+        var output = new byte[input.Length];
+        var rc = miplay_pcm_route_stereo(input, (nuint)input.Length, route, output, (nuint)output.Length, out var written);
+        if (rc != 0)
+        {
+            throw new InvalidOperationException($"Rust miplay_pcm_route_stereo failed with code {rc}.");
+        }
+        return output[..(int)written];
+    }
+
+    public static byte[] ResamplePcm16Stereo(ReadOnlySpan<byte> pcm16Le, int srcRate, int dstRate)
+    {
+        var input = pcm16Le.ToArray();
+        var estBytes = Math.Max(16, (int)(((long)input.Length * dstRate / Math.Max(1, srcRate)) + 64));
+        var output = new byte[estBytes];
+        var rc = miplay_pcm_resample_stereo(input, (nuint)input.Length, (uint)srcRate, (uint)dstRate, output, (nuint)output.Length, out var written);
+        if (rc == -3)
+        {
+            output = new byte[(int)written];
+            rc = miplay_pcm_resample_stereo(input, (nuint)input.Length, (uint)srcRate, (uint)dstRate, output, (nuint)output.Length, out written);
+        }
+        if (rc != 0)
+        {
+            throw new InvalidOperationException($"Rust miplay_pcm_resample_stereo failed with code {rc}.");
+        }
+        return output[..(int)written];
+    }
+
+    public static byte[] EncodeCoapPostPacket(ushort messageId, ReadOnlySpan<byte> token, string uriPath, ReadOnlySpan<byte> payload)
+    {
+        ArgumentNullException.ThrowIfNull(uriPath);
+        var tokArr = token.Length == 0 ? null : token.ToArray();
+        var pathArr = Encoding.UTF8.GetBytes(uriPath);
+        var payArr = payload.Length == 0 ? null : payload.ToArray();
+        var output = new byte[Math.Max(128, pathArr.Length + payload.Length + 64)];
+        var rc = miplay_coap_packet_encode_post(
+            messageId,
+            tokArr,
+            (nuint)token.Length,
+            pathArr,
+            (nuint)pathArr.Length,
+            payArr,
+            (nuint)payload.Length,
+            output,
+            (nuint)output.Length,
+            out var written);
+        if (rc != 0)
+        {
+            throw new InvalidOperationException($"Rust miplay_coap_packet_encode_post failed with code {rc}.");
         }
         return output[..(int)written];
     }
@@ -371,6 +682,329 @@ public static class MiPlayRustCore
 
     [DllImport(LibraryName, CallingConvention = CallingConvention.Cdecl)]
     internal static extern void miplay_dlna_server_destroy(IntPtr handle);
+
+    [DllImport(LibraryName, CallingConvention = CallingConvention.Cdecl)]
+    internal static extern IntPtr miplay_hub_create(ulong lateJoinBackfillUs);
+
+    [DllImport(LibraryName, CallingConvention = CallingConvention.Cdecl)]
+    internal static extern int miplay_hub_add_member(
+        IntPtr hub,
+        ulong memberId,
+        uint bindIpv4Be,
+        uint advertiseV2,
+        uint preference,
+        ulong initialTimeOffsetUs,
+        ushort requestedControlPort,
+        out ushort outControlPort,
+        out ushort outTimerPort);
+
+    [DllImport(LibraryName, CallingConvention = CallingConvention.Cdecl)]
+    internal static extern int miplay_hub_connect_member_control(
+        IntPtr hub,
+        ulong memberId,
+        uint receiverIpv4Be,
+        ushort controlPort);
+
+    [DllImport(LibraryName, CallingConvention = CallingConvention.Cdecl)]
+    internal static extern int miplay_hub_remove_member(IntPtr hub, ulong memberId);
+
+    [DllImport(LibraryName, CallingConvention = CallingConvention.Cdecl)]
+    internal static extern nuint miplay_hub_member_count(IntPtr hub);
+
+    [DllImport(LibraryName, CallingConvention = CallingConvention.Cdecl)]
+    internal static extern uint miplay_hub_member_state(IntPtr hub, ulong memberId);
+
+    [DllImport(LibraryName, CallingConvention = CallingConvention.Cdecl)]
+    internal static extern int miplay_hub_broadcast_adts(
+        IntPtr hub,
+        byte[] adts,
+        nuint adtsLen,
+        ulong ptsUs);
+
+    [DllImport(LibraryName, CallingConvention = CallingConvention.Cdecl)]
+    internal static extern int miplay_hub_broadcast_pcm16(
+        IntPtr hub,
+        byte[] pcm,
+        nuint pcmLen,
+        uint sampleRate,
+        ulong ptsUs);
+
+    [DllImport(LibraryName, CallingConvention = CallingConvention.Cdecl)]
+    internal static extern void miplay_hub_pause_all(IntPtr hub);
+
+    [DllImport(LibraryName, CallingConvention = CallingConvention.Cdecl)]
+    internal static extern void miplay_hub_resume_all(IntPtr hub);
+
+    [DllImport(LibraryName, CallingConvention = CallingConvention.Cdecl)]
+    internal static extern void miplay_hub_stop_all(IntPtr hub);
+
+    [DllImport(LibraryName, CallingConvention = CallingConvention.Cdecl)]
+    internal static extern void miplay_hub_destroy(IntPtr hub);
+
+    [DllImport(LibraryName, CallingConvention = CallingConvention.Cdecl)]
+    internal static extern int miplay_safety_derive_type1(
+        byte[] strA,
+        nuint strALen,
+        ushort valA,
+        byte[] strB,
+        nuint strBLen,
+        ushort valB,
+        byte[] outHex32);
+
+    [DllImport(LibraryName, CallingConvention = CallingConvention.Cdecl)]
+    internal static extern IntPtr miplay_safety_cipher_create(
+        byte[] key16,
+        byte[] encIv16,
+        byte[] decIv16);
+
+    [DllImport(LibraryName, CallingConvention = CallingConvention.Cdecl)]
+    internal static extern int miplay_safety_cipher_encrypt_v1(
+        IntPtr handle,
+        byte[]? plain,
+        nuint plainLen,
+        byte[] outBuf,
+        nuint outCap,
+        out nuint outLen);
+
+    [DllImport(LibraryName, CallingConvention = CallingConvention.Cdecl)]
+    internal static extern int miplay_safety_cipher_decrypt_v1(
+        IntPtr handle,
+        byte[] data,
+        nuint dataLen,
+        byte[] outBuf,
+        nuint outCap,
+        out nuint outLen);
+
+    [DllImport(LibraryName, CallingConvention = CallingConvention.Cdecl)]
+    internal static extern void miplay_safety_cipher_destroy(IntPtr handle);
+
+    [DllImport(LibraryName, CallingConvention = CallingConvention.Cdecl)]
+    internal static extern int miplay_timer_create_response(
+        byte[] req,
+        nuint reqLen,
+        ulong recvUs,
+        ulong sendUs,
+        uint layout,
+        byte[] out40);
+
+    [DllImport(LibraryName, CallingConvention = CallingConvention.Cdecl)]
+    internal static extern int miplay_engine_update_time_offset(IntPtr handle, ulong offsetUs);
+
+    [DllImport(LibraryName, CallingConvention = CallingConvention.Cdecl)]
+    internal static extern int miplay_engine_enable_control_safety(
+        IntPtr handle,
+        byte[] key16,
+        byte[] encIv16,
+        byte[] decIv16);
+
+    [DllImport(LibraryName, CallingConvention = CallingConvention.Cdecl)]
+    internal static extern int miplay_safety_hmac(
+        uint alg,
+        byte[] msg,
+        nuint msgLen,
+        byte[] key,
+        nuint keyLen,
+        byte[] outBuf,
+        nuint outCap,
+        out nuint outLen);
+
+    [DllImport(LibraryName, CallingConvention = CallingConvention.Cdecl)]
+    internal static extern int miplay_safety_info_encode_offer(
+        uint authKeyTypes,
+        uint authAlgTypes,
+        uint integrityTypes,
+        uint aesKeyTypes,
+        uint aesIvTypes,
+        byte[] outBuf,
+        nuint outCap,
+        out nuint outLen);
+
+    [DllImport(LibraryName, CallingConvention = CallingConvention.Cdecl)]
+    internal static extern int miplay_safety_auth_create_challenge(
+        ulong timestampUs,
+        byte[] outBuf,
+        nuint outCap,
+        out nuint outLen);
+
+    [DllImport(LibraryName, CallingConvention = CallingConvention.Cdecl)]
+    internal static extern int miplay_safety_auth_create_ack(
+        byte[] peerMsg,
+        nuint peerMsgLen,
+        byte[] key,
+        nuint keyLen,
+        uint alg,
+        byte[] outBuf,
+        nuint outCap,
+        out nuint outLen);
+
+    [DllImport(LibraryName, CallingConvention = CallingConvention.Cdecl)]
+    internal static extern int miplay_safety_auth_verify_ack(
+        byte[] localMsg,
+        nuint localMsgLen,
+        byte[] key,
+        nuint keyLen,
+        uint alg,
+        byte[] ackJson,
+        nuint ackJsonLen);
+
+    [DllImport(LibraryName, CallingConvention = CallingConvention.Cdecl)]
+    internal static extern IntPtr miplay_audio_cipher_create(byte[] key16, byte[] iv16);
+
+    [DllImport(LibraryName, CallingConvention = CallingConvention.Cdecl)]
+    internal static extern int miplay_audio_cipher_encrypt(
+        IntPtr handle,
+        byte[]? input,
+        nuint inputLen,
+        byte[] outIv16,
+        byte[] outBuf,
+        nuint outCap,
+        out nuint outLen);
+
+    [DllImport(LibraryName, CallingConvention = CallingConvention.Cdecl)]
+    internal static extern int miplay_audio_cipher_decrypt(
+        IntPtr handle,
+        byte[]? input,
+        nuint inputLen,
+        byte[] outBuf,
+        nuint outCap,
+        out nuint outLen);
+
+    [DllImport(LibraryName, CallingConvention = CallingConvention.Cdecl)]
+    internal static extern void miplay_audio_cipher_destroy(IntPtr handle);
+
+    [DllImport(LibraryName, CallingConvention = CallingConvention.Cdecl)]
+    internal static extern int miplay_hub_update_time_offset_all(IntPtr hub, ulong offsetUs);
+
+    [DllImport(LibraryName, CallingConvention = CallingConvention.Cdecl)]
+    internal static extern int miplay_hub_set_member_volume(IntPtr hub, ulong memberId, uint volume);
+
+    [DllImport(LibraryName, CallingConvention = CallingConvention.Cdecl)]
+    internal static extern int miplay_hub_get_member_stats(
+        IntPtr hub,
+        ulong memberId,
+        out MiPlayRustEngineStats outStats);
+
+    [DllImport(LibraryName, CallingConvention = CallingConvention.Cdecl)]
+    internal static extern int miplay_parse_mdns_response_json(
+        byte[] pkt,
+        nuint pktLen,
+        byte[] outBuf,
+        nuint outCap,
+        out nuint outLen);
+
+    [DllImport(LibraryName, CallingConvention = CallingConvention.Cdecl)]
+    internal static extern int miplay_mux_codec_to_ts(
+        uint encodeType,
+        byte[] payload,
+        nuint payloadLen,
+        uint sampleRate,
+        ulong pts90Khz,
+        uint includePcr,
+        ulong pcr90Khz,
+        ushort pcrExt,
+        byte[] outBuf,
+        nuint outCap,
+        out nuint outLen);
+
+    [DllImport(LibraryName, CallingConvention = CallingConvention.Cdecl)]
+    internal static extern int miplay_coap_encode_message(
+        uint msgType,
+        int targetId,
+        byte[]? value,
+        nuint valueLen,
+        int ip,
+        int port,
+        byte[]? idHash,
+        nuint idHashLen,
+        byte[] outBuf,
+        nuint outCap,
+        out nuint outLen);
+
+    [DllImport(LibraryName, CallingConvention = CallingConvention.Cdecl)]
+    internal static extern int miplay_device_info_decode_json(
+        byte[] payload,
+        nuint payloadLen,
+        byte[] outBuf,
+        nuint outCap,
+        out nuint outLen);
+
+    [DllImport(LibraryName, CallingConvention = CallingConvention.Cdecl)]
+    internal static extern int miplay_encode_add_mirror(
+        uint senderIpv4Be,
+        ushort mediaPort,
+        byte[] outBuf,
+        nuint outCap,
+        out nuint outLen);
+
+    [DllImport(LibraryName, CallingConvention = CallingConvention.Cdecl)]
+    internal static extern int miplay_engine_last_error(
+        IntPtr handle,
+        byte[] outBuf,
+        nuint outCap,
+        out nuint outLen);
+
+    [DllImport(LibraryName, CallingConvention = CallingConvention.Cdecl)]
+    internal static extern int miplay_pcm_route_stereo(
+        byte[] input,
+        nuint inputLen,
+        uint route,
+        byte[] outBuf,
+        nuint outCap,
+        out nuint outLen);
+
+    [DllImport(LibraryName, CallingConvention = CallingConvention.Cdecl)]
+    internal static extern int miplay_pcm_resample_stereo(
+        byte[] input,
+        nuint inputLen,
+        uint srcRate,
+        uint dstRate,
+        byte[] outBuf,
+        nuint outCap,
+        out nuint outLen);
+
+    [DllImport(LibraryName, CallingConvention = CallingConvention.Cdecl)]
+    internal static extern IntPtr miplay_pcm_ring_create(
+        nuint frameBytes,
+        uint sampleRate,
+        nuint maxFrames,
+        uint route);
+
+    [DllImport(LibraryName, CallingConvention = CallingConvention.Cdecl)]
+    internal static extern int miplay_pcm_ring_write(
+        IntPtr handle,
+        byte[] pcm,
+        nuint pcmLen,
+        ulong ptsUs);
+
+    [DllImport(LibraryName, CallingConvention = CallingConvention.Cdecl)]
+    internal static extern int miplay_pcm_ring_read(
+        IntPtr handle,
+        ulong timeoutMs,
+        byte[] outBuf,
+        nuint outCap,
+        out ulong outPtsUs,
+        out uint outUnderrun);
+
+    [DllImport(LibraryName, CallingConvention = CallingConvention.Cdecl)]
+    internal static extern int miplay_pcm_ring_get_stats(
+        IntPtr handle,
+        out MiPlayRustPcmRingStats outStats);
+
+    [DllImport(LibraryName, CallingConvention = CallingConvention.Cdecl)]
+    internal static extern void miplay_pcm_ring_destroy(IntPtr handle);
+
+    [DllImport(LibraryName, CallingConvention = CallingConvention.Cdecl)]
+    internal static extern int miplay_coap_packet_encode_post(
+        ushort msgId,
+        byte[]? token,
+        nuint tokenLen,
+        byte[] path,
+        nuint pathLen,
+        byte[]? payload,
+        nuint payloadLen,
+        byte[] outBuf,
+        nuint outCap,
+        out nuint outLen);
 }
 
 public sealed class MiPlayRustClockSync : IDisposable
@@ -468,14 +1102,26 @@ public sealed class MiPlayRustStreamEngine : IDisposable
     {
         ThrowIfDisposed();
         var rc = MiPlayRustCore.miplay_engine_push_adts(_handle, adts, (nuint)adts.Length, ptsUs);
-        if (rc != 0) throw new InvalidOperationException($"Rust miplay_engine_push_adts failed with code {rc}.");
+        if (rc != 0)
+        {
+            var detail = GetLastError();
+            throw new InvalidOperationException(string.IsNullOrEmpty(detail)
+                ? $"Rust miplay_engine_push_adts failed with code {rc}."
+                : $"Rust miplay_engine_push_adts failed with code {rc}: {detail}");
+        }
     }
 
     public void PushPcm16(byte[] pcm16Le, int sampleRate, ulong ptsUs)
     {
         ThrowIfDisposed();
         var rc = MiPlayRustCore.miplay_engine_push_pcm16(_handle, pcm16Le, (nuint)pcm16Le.Length, (uint)sampleRate, ptsUs);
-        if (rc != 0) throw new InvalidOperationException($"Rust miplay_engine_push_pcm16 failed with code {rc}.");
+        if (rc != 0)
+        {
+            var detail = GetLastError();
+            throw new InvalidOperationException(string.IsNullOrEmpty(detail)
+                ? $"Rust miplay_engine_push_pcm16 failed with code {rc}."
+                : $"Rust miplay_engine_push_pcm16 failed with code {rc}: {detail}");
+        }
     }
 
     public MiPlayRustEngineStats GetStats()
@@ -548,6 +1194,39 @@ public sealed class MiPlayRustStreamEngine : IDisposable
             var vol = MiPlayRustCore.miplay_engine_get_volume(_handle);
             return vol >= 0 ? vol : null;
         }
+    }
+
+    public void UpdateTimeOffsetUs(ulong offsetUs)
+    {
+        ThrowIfDisposed();
+        var rc = MiPlayRustCore.miplay_engine_update_time_offset(_handle, offsetUs);
+        if (rc != 0) throw new InvalidOperationException($"Rust miplay_engine_update_time_offset failed with code {rc}.");
+    }
+
+    public void EnableControlSafety(
+        ReadOnlySpan<byte> aesKey,
+        ReadOnlySpan<byte> encryptIv,
+        ReadOnlySpan<byte> decryptIv)
+    {
+        if (aesKey.Length != 16) throw new ArgumentException("AES key must be 16 bytes.", nameof(aesKey));
+        if (encryptIv.Length != 16) throw new ArgumentException("Encrypt IV must be 16 bytes.", nameof(encryptIv));
+        if (decryptIv.Length != 16) throw new ArgumentException("Decrypt IV must be 16 bytes.", nameof(decryptIv));
+        ThrowIfDisposed();
+        var rc = MiPlayRustCore.miplay_engine_enable_control_safety(
+            _handle,
+            aesKey.ToArray(),
+            encryptIv.ToArray(),
+            decryptIv.ToArray());
+        if (rc != 0) throw new InvalidOperationException($"Rust miplay_engine_enable_control_safety failed with code {rc}.");
+    }
+
+    public string GetLastError()
+    {
+        if (_handle == IntPtr.Zero) return string.Empty;
+        var buf = new byte[512];
+        var rc = MiPlayRustCore.miplay_engine_last_error(_handle, buf, (nuint)buf.Length, out var written);
+        if (rc != 0 || written == 0) return string.Empty;
+        return Encoding.UTF8.GetString(buf, 0, (int)written);
     }
 
     public void Stop()
@@ -637,5 +1316,322 @@ public sealed class MiPlayRustDlnaServer : IDisposable
     {
         var h = Interlocked.Exchange(ref _handle, IntPtr.Zero);
         if (h != IntPtr.Zero) MiPlayRustCore.miplay_dlna_server_destroy(h);
+    }
+}
+
+public sealed class MiPlayRustMultiRoomHub : IDisposable
+{
+    private IntPtr _handle;
+
+    public MiPlayRustMultiRoomHub(ulong lateJoinBackfillUs = 250_000)
+    {
+        _ = MiPlayRustCore.IsAvailable;
+        _handle = MiPlayRustCore.miplay_hub_create(lateJoinBackfillUs);
+        if (_handle == IntPtr.Zero)
+        {
+            throw new InvalidOperationException("Failed to create Rust MiPlayMultiRoomHub.");
+        }
+    }
+
+    public int MemberCount
+    {
+        get
+        {
+            if (_handle == IntPtr.Zero) return 0;
+            return (int)MiPlayRustCore.miplay_hub_member_count(_handle);
+        }
+    }
+
+    public (ushort ControlPort, ushort TimerPort) AddMember(
+        ulong memberId,
+        IPAddress bindAddress,
+        bool advertiseV2 = true,
+        MiPlayAudioCodecPreference preference = MiPlayAudioCodecPreference.AutoPreferLowLatency,
+        ulong initialTimeOffsetUs = 0,
+        ushort requestedControlPort = 0)
+    {
+        ArgumentNullException.ThrowIfNull(bindAddress);
+        ThrowIfDisposed();
+        var bytes = bindAddress.GetAddressBytes();
+        if (bytes.Length != 4) throw new NotSupportedException("IPv4 only.");
+        var ipBe = BinaryPrimitives.ReadUInt32BigEndian(bytes);
+        var rc = MiPlayRustCore.miplay_hub_add_member(
+            _handle,
+            memberId,
+            ipBe,
+            advertiseV2 ? 1u : 0u,
+            (uint)preference,
+            initialTimeOffsetUs,
+            requestedControlPort,
+            out var ctrlPort,
+            out var timerPort);
+        if (rc != 0) throw new InvalidOperationException($"Rust miplay_hub_add_member failed with code {rc}.");
+        return (ctrlPort, timerPort);
+    }
+
+    public void ConnectMemberControl(ulong memberId, IPAddress receiverAddress, int controlPort)
+    {
+        ArgumentNullException.ThrowIfNull(receiverAddress);
+        ThrowIfDisposed();
+        var bytes = receiverAddress.GetAddressBytes();
+        if (bytes.Length != 4) throw new NotSupportedException("IPv4 only.");
+        var ipBe = BinaryPrimitives.ReadUInt32BigEndian(bytes);
+        var rc = MiPlayRustCore.miplay_hub_connect_member_control(_handle, memberId, ipBe, checked((ushort)controlPort));
+        if (rc != 0) throw new InvalidOperationException($"Rust miplay_hub_connect_member_control failed with code {rc}.");
+    }
+
+    public void RemoveMember(ulong memberId)
+    {
+        if (_handle != IntPtr.Zero) MiPlayRustCore.miplay_hub_remove_member(_handle, memberId);
+    }
+
+    public MiPlayRustEngineState GetMemberState(ulong memberId)
+    {
+        ThrowIfDisposed();
+        return (MiPlayRustEngineState)MiPlayRustCore.miplay_hub_member_state(_handle, memberId);
+    }
+
+    public int BroadcastAdts(byte[] adts, ulong ptsUs)
+    {
+        ArgumentNullException.ThrowIfNull(adts);
+        ThrowIfDisposed();
+        return MiPlayRustCore.miplay_hub_broadcast_adts(_handle, adts, (nuint)adts.Length, ptsUs);
+    }
+
+    public int BroadcastPcm16(byte[] pcm16Le, int sampleRate, ulong ptsUs)
+    {
+        ArgumentNullException.ThrowIfNull(pcm16Le);
+        ThrowIfDisposed();
+        return MiPlayRustCore.miplay_hub_broadcast_pcm16(_handle, pcm16Le, (nuint)pcm16Le.Length, (uint)sampleRate, ptsUs);
+    }
+
+    public void PauseAll()
+    {
+        if (_handle != IntPtr.Zero) MiPlayRustCore.miplay_hub_pause_all(_handle);
+    }
+
+    public void ResumeAll()
+    {
+        if (_handle != IntPtr.Zero) MiPlayRustCore.miplay_hub_resume_all(_handle);
+    }
+
+    public void StopAll()
+    {
+        if (_handle != IntPtr.Zero) MiPlayRustCore.miplay_hub_stop_all(_handle);
+    }
+
+    public int UpdateTimeOffsetAll(ulong offsetUs)
+    {
+        ThrowIfDisposed();
+        return MiPlayRustCore.miplay_hub_update_time_offset_all(_handle, offsetUs);
+    }
+
+    public void SetMemberVolume(ulong memberId, int volume)
+    {
+        if (volume is < 0 or > 100) throw new ArgumentOutOfRangeException(nameof(volume));
+        ThrowIfDisposed();
+        var rc = MiPlayRustCore.miplay_hub_set_member_volume(_handle, memberId, (uint)volume);
+        if (rc != 0) throw new InvalidOperationException($"Rust miplay_hub_set_member_volume failed with code {rc}.");
+    }
+
+    public MiPlayRustEngineStats GetMemberStats(ulong memberId)
+    {
+        ThrowIfDisposed();
+        var rc = MiPlayRustCore.miplay_hub_get_member_stats(_handle, memberId, out var stats);
+        if (rc != 0) throw new InvalidOperationException($"Rust miplay_hub_get_member_stats failed with code {rc}.");
+        return stats;
+    }
+
+    private void ThrowIfDisposed()
+    {
+        if (_handle == IntPtr.Zero) throw new ObjectDisposedException(nameof(MiPlayRustMultiRoomHub));
+    }
+
+    public void Dispose()
+    {
+        var h = Interlocked.Exchange(ref _handle, IntPtr.Zero);
+        if (h != IntPtr.Zero) MiPlayRustCore.miplay_hub_destroy(h);
+    }
+}
+
+public sealed class MiPlayRustSafetyCipher : IDisposable
+{
+    private IntPtr _handle;
+
+    public MiPlayRustSafetyCipher(ReadOnlySpan<byte> aesKey, ReadOnlySpan<byte> encryptIv, ReadOnlySpan<byte> decryptIv)
+    {
+        if (aesKey.Length != 16) throw new ArgumentException("AES key must be 16 bytes.", nameof(aesKey));
+        if (encryptIv.Length != 16) throw new ArgumentException("Encrypt IV must be 16 bytes.", nameof(encryptIv));
+        if (decryptIv.Length != 16) throw new ArgumentException("Decrypt IV must be 16 bytes.", nameof(decryptIv));
+        _ = MiPlayRustCore.IsAvailable;
+        _handle = MiPlayRustCore.miplay_safety_cipher_create(aesKey.ToArray(), encryptIv.ToArray(), decryptIv.ToArray());
+        if (_handle == IntPtr.Zero)
+        {
+            throw new InvalidOperationException("Failed to create Rust SafetyDataSessionCipher.");
+        }
+    }
+
+    public MiPlayRustSafetyCipher(ReadOnlySpan<byte> aesKey, ReadOnlySpan<byte> aesIv)
+        : this(aesKey, aesIv, aesIv)
+    {
+    }
+
+    public byte[] EncryptVersion1(ReadOnlySpan<byte> plaintext)
+    {
+        ThrowIfDisposed();
+        var input = plaintext.Length == 0 ? null : plaintext.ToArray();
+        var output = new byte[9 + plaintext.Length + 16];
+        var rc = MiPlayRustCore.miplay_safety_cipher_encrypt_v1(
+            _handle,
+            input,
+            (nuint)plaintext.Length,
+            output,
+            (nuint)output.Length,
+            out var written);
+        if (rc != 0) throw new InvalidOperationException($"Rust miplay_safety_cipher_encrypt_v1 failed with code {rc}.");
+        return output[..(int)written];
+    }
+
+    public bool TryDecryptVersion1(ReadOnlySpan<byte> container, out byte[] plaintext)
+    {
+        ThrowIfDisposed();
+        plaintext = [];
+        var input = container.ToArray();
+        var output = new byte[Math.Max(16, input.Length)];
+        var rc = MiPlayRustCore.miplay_safety_cipher_decrypt_v1(
+            _handle,
+            input,
+            (nuint)input.Length,
+            output,
+            (nuint)output.Length,
+            out var written);
+        if (rc != 0) return false;
+        plaintext = output[..(int)written];
+        return true;
+    }
+
+    private void ThrowIfDisposed()
+    {
+        if (_handle == IntPtr.Zero) throw new ObjectDisposedException(nameof(MiPlayRustSafetyCipher));
+    }
+
+    public void Dispose()
+    {
+        var h = Interlocked.Exchange(ref _handle, IntPtr.Zero);
+        if (h != IntPtr.Zero) MiPlayRustCore.miplay_safety_cipher_destroy(h);
+    }
+}
+
+public sealed class MiPlayRustAudioCipher : IDisposable
+{
+    private IntPtr _handle;
+
+    public MiPlayRustAudioCipher(ReadOnlySpan<byte> streamKey, ReadOnlySpan<byte> streamIv)
+    {
+        if (streamKey.Length != 16) throw new ArgumentException("AES key must be 16 bytes.", nameof(streamKey));
+        if (streamIv.Length != 16) throw new ArgumentException("AES IV must be 16 bytes.", nameof(streamIv));
+        _ = MiPlayRustCore.IsAvailable;
+        _handle = MiPlayRustCore.miplay_audio_cipher_create(streamKey.ToArray(), streamIv.ToArray());
+        if (_handle == IntPtr.Zero)
+        {
+            throw new InvalidOperationException("Failed to create Rust AudioAccessUnitCipher.");
+        }
+    }
+
+    public MiPlayEncryptedAccessUnit Encrypt(ReadOnlySpan<byte> accessUnit)
+    {
+        ThrowIfDisposed();
+        var input = accessUnit.Length == 0 ? null : accessUnit.ToArray();
+        var startIv = new byte[16];
+        var output = new byte[accessUnit.Length];
+        var rc = MiPlayRustCore.miplay_audio_cipher_encrypt(
+            _handle,
+            input,
+            (nuint)accessUnit.Length,
+            startIv,
+            output,
+            (nuint)output.Length,
+            out var written);
+        if (rc != 0) throw new InvalidOperationException($"Rust miplay_audio_cipher_encrypt failed with code {rc}.");
+        return new MiPlayEncryptedAccessUnit(startIv, output[..(int)written]);
+    }
+
+    public byte[] Decrypt(ReadOnlySpan<byte> encryptedAccessUnit)
+    {
+        ThrowIfDisposed();
+        var input = encryptedAccessUnit.Length == 0 ? null : encryptedAccessUnit.ToArray();
+        var output = new byte[encryptedAccessUnit.Length];
+        var rc = MiPlayRustCore.miplay_audio_cipher_decrypt(
+            _handle,
+            input,
+            (nuint)encryptedAccessUnit.Length,
+            output,
+            (nuint)output.Length,
+            out var written);
+        if (rc != 0) throw new InvalidOperationException($"Rust miplay_audio_cipher_decrypt failed with code {rc}.");
+        return output[..(int)written];
+    }
+
+    private void ThrowIfDisposed()
+    {
+        if (_handle == IntPtr.Zero) throw new ObjectDisposedException(nameof(MiPlayRustAudioCipher));
+    }
+
+    public void Dispose()
+    {
+        var h = Interlocked.Exchange(ref _handle, IntPtr.Zero);
+        if (h != IntPtr.Zero) MiPlayRustCore.miplay_audio_cipher_destroy(h);
+    }
+}
+
+public sealed class MiPlayRustPcmRingBuffer : IDisposable
+{
+    private IntPtr _handle;
+    private readonly int _frameBytes;
+
+    public MiPlayRustPcmRingBuffer(int frameBytes, int sampleRate = 48_000, int maxFrames = 16, uint route = 0)
+    {
+        _ = MiPlayRustCore.IsAvailable;
+        _frameBytes = frameBytes;
+        _handle = MiPlayRustCore.miplay_pcm_ring_create((nuint)frameBytes, (uint)sampleRate, (nuint)maxFrames, route);
+        if (_handle == IntPtr.Zero)
+        {
+            throw new InvalidOperationException("Failed to create Rust PcmRingBuffer.");
+        }
+    }
+
+    public void Write(byte[] pcm16Le, ulong ptsUs)
+    {
+        ArgumentNullException.ThrowIfNull(pcm16Le);
+        ThrowIfDisposed();
+        MiPlayRustCore.miplay_pcm_ring_write(_handle, pcm16Le, (nuint)pcm16Le.Length, ptsUs);
+    }
+
+    public (byte[] Frame, ulong PtsUs, bool WasUnderrun) ReadOrSilence(ulong timeoutMs = 25)
+    {
+        ThrowIfDisposed();
+        var buf = new byte[_frameBytes];
+        var rc = MiPlayRustCore.miplay_pcm_ring_read(_handle, timeoutMs, buf, (nuint)buf.Length, out var pts, out var underrun);
+        if (rc < 0) throw new InvalidOperationException($"Rust miplay_pcm_ring_read failed with code {rc}.");
+        return (buf, pts, underrun != 0);
+    }
+
+    public MiPlayRustPcmRingStats GetStats()
+    {
+        ThrowIfDisposed();
+        var rc = MiPlayRustCore.miplay_pcm_ring_get_stats(_handle, out var stats);
+        if (rc != 0) throw new InvalidOperationException($"Rust miplay_pcm_ring_get_stats failed with code {rc}.");
+        return stats;
+    }
+
+    private void ThrowIfDisposed()
+    {
+        if (_handle == IntPtr.Zero) throw new ObjectDisposedException(nameof(MiPlayRustPcmRingBuffer));
+    }
+
+    public void Dispose()
+    {
+        var h = Interlocked.Exchange(ref _handle, IntPtr.Zero);
+        if (h != IntPtr.Zero) MiPlayRustCore.miplay_pcm_ring_destroy(h);
     }
 }

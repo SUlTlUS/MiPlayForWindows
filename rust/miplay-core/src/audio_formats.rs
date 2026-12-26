@@ -223,11 +223,20 @@ impl AudioFormats {
         let order: &[AudioEncodeType] = match preference {
             AudioCodecPreference::AacOnly => &[AudioEncodeType::Aac],
             AudioCodecPreference::LpcmPreferred => &[AudioEncodeType::Lpcm, AudioEncodeType::Aac],
-            AudioCodecPreference::AutoPreferLowLatency => &[
-                AudioEncodeType::Lpcm,
-                AudioEncodeType::AacEld,
-                AudioEncodeType::Aac,
-            ],
+            AudioCodecPreference::AutoPreferLowLatency => {
+                if sink_supports_v2 {
+                    &[
+                        AudioEncodeType::Lpcm,
+                        AudioEncodeType::AacEld,
+                        AudioEncodeType::Aac,
+                    ]
+                } else {
+                    // Legacy non-V2 speakers (e.g. LX06) advertise LPCM in M3 but expect
+                    // AAC 00000001 00; prefer AAC unless the sink speaks wfd_audio_codecs_v2
+                    // or the caller explicitly requests LpcmPreferred.
+                    &[AudioEncodeType::Aac, AudioEncodeType::Lpcm]
+                }
+            }
         };
         let index_order = [1usize, 0usize];
 
