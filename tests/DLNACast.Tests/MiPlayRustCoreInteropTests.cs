@@ -297,8 +297,8 @@ public sealed class MiPlayRustCoreInteropTests
             }
             firstRtp = rbuf.Skip(4).Take(rtpLen).ToArray();
 
-            // Drain Pause, Resume, SetVolume, CloseDevice
-            while (controlCommands.Count < 8)
+            // Drain Pause, double Resume, SetVolume, CloseDevice
+            while (controlCommands.Count < 9)
             {
                 var n = await ctrlStream.ReadAsync(tmp, timeout.Token);
                 if (n == 0) break;
@@ -347,6 +347,7 @@ public sealed class MiPlayRustCoreInteropTests
                 MiPlayProtocolConstants.SetMediaInfoCommand,
                 MiPlayProtocolConstants.OpenDeviceCommand,
                 MiPlayProtocolConstants.PauseCommand,
+                MiPlayProtocolConstants.ResumeCommand,
                 MiPlayProtocolConstants.ResumeCommand,
                 MiPlayProtocolConstants.SetVolumeCommand,
                 MiPlayProtocolConstants.CloseDeviceCommand,
