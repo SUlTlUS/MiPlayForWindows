@@ -28,4 +28,14 @@
     <ProjectReference Include="..\DLNACast.Core\DLNACast.Core.csproj" />
     <PackageReference Include="Microsoft.WindowsAppSDK" Version="2.2.0" />
   </ItemGroup>
+  <Target Name="CopyUnpackagedWinUIResourcesToPublish" AfterTargets="Publish">
+    <ItemGroup>
+      <_WinUIPublishResources Include="$(OutDir)$(AssemblyName).pri" Condition="Exists('$(OutDir)$(AssemblyName).pri')" />
+      <_WinUIPublishResources Include="$(OutDir)*.xbf" />
+    </ItemGroup>
+    <Copy SourceFiles="@(_WinUIPublishResources)"
+          DestinationFolder="$(PublishDir)"
+          SkipUnchangedFiles="true"
+          Condition="'@(_WinUIPublishResources)' != ''" />
+  </Target>
 </Project>

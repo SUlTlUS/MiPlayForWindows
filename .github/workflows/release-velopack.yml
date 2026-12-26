@@ -69,6 +69,12 @@ jobs:
               -p:DebugSymbols=false `
               -o artifacts\velopack-publish
           Copy-Item -LiteralPath artifacts\native\fdk-aac.dll -Destination artifacts\velopack-publish\fdk-aac.dll -Force
+          foreach ($required in @('DLNACast.App.pri', 'MainWindow.xbf')) {
+              $requiredPath = Join-Path 'artifacts\velopack-publish' $required
+              if (-not (Test-Path -LiteralPath $requiredPath)) {
+                  throw "Published WinUI payload is missing required resource file: $requiredPath"
+              }
+          }
 
       - name: Install Velopack CLI (vpk)
         if: github.event_name == 'workflow_dispatch'

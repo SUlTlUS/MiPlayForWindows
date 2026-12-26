@@ -48,6 +48,13 @@ if ($LASTEXITCODE -ne 0) {
     throw "dotnet publish failed with exit code $LASTEXITCODE."
 }
 
+foreach ($required in @('DLNACast.App.pri', 'MainWindow.xbf')) {
+    $requiredPath = Join-Path $publishDir $required
+    if (-not (Test-Path -LiteralPath $requiredPath)) {
+        throw "Published WinUI payload is missing required resource file: $requiredPath"
+    }
+}
+
 $resolvedFdkDll = $null
 if (-not [string]::IsNullOrWhiteSpace($FdkAacDllPath)) {
     if (-not (Test-Path -LiteralPath $FdkAacDllPath)) {
