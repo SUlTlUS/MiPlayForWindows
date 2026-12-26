@@ -81,6 +81,7 @@ public sealed class MiPlayRustSessionRunner :
             var engine = _activeEngine ?? throw new InvalidOperationException("No active Rust MiPlay session.");
             _userPaused = true;
             engine.Pause();
+            _activePcmBuffer?.TrimToLatest(0);
         }
         return Task.CompletedTask;
     }
@@ -91,6 +92,7 @@ public sealed class MiPlayRustSessionRunner :
         lock (_engineGate)
         {
             var engine = _activeEngine ?? throw new InvalidOperationException("No active Rust MiPlay session.");
+            _activePcmBuffer?.TrimToLatest(0);
             _userPaused = false;
             engine.Resume();
         }
@@ -470,25 +472,31 @@ public sealed class MiPlayRustSessionRunner :
                 }, sessionCts.Token).ConfigureAwait(false);
             }
 
-            var pausedSilenceFrame = new byte[PcmFrameFormat.MiPlayAac.BytesPerFrame];
             var lastReport = DateTime.UtcNow;
             while (!sessionCts.Token.IsCancellationRequested)
             {
-                var frame = await pcmBuffer.ReadFrameWithTimingOrSilenceAsync(sessionCts.Token).ConfigureAwait(false);
-                var payloadBytes = (_userPaused || engine.IsPaused) ? pausedSilenceFrame : frame.Bytes;
-                if (isLpcm)
+                if (_userPaused || engine.IsPaused)
                 {
-                    var lpcmPtsUs = lpcmSampleIndex * 1_000_000UL / (ulong)Math.Max(1, sampleRate);
-                    lpcmSampleIndex += (ulong)(payloadBytes.Length / 4);
-                    engine.PushPcm16(payloadBytes, sampleRate, lpcmPtsUs);
+                    pcmBuffer.TrimToLatest(0);
+                    await Task.Delay(25, sessionCts.Token).ConfigureAwait(false);
                 }
                 else
                 {
-                    if (aacReaderTask is { IsFaulted: true })
+                    var frame = await pcmBuffer.ReadFrameWithTimingOrSilenceAsync(sessionCts.Token).ConfigureAwait(false);
+                    if (isLpcm)
                     {
-                        await aacReaderTask.ConfigureAwait(false);
+                        var lpcmPtsUs = lpcmSampleIndex * 1_000_000UL / (ulong)Math.Max(1, sampleRate);
+                        lpcmSampleIndex += (ulong)(frame.Bytes.Length / 4);
+                        engine.PushPcm16(frame.Bytes, sampleRate, lpcmPtsUs);
                     }
-                    await aacEncoder!.WritePcmAsync(payloadBytes, sessionCts.Token).ConfigureAwait(false);
+                    else
+                    {
+                        if (aacReaderTask is { IsFaulted: true })
+                        {
+                            await aacReaderTask.ConfigureAwait(false);
+                        }
+                        await aacEncoder!.WritePcmAsync(frame.Bytes, sessionCts.Token).ConfigureAwait(false);
+                    }
                 }
 
                 var now = DateTime.UtcNow;
