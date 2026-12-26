@@ -5,6 +5,7 @@ using DLNACast.Core.Abstractions;
 using DLNACast.Core.Audio;
 using DLNACast.Core.Localization;
 using DLNACast.Core.Models;
+using DLNACast.Core.Platform;
 
 namespace DLNACast.Core.MiPlay;
 
@@ -29,6 +30,7 @@ public sealed class MiPlayRustSessionRunner :
     private readonly bool _advertiseV2;
     private readonly MiPlayAudioCodecPreference _preference;
     private readonly IPAddress? _bindAddressOverride;
+    private readonly bool _enableSmtcSync;
     private readonly Lock _engineGate = new();
     private MiPlayRustStreamEngine? _activeEngine;
     private SwitchableAudioCaptureSource? _activeCapture;
@@ -40,13 +42,15 @@ public sealed class MiPlayRustSessionRunner :
         int controlPort = MiPlayProtocolConstants.DefaultControlPort,
         bool advertiseV2 = true,
         MiPlayAudioCodecPreference preference = MiPlayAudioCodecPreference.AutoPreferLowLatency,
-        IPAddress? bindAddressOverride = null)
+        IPAddress? bindAddressOverride = null,
+        bool enableSmtcSync = true)
     {
         _audioSources = audioSources ?? throw new ArgumentNullException(nameof(audioSources));
         _controlPort = controlPort;
         _advertiseV2 = advertiseV2;
         _preference = preference;
         _bindAddressOverride = bindAddressOverride;
+        _enableSmtcSync = enableSmtcSync;
     }
 
     public bool ReceiverPaused
@@ -188,6 +192,7 @@ public sealed class MiPlayRustSessionRunner :
 
         IMiPlayAacEncoder? aacEncoder = null;
         Task? aacReaderTask = null;
+        WindowsSmtcMetadataWatcher? smtcWatcher = null;
         var preWarmQueue = new ConcurrentQueue<byte[]>();
         var aacSendGate = new Lock();
         var aacPumpActive = 0; // 0 = pre-warming into queue, 1 = streaming directly to engine
@@ -210,6 +215,9 @@ public sealed class MiPlayRustSessionRunner :
                 MiPlayCastState.Bootstrapping,
                 SystemLanguage.Select("正在启动 Rust MiPlay 内核…", "Starting Rust MiPlay core…")));
 
+            var inProcessFdkAvailable = MiPlayFdkAacEldEncoder.IsAvailable;
+            var externalFdkAvailable = !inProcessFdkAvailable && MiPlayFfmpegAacEncoder.ProbeFdkAacSupport(request.FfmpegPath);
+            engine.SetAacEldSupported(inProcessFdkAvailable || externalFdkAvailable);
             engine.Start();
 
             // Pre-warm AAC encoder BEFORE Open/TIME_OFFSET using silence so legacy LX06
@@ -290,7 +298,13 @@ public sealed class MiPlayRustSessionRunner :
             }
 
             var isLpcm = negotiated.NegotiatedEncodeType == (uint)MiPlayAudioEncodeType.Lpcm;
+            var isAacEld = negotiated.NegotiatedEncodeType == (uint)MiPlayAudioEncodeType.AacEld;
+            var isV2 = negotiated.NegotiatedUseV2 != 0;
+            var protoLabel = isV2 ? "V2" : "V1";
+            var codecLabel = isLpcm ? "LPCM" : isAacEld ? "AAC-ELD" : "AAC";
             var sampleRate = (int)negotiated.NegotiatedSampleRate;
+            var negotiationSummary = engine.GetLastNegotiation();
+            ulong lpcmSampleIndex = 0;
 
             if (isLpcm)
             {
@@ -299,6 +313,55 @@ public sealed class MiPlayRustSessionRunner :
                     try { await aacEncoder.DisposeAsync().ConfigureAwait(false); } catch { }
                     aacEncoder = null;
                 }
+
+                // Immediately flush initial silent LPCM frames so the receiver's ATSParser
+                // receives AU 0 (0xFF 0x03 config+data) and AU 1 (PUSI=1 flushes AU 0)
+                // before live capture starts.
+                var silenceFrame = new byte[PcmFrameFormat.MiPlayAac.BytesPerFrame];
+                for (var i = 0; i < AacPreWarmFrameCount; i++)
+                {
+                    var lpcmPtsUs = lpcmSampleIndex * 1_000_000UL / (ulong)Math.Max(1, sampleRate);
+                    lpcmSampleIndex += (ulong)(silenceFrame.Length / 4);
+                    engine.PushPcm16(silenceFrame, sampleRate, lpcmPtsUs);
+                }
+            }
+            else if (isAacEld)
+            {
+                if (aacEncoder is not null)
+                {
+                    try { await aacEncoder.DisposeAsync().ConfigureAwait(false); } catch { }
+                    aacEncoder = null;
+                }
+                if (aacReaderTask is not null)
+                {
+                    try { await aacReaderTask.ConfigureAwait(false); } catch { }
+                    aacReaderTask = null;
+                }
+
+                ulong eldFrameSamples = 512;
+                if (inProcessFdkAvailable)
+                {
+                    var eldEncoder = MiPlayFdkAacEldEncoder.Start(MiPlayProtocolConstants.AacBitRate, sampleRate);
+                    eldFrameSamples = (ulong)eldEncoder.FrameLengthSamples;
+                    aacEncoder = eldEncoder;
+                }
+                else
+                {
+                    aacEncoder = MiPlayFfmpegAacEncoder.StartAacEld(request.FfmpegPath);
+                }
+                var enc = aacEncoder;
+                aacReaderTask = Task.Run(async () =>
+                {
+                    ulong eldFrameIndex = 0;
+                    while (!sessionCts.Token.IsCancellationRequested)
+                    {
+                        var au = await enc.ReadAccessUnitAsync(sessionCts.Token).ConfigureAwait(false);
+                        if (au is null) break;
+                        var ptsUs = eldFrameIndex * eldFrameSamples * 1_000_000UL / (ulong)Math.Max(1, sampleRate);
+                        eldFrameIndex++;
+                        engine.PushAacEld(au, sampleRate, ptsUs);
+                    }
+                }, sessionCts.Token);
             }
             else
             {
@@ -340,6 +403,31 @@ public sealed class MiPlayRustSessionRunner :
                 }
             }
 
+            if (!string.IsNullOrEmpty(negotiationSummary))
+            {
+                var stAfterHandshake = engine.GetStats();
+                report(new MiPlayCastDiagnostics(
+                    MiPlayCastState.Streaming,
+                    isLpcm
+                        ? SystemLanguage.Select(
+                            $"Rust 内核 · LPCM ({protoLabel}) 协商完成: {negotiationSummary}",
+                            $"Rust core · LPCM ({protoLabel}) negotiated: {negotiationSummary}")
+                        : SystemLanguage.Select(
+                            $"Rust 内核 · {codecLabel} ({protoLabel}) 协商完成: {negotiationSummary}",
+                            $"Rust core · {codecLabel} ({protoLabel}) negotiated: {negotiationSummary}"),
+                    BufferedMilliseconds: pcmBuffer.BufferedMilliseconds,
+                    Overruns: pcmBuffer.Overruns,
+                    Underruns: pcmBuffer.Underruns,
+                    AccessUnits: (long)stAfterHandshake.AccessUnits,
+                    RtpFrames: (long)stAfterHandshake.RtpFrames,
+                    WireBytes: (long)stAfterHandshake.WireBytes,
+                    ProtocolEvidence: negotiationSummary,
+                    NegotiatedCodecLabel: codecLabel,
+                    NegotiatedUseV2: isV2,
+                    MediaEncrypted: stAfterHandshake.MediaEncrypted != 0,
+                    RecommendedBufferMilliseconds: (int)stAfterHandshake.RecommendedBufferMs));
+            }
+
             // Start live capture only once RTSP is Streaming so pcmBuffer never overflows
             // while waiting for the speaker handshake (eliminates startup overruns).
             await capture.StartAsync(pcmBuffer, sessionCts.Token).ConfigureAwait(false);
@@ -349,7 +437,29 @@ public sealed class MiPlayRustSessionRunner :
             lock (_engineGate) _isStreaming = true;
             receiverReady();
 
-            ulong lpcmSampleIndex = 0;
+            if (_enableSmtcSync)
+            {
+                smtcWatcher = await WindowsSmtcMetadataWatcher.TryStartAsync(meta =>
+                {
+                    if (sessionCts.IsCancellationRequested) return;
+                    try
+                    {
+                        var sourceName = string.IsNullOrWhiteSpace(meta.SourceAppId) ? "MiPlay Cast" : meta.SourceAppId;
+                        engine.SendMediaMetadata(
+                            meta.Artist,
+                            meta.Album,
+                            meta.Title,
+                            meta.DurationMilliseconds,
+                            sourceName,
+                            engine.LastVolume ?? 24);
+                    }
+                    catch
+                    {
+                        // Never interrupt audio streaming if receiver rejects or drops metadata updates.
+                    }
+                }, sessionCts.Token).ConfigureAwait(false);
+            }
+
             var lastReport = DateTime.UtcNow;
             while (!sessionCts.Token.IsCancellationRequested)
             {
@@ -374,17 +484,34 @@ public sealed class MiPlayRustSessionRunner :
                 {
                     lastReport = now;
                     var st = engine.GetStats();
+                    if (st.VideoLatencyReports > 0 && st.RecommendedBufferMs > 0)
+                    {
+                        var recMs = (int)st.RecommendedBufferMs;
+                        if (pcmBuffer.BufferedMilliseconds > recMs + 25)
+                        {
+                            var keepFrames = Math.Clamp(
+                                (int)Math.Ceiling(recMs / PcmFrameFormat.MiPlayAac.FrameDurationMilliseconds),
+                                1,
+                                4);
+                            pcmBuffer.TrimToLatest(keepFrames);
+                        }
+                    }
                     report(new MiPlayCastDiagnostics(
                         MiPlayCastState.Streaming,
-                        isLpcm
-                            ? SystemLanguage.Select("Rust 内核 · LPCM 低延迟推流中", "Rust core · Streaming LPCM")
-                            : SystemLanguage.Select("Rust 内核 · AAC 推流中", "Rust core · Streaming AAC"),
+                        BuildStreamingMessage(codecLabel, protoLabel, st),
                         BufferedMilliseconds: pcmBuffer.BufferedMilliseconds,
                         Overruns: pcmBuffer.Overruns,
                         Underruns: pcmBuffer.Underruns,
                         AccessUnits: (long)st.AccessUnits,
                         RtpFrames: (long)st.RtpFrames,
-                        WireBytes: (long)st.WireBytes));
+                        WireBytes: (long)st.WireBytes,
+                        ReceiverReportedLatencyMilliseconds: st.VideoLatencyReports > 0 ? (int)st.ReceiverLatencyMs : null,
+                        ReceiverReportedBitrate: st.VideoLatencyReports > 0 ? (int)st.ReceiverBitrateBps : null,
+                        ReceiverReportedRtpPacketCount: st.VideoLatencyReports > 0 ? (long)st.ReceiverRtpPackets : null,
+                        NegotiatedCodecLabel: codecLabel,
+                        NegotiatedUseV2: isV2,
+                        MediaEncrypted: st.MediaEncrypted != 0,
+                        RecommendedBufferMilliseconds: (int)st.RecommendedBufferMs));
                 }
             }
         }
@@ -395,6 +522,10 @@ public sealed class MiPlayRustSessionRunner :
         {
             lock (_engineGate) _isStreaming = false;
             sessionCts.Cancel();
+            if (smtcWatcher is not null)
+            {
+                try { await smtcWatcher.DisposeAsync().ConfigureAwait(false); } catch { }
+            }
             if (aacEncoder is not null)
             {
                 try { await aacEncoder.CompleteInputAsync().ConfigureAwait(false); } catch { }
@@ -413,6 +544,17 @@ public sealed class MiPlayRustSessionRunner :
                 if (ReferenceEquals(_activePcmBuffer, pcmBuffer)) _activePcmBuffer = null;
             }
         }
+    }
+
+    private static string BuildStreamingMessage(string codecLabel, string protoLabel, MiPlayRustEngineStats st)
+    {
+        var encTag = st.MediaEncrypted != 0 ? " AES" : string.Empty;
+        var telemetry = st.VideoLatencyReports > 0
+            ? $" · {st.ReceiverLatencyMs} ms · {st.ReceiverBitrateBps / 1000} kbps"
+            : string.Empty;
+        return SystemLanguage.Select(
+            $"Rust 内核 · {codecLabel} ({protoLabel}{encTag}) 推流中{telemetry}",
+            $"Rust core · Streaming {codecLabel} ({protoLabel}{encTag}){telemetry}");
     }
 
     private static IPAddress ResolveLocalIpv4For(IPAddress remoteAddress)

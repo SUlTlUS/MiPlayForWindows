@@ -20,6 +20,7 @@ pub const LHDC_STREAM_TYPE: u8 = 0x93;
 
 pub const AUDIO_STREAM_ID: u8 = 0xC0;
 pub const PRIVATE_STREAM_1_ID: u8 = 0xBD;
+pub const WFD_LPCM_FRAME_BYTES: usize = 320;
 
 pub const RTP_PAYLOAD_TYPE_MP2T: u8 = 33;
 pub const DEFAULT_SSRC: u32 = 0xDEAD_BEEF;
@@ -198,6 +199,34 @@ impl MpegTsAudioMuxer {
         Ok(out)
     }
 
+    /// Muxes an already AES-128-CBC encrypted AAC-LC access unit with the official
+    /// HyperOS 2.0 PES header extension (`0x84 0x81 0x18 ... 0x8E <16B IV> 0xFF 0xFF`).
+    /// Skips ADTS syncword checks because `encrypted_payload` is ciphertext.
+    pub fn mux_adts_access_unit_encrypted(
+        &mut self,
+        encrypted_payload: &[u8],
+        iv: &[u8; 16],
+        pts_90khz: u64,
+        pcr_90khz: Option<u64>,
+        pcr_ext: u16,
+    ) -> Result<Vec<u8>, &'static str> {
+        if encrypted_payload.is_empty() {
+            return Err("encrypted AAC payload must not be empty");
+        }
+        if pcr_ext >= 300 {
+            return Err("pcr_ext out of range");
+        }
+        let pes = build_generic_pes_with_iv(AUDIO_STREAM_ID, encrypted_payload, pts_90khz, Some(iv))?;
+        let mut out = Vec::with_capacity(((pes.len() / 184) + 5) * TS_PACKET_LENGTH);
+        if let Some(pcr) = pcr_90khz {
+            self.write_pat(&mut out);
+            self.write_aac_pmt(&mut out);
+            write_pcr(&mut out, pcr, pcr_ext);
+        }
+        self.packetize_pes(&pes, &mut out);
+        Ok(out)
+    }
+
     /// HyperOS 2.0 `TSPacketizer` LPCM muxing:
     /// - PMT `stream_type = 0x83`, descriptor `{ 0x83, 0x02, 0x26 (44.1k) | 0x46 (48k), 0x2F }`
     /// - PES `stream_id = 0xBD`, subheader `{ 0xA0, frame_count, 0x00, 0x00 }`
@@ -219,7 +248,54 @@ impl MpegTsAudioMuxer {
         if pcr_ext >= 300 {
             return Err("pcr_ext out of range");
         }
-        let pes = build_lpcm_pes(pcm16_le, pts_90khz)?;
+        let pes = build_lpcm_pes(pcm16_le, sample_rate, pts_90khz)?;
+        let mut out = Vec::with_capacity(((pes.len() / 184) + 5) * TS_PACKET_LENGTH);
+        if let Some(pcr) = pcr_90khz {
+            self.write_pat(&mut out);
+            self.write_lpcm_pmt(&mut out, sample_rate);
+            write_pcr(&mut out, pcr, pcr_ext);
+        }
+        self.packetize_pes(&pes, &mut out);
+        Ok(out)
+    }
+
+    /// Official HyperOS 2.0 `mirror::MirrorIO::addPcmHead` / `ElementaryStreamQueue::dequeueAccessUnitPCMAudio`
+    /// V2 LPCM muxing (`wfd_audio_codecs_v2: 0 1`):
+    /// - PMT `stream_type = 0x83`, descriptor `{ 0x83, 0x02, 0x26 (44.1k) | 0x46 (48k), 0x2F }`
+    /// - PES `stream_id = 0xBD`
+    /// - Payload: `0xFF` + `flags` (`0x03` config+data | `0x02` data) + optional 14-byte config block +
+    ///   16-byte data block (`len=16`, `pcm_len`, `pts_us`) + raw little-endian 16-bit stereo PCM.
+    #[allow(clippy::too_many_arguments)]
+    pub fn mux_xiaomi_v2_lpcm_access_unit(
+        &mut self,
+        pcm16_le: &[u8],
+        sample_rate: u32,
+        channels: u8,
+        bits_per_sample: u8,
+        pts_us: u64,
+        include_config: bool,
+        pcr_90khz: Option<u64>,
+        pcr_ext: u16,
+    ) -> Result<Vec<u8>, &'static str> {
+        if sample_rate != 44_100 && sample_rate != 48_000 {
+            return Err("HyperOS V2 LPCM supports 44100 or 48000 Hz");
+        }
+        if pcm16_le.is_empty() || (pcm16_le.len() % 4) != 0 {
+            return Err("LPCM input must contain complete stereo 16-bit frames");
+        }
+        if pcr_ext >= 300 {
+            return Err("pcr_ext out of range");
+        }
+        let pts_90khz = (pts_us.saturating_mul(9)) / 100;
+        let payload = build_xiaomi_v2_lpcm_payload(
+            pcm16_le,
+            sample_rate,
+            channels,
+            bits_per_sample,
+            pts_us,
+            include_config,
+        );
+        let pes = build_generic_pes(PRIVATE_STREAM_1_ID, &payload, pts_90khz)?;
         let mut out = Vec::with_capacity(((pes.len() / 184) + 5) * TS_PACKET_LENGTH);
         if let Some(pcr) = pcr_90khz {
             self.write_pat(&mut out);
@@ -283,13 +359,27 @@ impl MpegTsAudioMuxer {
         pcr_90khz: Option<u64>,
         pcr_ext: u16,
     ) -> Result<Vec<u8>, &'static str> {
+        self.mux_extended_codec_with_iv(stream_type, stream_id, payload, pts_90khz, pcr_90khz, pcr_ext, None)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn mux_extended_codec_with_iv(
+        &mut self,
+        stream_type: u8,
+        stream_id: u8,
+        payload: &[u8],
+        pts_90khz: u64,
+        pcr_90khz: Option<u64>,
+        pcr_ext: u16,
+        encryption_iv: Option<&[u8; 16]>,
+    ) -> Result<Vec<u8>, &'static str> {
         if payload.is_empty() {
             return Err("codec access unit must not be empty");
         }
         if pcr_ext >= 300 {
             return Err("pcr_ext out of range");
         }
-        let pes = build_generic_pes(stream_id, payload, pts_90khz)?;
+        let pes = build_generic_pes_with_iv(stream_id, payload, pts_90khz, encryption_iv)?;
         let mut out = Vec::with_capacity(((pes.len() / 184) + 5) * TS_PACKET_LENGTH);
         if let Some(pcr) = pcr_90khz {
             self.write_pat(&mut out);
@@ -465,23 +555,75 @@ fn build_adts_pes(adts: &[u8], pts_90khz: u64) -> Result<Vec<u8>, &'static str> 
 }
 
 fn build_generic_pes(stream_id: u8, payload: &[u8], pts_90khz: u64) -> Result<Vec<u8>, &'static str> {
-    let pes_len = 10 + payload.len();
+    build_generic_pes_with_iv(stream_id, payload, pts_90khz, None)
+}
+
+fn build_generic_pes_with_iv(
+    stream_id: u8,
+    payload: &[u8],
+    pts_90khz: u64,
+    encryption_iv: Option<&[u8; 16]>,
+) -> Result<Vec<u8>, &'static str> {
+    let hdr_extra = if encryption_iv.is_some() { 17 } else { 0 };
+    let pes_len = 10 + hdr_extra + payload.len();
     if pes_len > u16::MAX as usize {
         return Err("audio access unit too large for PES");
     }
     let mut pes = Vec::with_capacity(6 + pes_len);
     pes.extend_from_slice(&[0x00, 0x00, 0x01, stream_id]);
     pes.extend_from_slice(&(pes_len as u16).to_be_bytes());
-    pes.extend_from_slice(&[0x84, 0x80, 0x07]);
     let mut pts = [0u8; 5];
     write_pts(&mut pts, pts_90khz);
-    pes.extend_from_slice(&pts);
-    pes.extend_from_slice(&[0xFF, 0xFF]);
+    if let Some(iv) = encryption_iv {
+        // HyperOS 2.0 encrypted PES header verified from miplay_lx06.pcap:
+        // flags1=0x84, flags2=0x81 (PES_extension_flag=1), header_data_length=0x18 (24 bytes),
+        // PTS(5) + 0x8E + IV(16) + 0xFF 0xFF.
+        pes.extend_from_slice(&[0x84, 0x81, 0x18]);
+        pes.extend_from_slice(&pts);
+        pes.push(0x8E);
+        pes.extend_from_slice(iv);
+        pes.extend_from_slice(&[0xFF, 0xFF]);
+    } else {
+        pes.extend_from_slice(&[0x84, 0x80, 0x07]);
+        pes.extend_from_slice(&pts);
+        pes.extend_from_slice(&[0xFF, 0xFF]);
+    }
     pes.extend_from_slice(payload);
     Ok(pes)
 }
 
-fn build_lpcm_pes(pcm16_le: &[u8], pts_90khz: u64) -> Result<Vec<u8>, &'static str> {
+/// Builds Xiaomi HyperOS 2.0's `0xFF` framed V2 LPCM payload matching
+/// `mirror::MirrorIO::addPcmHead` (`0x1cb88c`) and `ElementaryStreamQueue::dequeueAccessUnitPCMAudio` (`0x19b604`).
+pub fn build_xiaomi_v2_lpcm_payload(
+    pcm16_le: &[u8],
+    sample_rate: u32,
+    channels: u8,
+    bits_per_sample: u8,
+    pts_us: u64,
+    include_config: bool,
+) -> Vec<u8> {
+    let bytes_per_frame = ((channels as usize) * (bits_per_sample as usize) / 8).max(1);
+    let samples_per_frame = (pcm16_le.len() / bytes_per_frame) as u32;
+    let header_len = if include_config { 2 + 14 + 16 } else { 2 + 16 };
+    let mut out = Vec::with_capacity(header_len + pcm16_le.len());
+    out.push(0xFF);
+    out.push(if include_config { 0x03 } else { 0x02 });
+    if include_config {
+        out.extend_from_slice(&14u32.to_be_bytes());
+        out.push(channels);
+        out.push(bits_per_sample);
+        out.extend_from_slice(&sample_rate.to_be_bytes());
+        out.extend_from_slice(&samples_per_frame.to_be_bytes());
+    }
+    out.extend_from_slice(&16u32.to_be_bytes());
+    out.extend_from_slice(&(pcm16_le.len() as u32).to_be_bytes());
+    out.extend_from_slice(&pts_us.to_be_bytes());
+    // Raw little-endian PCM16 samples (no byte swap in HyperOS 2.0 V2 LPCM).
+    out.extend_from_slice(pcm16_le);
+    out
+}
+
+fn build_lpcm_pes(pcm16_le: &[u8], sample_rate: u32, pts_90khz: u64) -> Result<Vec<u8>, &'static str> {
     let pes_len = 14 + pcm16_le.len();
     if pes_len > u16::MAX as usize {
         return Err("LPCM access unit too large for PES");
@@ -494,8 +636,9 @@ fn build_lpcm_pes(pcm16_le: &[u8], pts_90khz: u64) -> Result<Vec<u8>, &'static s
     write_pts(&mut pts, pts_90khz);
     pes.extend_from_slice(&pts);
     pes.extend_from_slice(&[0xFF, 0xFF]);
-    let frame_count = (pcm16_le.len() / 4).min(u8::MAX as usize) as u8;
-    pes.extend_from_slice(&[0xA0, frame_count, 0x00, 0x00]);
+    let frame_count = (pcm16_le.len() / WFD_LPCM_FRAME_BYTES).clamp(1, u8::MAX as usize) as u8;
+    let format_byte: u8 = if sample_rate == 44_100 { 0x09 } else { 0x11 };
+    pes.extend_from_slice(&[0xA0, frame_count, 0x00, format_byte]);
     for pair in pcm16_le.chunks_exact(2) {
         // Little-endian signed 16-bit -> big-endian signed 16-bit
         pes.push(pair[1]);

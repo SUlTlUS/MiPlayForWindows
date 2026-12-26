@@ -123,6 +123,64 @@ impl AudioFormats {
         f
     }
 
+    pub fn aac_eld_and_aac_source() -> Self {
+        let mut f = Self::aac_only_source();
+        f.enable(AudioEncodeType::AacEld, 1);
+        f.enable(AudioEncodeType::AacEld, 0);
+        f
+    }
+
+    /// Returns `false` for receiver stacks known to advertise raw LPCM bits in M3
+    /// without implementing an `audio/raw` decoder (e.g. LX06 `audio-speaker-mico-cloud`).
+    pub fn receiver_supports_raw_lpcm(receiver_lib_version: &str) -> bool {
+        !receiver_lib_version
+            .to_ascii_lowercase()
+            .contains("audio-speaker-mico-cloud")
+    }
+
+    /// Returns the effective source format mask and codec preference for a receiver,
+    /// keeping LPCM intact for non-`mico-cloud` receivers and explicit `LpcmPreferred` overrides.
+    pub fn source_for_receiver(
+        receiver_lib_version: &str,
+        preference: AudioCodecPreference,
+    ) -> (Self, AudioCodecPreference) {
+        Self::source_for_receiver_with_caps(receiver_lib_version, preference, false)
+    }
+
+    /// Same as `source_for_receiver`, additionally enabling `AAC-ELD` when the host
+    /// provides an external AAC-ELD encoder (e.g. host FFmpeg with `libfdk_aac`).
+    pub fn source_for_receiver_with_caps(
+        receiver_lib_version: &str,
+        preference: AudioCodecPreference,
+        host_supports_aac_eld: bool,
+    ) -> (Self, AudioCodecPreference) {
+        match preference {
+            AudioCodecPreference::AacOnly => {
+                (Self::aac_only_source(), AudioCodecPreference::AacOnly)
+            }
+            AudioCodecPreference::LpcmPreferred => {
+                (Self::default_source(), AudioCodecPreference::LpcmPreferred)
+            }
+            AudioCodecPreference::AutoPreferLowLatency => {
+                if Self::receiver_supports_raw_lpcm(receiver_lib_version) {
+                    let mut src = Self::default_source();
+                    if host_supports_aac_eld {
+                        src.enable(AudioEncodeType::AacEld, 1);
+                        src.enable(AudioEncodeType::AacEld, 0);
+                    }
+                    (src, AudioCodecPreference::AutoPreferLowLatency)
+                } else if host_supports_aac_eld {
+                    (
+                        Self::aac_eld_and_aac_source(),
+                        AudioCodecPreference::AutoPreferLowLatency,
+                    )
+                } else {
+                    (Self::aac_only_source(), AudioCodecPreference::AacOnly)
+                }
+            }
+        }
+    }
+
     pub fn enable(&mut self, encode_type: AudioEncodeType, format_index: usize) -> bool {
         let idx = encode_type as usize;
         if idx >= 3 || format_index >= 8 || Self::get_config(encode_type, format_index).is_none() {

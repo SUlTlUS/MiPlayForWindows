@@ -31,6 +31,12 @@ public struct MiPlayRustEngineStats
     public ulong HistoryCount;
     public long BestRttUs;
     public double DriftPpm;
+    public uint ReceiverLatencyMs;
+    public uint ReceiverBitrateBps;
+    public ulong ReceiverRtpPackets;
+    public ulong VideoLatencyReports;
+    public uint MediaEncrypted;
+    public uint RecommendedBufferMs;
 }
 
 [StructLayout(LayoutKind.Sequential)]
@@ -540,6 +546,124 @@ public static class MiPlayRustCore
         nuint outCap,
         out nuint outLen);
 
+    public static string? ParseBleAdvertisementJson(
+        ReadOnlySpan<byte> rawAd,
+        sbyte rssiDbm,
+        sbyte txPowerDbm = -59)
+    {
+        var input = rawAd.ToArray();
+        var output = new byte[512];
+        var rc = miplay_ble_parse_advertisement(
+            input,
+            (nuint)input.Length,
+            rssiDbm,
+            txPowerDbm,
+            output,
+            (nuint)output.Length,
+            out var written);
+        if (rc == -2)
+        {
+            return null;
+        }
+        if (rc != 0)
+        {
+            throw new InvalidOperationException($"Rust miplay_ble_parse_advertisement failed with code {rc}.");
+        }
+        return Encoding.UTF8.GetString(output, 0, (int)written);
+    }
+
+    public static string EncodeP2pLinkConfigJson(
+        string ssid,
+        string psk,
+        uint freqMhz,
+        ReadOnlySpan<byte> goMac,
+        IPAddress goIp,
+        ushort controlPort = 5_000)
+    {
+        ArgumentException.ThrowIfNullOrEmpty(ssid);
+        ArgumentNullException.ThrowIfNull(psk);
+        ArgumentNullException.ThrowIfNull(goIp);
+        if (goMac.Length != 6)
+        {
+            throw new ArgumentException("GO MAC address must be exactly 6 bytes.", nameof(goMac));
+        }
+        var ipBytes = goIp.GetAddressBytes();
+        if (ipBytes.Length != 4)
+        {
+            throw new NotSupportedException("P2P GO IP must be IPv4.");
+        }
+        var ssidBytes = Encoding.UTF8.GetBytes(ssid);
+        var pskBytes = Encoding.UTF8.GetBytes(psk);
+        var macBytes = goMac.ToArray();
+        var ipBe = BinaryPrimitives.ReadUInt32BigEndian(ipBytes);
+        var output = new byte[Math.Max(256, ssidBytes.Length + pskBytes.Length + 192)];
+        var rc = miplay_p2p_encode_config_json(
+            ssidBytes,
+            (nuint)ssidBytes.Length,
+            pskBytes,
+            (nuint)pskBytes.Length,
+            freqMhz,
+            macBytes,
+            ipBe,
+            controlPort,
+            output,
+            (nuint)output.Length,
+            out var written);
+        if (rc != 0)
+        {
+            throw new InvalidOperationException($"Rust miplay_p2p_encode_config_json failed with code {rc}.");
+        }
+        return Encoding.UTF8.GetString(output, 0, (int)written);
+    }
+
+    public static bool IsUwbPointedAt(
+        uint distanceCm,
+        float azimuthDeg,
+        float elevationDeg,
+        uint maxDistanceCm = 200,
+        float maxAzimuthDeg = 25f,
+        float maxElevationDeg = 30f) =>
+        miplay_uwb_is_pointed_at(
+            distanceCm,
+            azimuthDeg,
+            elevationDeg,
+            maxDistanceCm,
+            maxAzimuthDeg,
+            maxElevationDeg) == 1;
+
+    [DllImport(LibraryName, CallingConvention = CallingConvention.Cdecl)]
+    private static extern int miplay_ble_parse_advertisement(
+        byte[] rawAd,
+        nuint rawLen,
+        sbyte rssiDbm,
+        sbyte txPowerDbm,
+        byte[] outBuf,
+        nuint outCap,
+        out nuint outLen);
+
+    [DllImport(LibraryName, CallingConvention = CallingConvention.Cdecl)]
+    private static extern int miplay_p2p_encode_config_json(
+        byte[] ssid,
+        nuint ssidLen,
+        byte[] psk,
+        nuint pskLen,
+        uint freqMhz,
+        byte[] mac,
+        uint goIpBe,
+        ushort controlPort,
+        byte[] outBuf,
+        nuint outCap,
+        out nuint outLen);
+
+    [DllImport(LibraryName, CallingConvention = CallingConvention.Cdecl)]
+    private static extern int miplay_uwb_is_pointed_at(
+        uint distanceCm,
+        float azimuthDeg,
+        float elevationDeg,
+        uint maxDistanceCm,
+        float maxAzimuthDeg,
+        float maxElevationDeg);
+
     [DllImport(LibraryName, CallingConvention = CallingConvention.Cdecl)]
     private static extern int miplay_mux_lpcm_to_ts(
         byte[] pcm,
@@ -587,6 +711,24 @@ public static class MiPlayRustCore
         byte[] adts,
         nuint adtsLen,
         ulong ptsUs);
+
+    [DllImport(LibraryName, CallingConvention = CallingConvention.Cdecl)]
+    internal static extern int miplay_engine_push_aac_eld(
+        IntPtr handle,
+        byte[] au,
+        nuint auLen,
+        uint sampleRate,
+        ulong ptsUs);
+
+    [DllImport(LibraryName, CallingConvention = CallingConvention.Cdecl)]
+    internal static extern int miplay_engine_set_media_encryption(
+        IntPtr handle,
+        uint enabled);
+
+    [DllImport(LibraryName, CallingConvention = CallingConvention.Cdecl)]
+    internal static extern int miplay_engine_set_aac_eld_supported(
+        IntPtr handle,
+        uint enabled);
 
     [DllImport(LibraryName, CallingConvention = CallingConvention.Cdecl)]
     internal static extern int miplay_engine_push_pcm16(
@@ -640,6 +782,20 @@ public static class MiPlayRustCore
     [DllImport(LibraryName, CallingConvention = CallingConvention.Cdecl)]
     internal static extern int miplay_engine_set_media_info(
         IntPtr handle,
+        byte[] sourceName,
+        nuint sourceNameLen,
+        uint volume);
+
+    [DllImport(LibraryName, CallingConvention = CallingConvention.Cdecl)]
+    internal static extern int miplay_engine_send_media_metadata(
+        IntPtr handle,
+        byte[] artist,
+        nuint artistLen,
+        byte[] album,
+        nuint albumLen,
+        byte[] title,
+        nuint titleLen,
+        int durationMs,
         byte[] sourceName,
         nuint sourceNameLen,
         uint volume);
@@ -944,6 +1100,13 @@ public static class MiPlayRustCore
         out nuint outLen);
 
     [DllImport(LibraryName, CallingConvention = CallingConvention.Cdecl)]
+    internal static extern int miplay_engine_last_negotiation(
+        IntPtr handle,
+        byte[] outBuf,
+        nuint outCap,
+        out nuint outLen);
+
+    [DllImport(LibraryName, CallingConvention = CallingConvention.Cdecl)]
     internal static extern int miplay_pcm_route_stereo(
         byte[] input,
         nuint inputLen,
@@ -1111,6 +1274,33 @@ public sealed class MiPlayRustStreamEngine : IDisposable
         }
     }
 
+    public void PushAacEld(byte[] au, int sampleRate, ulong ptsUs)
+    {
+        ThrowIfDisposed();
+        var rc = MiPlayRustCore.miplay_engine_push_aac_eld(_handle, au, (nuint)au.Length, (uint)sampleRate, ptsUs);
+        if (rc != 0)
+        {
+            var detail = GetLastError();
+            throw new InvalidOperationException(string.IsNullOrEmpty(detail)
+                ? $"Rust miplay_engine_push_aac_eld failed with code {rc}."
+                : $"Rust miplay_engine_push_aac_eld failed with code {rc}: {detail}");
+        }
+    }
+
+    public void SetMediaEncryption(bool enabled)
+    {
+        ThrowIfDisposed();
+        var rc = MiPlayRustCore.miplay_engine_set_media_encryption(_handle, enabled ? 1u : 0u);
+        if (rc != 0) throw new InvalidOperationException($"Rust miplay_engine_set_media_encryption failed with code {rc}.");
+    }
+
+    public void SetAacEldSupported(bool enabled)
+    {
+        ThrowIfDisposed();
+        var rc = MiPlayRustCore.miplay_engine_set_aac_eld_supported(_handle, enabled ? 1u : 0u);
+        if (rc != 0) throw new InvalidOperationException($"Rust miplay_engine_set_aac_eld_supported failed with code {rc}.");
+    }
+
     public void PushPcm16(byte[] pcm16Le, int sampleRate, ulong ptsUs)
     {
         ThrowIfDisposed();
@@ -1177,6 +1367,34 @@ public sealed class MiPlayRustStreamEngine : IDisposable
         if (rc != 0) throw new InvalidOperationException($"Rust miplay_engine_set_media_info failed with code {rc}.");
     }
 
+    public void SendMediaMetadata(
+        string artist,
+        string album,
+        string title,
+        int durationMs,
+        string sourceName,
+        int volume = 24)
+    {
+        ThrowIfDisposed();
+        var artistBytes = Encoding.UTF8.GetBytes(artist ?? string.Empty);
+        var albumBytes = Encoding.UTF8.GetBytes(album ?? string.Empty);
+        var titleBytes = Encoding.UTF8.GetBytes(title ?? string.Empty);
+        var sourceBytes = Encoding.UTF8.GetBytes(sourceName ?? string.Empty);
+        var rc = MiPlayRustCore.miplay_engine_send_media_metadata(
+            _handle,
+            artistBytes,
+            (nuint)artistBytes.Length,
+            albumBytes,
+            (nuint)albumBytes.Length,
+            titleBytes,
+            (nuint)titleBytes.Length,
+            durationMs,
+            sourceBytes,
+            (nuint)sourceBytes.Length,
+            (uint)Math.Clamp(volume, 0, 100));
+        if (rc != 0) throw new InvalidOperationException($"Rust miplay_engine_send_media_metadata failed with code {rc}.");
+    }
+
     public bool IsPaused
     {
         get
@@ -1225,6 +1443,15 @@ public sealed class MiPlayRustStreamEngine : IDisposable
         if (_handle == IntPtr.Zero) return string.Empty;
         var buf = new byte[512];
         var rc = MiPlayRustCore.miplay_engine_last_error(_handle, buf, (nuint)buf.Length, out var written);
+        if (rc != 0 || written == 0) return string.Empty;
+        return Encoding.UTF8.GetString(buf, 0, (int)written);
+    }
+
+    public string GetLastNegotiation()
+    {
+        if (_handle == IntPtr.Zero) return string.Empty;
+        var buf = new byte[1024];
+        var rc = MiPlayRustCore.miplay_engine_last_negotiation(_handle, buf, (nuint)buf.Length, out var written);
         if (rc != 0 || written == 0) return string.Empty;
         return Encoding.UTF8.GetString(buf, 0, (int)written);
     }

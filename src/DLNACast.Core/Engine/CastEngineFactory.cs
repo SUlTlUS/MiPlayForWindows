@@ -36,8 +36,8 @@ public static class CastEngineFactory
                 enableRust && MiPlayRustCore.IsAvailable
                     ? new MiPlayRustSessionRunner(
                         audioCatalog,
-                        advertiseV2: false,
-                        preference: MiPlayAudioCodecPreference.AacOnly)
+                        advertiseV2: true,
+                        preference: MiPlayAudioCodecPreference.AutoPreferLowLatency)
                     : new MiPlayLegacySystemAudioSessionRunner(audioCatalog)),
             localOutputs,
             controller,

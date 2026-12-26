@@ -1,6 +1,9 @@
+using System.Collections.Concurrent;
 using System.Collections.ObjectModel;
 using System.ComponentModel;
 using System.Diagnostics;
+using System.Net;
+using System.Net.Sockets;
 using System.Runtime.CompilerServices;
 using DLNACast.App.Commands;
 using DLNACast.App.Localization;
@@ -33,21 +36,20 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
     private readonly SemaphoreSlim _discoveryGate = new(1, 1);
     private readonly SemaphoreSlim _selectionGate = new(1, 1);
     private readonly SemaphoreSlim _settingsSaveGate = new(1, 1);
+    private readonly ConcurrentDictionary<IPAddress, bool> _miPlaySupportCache = new();
     private readonly CancellationTokenSource _lifetime = new();
     private readonly DispatcherQueueTimer _castDurationTimer;
     private readonly Stopwatch _castDurationStopwatch = new();
 
     private AudioSourceItem? _selectedSource;
     private bool _isProcessMode;
-    private bool _isMiPlayMode;
     private bool _isStereoSplitMode;
     private bool _isSpeakerOnlyPlayback = true;
-    private double _miPlayTimeOffsetMilliseconds = 1_000;
     private bool _isBusy;
     private bool _isPrivateNetwork;
     private string _networkSummary = SystemLanguage.Select("正在检查网络…", "Checking the network…");
     private string _statusText = SystemLanguage.Select("正在初始化…", "Initializing…");
-    private string _profileText = "DLNA";
+    private string _profileText = SystemLanguage.Select("未连接", "Not connected");
     private string _castDurationText = "00:00";
     private string _speakerPlaybackStatusText = string.Empty;
     private string _diagnosticsText = string.Empty;
@@ -134,37 +136,10 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
         }
     }
 
-    public bool IsMiPlayMode
-    {
-        get => _isMiPlayMode;
-        set
-        {
-            if (IsCasting) return;
-            if (!SetField(ref _isMiPlayMode, value)) return;
-            OnPropertyChanged(nameof(IsDlnaMode));
-            ProfileText = SelectedTransportProfileText;
-            OnPropertyChanged(nameof(CanUseProcessCapture));
-            OnPropertyChanged(nameof(CanUseStereoSplit));
-            OnPropertyChanged(nameof(MiPlayTimeOffsetVisibility));
-            OnPropertyChanged(nameof(MiPlayPlaybackControlVisibility));
-            OnPropertyChanged(nameof(CanChangeMiPlayTimeOffset));
-            RaiseMiPlayPlaybackControlStateChanged();
-        }
-    }
-
-    public bool IsDlnaMode
-    {
-        get => !IsMiPlayMode;
-        set { if (value) IsMiPlayMode = false; }
-    }
-
     public bool CanUseProcessCapture => !IsBusy;
-    public bool CanChangeTransport => !IsCasting;
-    public bool CanChangeMiPlayTimeOffset => IsMiPlayMode && !IsCasting && !IsBusy;
     public bool CanUseSpeakerOnlyPlayback => !IsBusy;
     public bool CanUseStereoSplit => !IsBusy;
-    public Visibility MiPlayTimeOffsetVisibility => IsMiPlayMode ? Visibility.Visible : Visibility.Collapsed;
-    public Visibility MiPlayPlaybackControlVisibility => IsMiPlayMode && IsCasting ? Visibility.Visible : Visibility.Collapsed;
+    public Visibility MiPlayPlaybackControlVisibility => IsCasting && _engine.GetMiPlayMemberStatuses().Count > 0 ? Visibility.Visible : Visibility.Collapsed;
     public Visibility AudioSourceSelectorVisibility => IsProcessMode ? Visibility.Visible : Visibility.Collapsed;
     public Visibility NormalRendererListVisibility => IsStereoSplitMode ? Visibility.Collapsed : Visibility.Visible;
     public Visibility StereoRendererListsVisibility => IsStereoSplitMode ? Visibility.Visible : Visibility.Collapsed;
@@ -173,30 +148,6 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
     public string StereoMasterVolumeText => $"{StereoMasterVolume:F0}%";
     public string StereoMasterVolumeLabel => SystemLanguage.Select("总音量", "Master volume");
     public string StereoMasterVolumeAutomationName => SystemLanguage.Select("总音量", "Master volume");
-
-    public double MiPlayTimeOffsetMilliseconds
-    {
-        get => _miPlayTimeOffsetMilliseconds;
-        set
-        {
-            if (double.IsNaN(value) || double.IsInfinity(value) || IsCasting || IsBusy)
-            {
-                OnPropertyChanged();
-                return;
-            }
-
-            var minMs = MiPlayProtocolConstants.MinimumConfigurablePlaybackDelayMicroseconds / 1_000;
-            var maxMs = MiPlayProtocolConstants.MaximumConfigurablePlaybackDelayMicroseconds / 1_000;
-            var normalized = Math.Clamp((int)Math.Round(value, MidpointRounding.AwayFromZero), minMs, maxMs);
-            if (Math.Abs(_miPlayTimeOffsetMilliseconds - normalized) < double.Epsilon) return;
-
-            _miPlayTimeOffsetMilliseconds = normalized;
-            OnPropertyChanged();
-            _settings = _settings with { MiPlayTimeOffsetMilliseconds = normalized };
-            _ = _engine.SetMiPlayTimeOffsetAsync(TimeSpan.FromMilliseconds(normalized));
-            if (_isInitialized) _ = SaveSettingsAsync(_settings, "TIME_OFFSET");
-        }
-    }
 
     public bool CanAdjustStereoMasterVolume
     {
@@ -290,7 +241,6 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
             ToggleMiPlayPlaybackCommand.RaiseCanExecuteChanged();
             foreach (var renderer in Renderers) renderer.IsSelectionEnabled = !value;
             OnPropertyChanged(nameof(CanUseProcessCapture));
-            OnPropertyChanged(nameof(CanChangeMiPlayTimeOffset));
             OnPropertyChanged(nameof(CanUseSpeakerOnlyPlayback));
             OnPropertyChanged(nameof(CanUseStereoSplit));
         }
@@ -365,7 +315,7 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
         }
     }
 
-    private string SelectedTransportProfileText => IsMiPlayMode ? SystemLanguage.Select("小米妙播", "MiPlay") : "DLNA";
+    private string SelectedTransportProfileText => SystemLanguage.Select("未连接", "Not connected");
 
     public string DiagnosticsText
     {
@@ -422,14 +372,7 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
     {
         _settings = await _engine.SettingsStore.LoadAsync(_lifetime.Token);
         _isSpeakerOnlyPlayback = _settings.SpeakerOnlyPlayback;
-        _miPlayTimeOffsetMilliseconds = Math.Clamp(
-            _settings.MiPlayTimeOffsetMilliseconds,
-            MiPlayProtocolConstants.MinimumConfigurablePlaybackDelayMicroseconds / 1_000,
-            MiPlayProtocolConstants.MaximumConfigurablePlaybackDelayMicroseconds / 1_000);
-        _settings = _settings with { MiPlayTimeOffsetMilliseconds = (int)_miPlayTimeOffsetMilliseconds };
         OnPropertyChanged(nameof(IsSpeakerOnlyPlayback));
-        OnPropertyChanged(nameof(MiPlayTimeOffsetMilliseconds));
-        IsMiPlayMode = string.Equals(_settings.TransportMode, "MiPlay", StringComparison.OrdinalIgnoreCase);
         IsProcessMode = string.Equals(_settings.CaptureMode, "Process", StringComparison.OrdinalIgnoreCase);
         _isInitialized = true;
         RefreshNetworkStatus();
@@ -685,6 +628,7 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
     private async Task RefreshRenderersAsync()
     {
         if (!await _discoveryGate.WaitAsync(0, _lifetime.Token)) return;
+        _miPlaySupportCache.Clear();
         var updateDiscoveryStatus = !IsCasting;
         IsBusy = true;
         if (updateDiscoveryStatus)
@@ -841,15 +785,17 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
                 $"正在启动左声道 {leftRenderers.Length} 台、右声道 {rightRenderers.Length} 台音箱…",
                 $"Starting {leftRenderers.Length} left-channel and {rightRenderers.Length} right-channel speakers…");
             var selection = CreateCaptureSelection(IsProcessMode, SelectedSource);
-            var offset = TimeSpan.FromMilliseconds(_miPlayTimeOffsetMilliseconds);
+            var miPlayFlags = await Task.WhenAll(targets.Select(t => ProbeMiPlaySupportAsync(t.Renderer.Address, _lifetime.Token)));
+            var useMiPlayGroup = miPlayFlags.Length > 0 && miPlayFlags.All(supported => supported);
+            var offset = TimeSpan.Zero;
             CastTargetResult[] results;
             var updatedRunningMiPlayGroup = false;
-            if (IsMiPlayMode && _engine.HasActiveSharedMiPlaySession && _engine.GetActiveSessionCount() > 0)
+            if (useMiPlayGroup && _engine.HasActiveSharedMiPlaySession && _engine.GetActiveSessionCount() > 0)
             {
                 updatedRunningMiPlayGroup = true;
                 results = await _engine.UpdateMiPlayGroupAsync(targets, selection, IsSpeakerOnlyPlayback, offset, _lifetime.Token);
             }
-            else if (IsMiPlayMode)
+            else if (useMiPlayGroup)
             {
                 if (_engine.GetActiveSessionCount() > 0) await _engine.StopAllAsync();
                 results = await _engine.StartMiPlayGroupAsync(
@@ -878,7 +824,7 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
                 LastRendererUdn = targets[0].Renderer.Udn,
                 CaptureMode = IsProcessMode ? "Process" : "SystemMix",
                 LastSourceId = SelectedSource.Id,
-                TransportMode = IsMiPlayMode ? "MiPlay" : "DLNA"
+                TransportMode = useMiPlayGroup ? "MiPlay" : "DLNA"
             };
             await _engine.SettingsStore.SaveAsync(_settings, _lifetime.Token);
             StatusText = SystemLanguage.Select(
@@ -926,14 +872,15 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
         try
         {
             var selection = CreateCaptureSelection(IsProcessMode, SelectedSource);
-            var protocol = IsMiPlayMode ? CastProtocol.MiPlay : CastProtocol.Dlna;
+            var useMiPlay = await ProbeMiPlaySupportAsync(renderer.Device.Address, _lifetime.Token);
+            var protocol = useMiPlay ? CastProtocol.MiPlay : CastProtocol.Dlna;
             var result = await _engine.StartSingleTargetAsync(
                 protocol,
                 new CastTargetRequest(renderer.Device),
                 selection,
                 _settings.AllowMp3Fallback,
                 IsSpeakerOnlyPlayback,
-                TimeSpan.FromMilliseconds(_miPlayTimeOffsetMilliseconds),
+                TimeSpan.Zero,
                 MiPlayAudioCodecPreference.AutoPreferLowLatency,
                 _lifetime.Token);
             if (result.Error is not null) throw result.Error;
@@ -943,7 +890,7 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
                 LastRendererUdn = renderer.Udn,
                 CaptureMode = IsProcessMode ? "Process" : "SystemMix",
                 LastSourceId = SelectedSource.Id,
-                TransportMode = IsMiPlayMode ? "MiPlay" : "DLNA"
+                TransportMode = useMiPlay ? "MiPlay" : "DLNA"
             };
             await _engine.SettingsStore.SaveAsync(_settings, _lifetime.Token);
             var count = _engine.GetActiveSessionCount();
@@ -1051,8 +998,35 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
         LatencyTestToolTip = SystemLanguage.Select("播放短测试音，并用电脑默认麦克风测量返回时间", "Play a short probe and measure its return through the default PC microphone");
     }
 
+    private async Task<bool> ProbeMiPlaySupportAsync(IPAddress address, CancellationToken cancellationToken)
+    {
+        if (_miPlaySupportCache.TryGetValue(address, out var cached))
+        {
+            return cached;
+        }
+        var supported = false;
+        try
+        {
+            using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            timeoutCts.CancelAfter(350);
+            using var client = new TcpClient();
+            await client.ConnectAsync(address, MiPlayProtocolConstants.DefaultControlPort, timeoutCts.Token).ConfigureAwait(false);
+            supported = true;
+        }
+        catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
+        {
+            supported = false;
+        }
+        catch (SocketException)
+        {
+            supported = false;
+        }
+        _miPlaySupportCache[address] = supported;
+        return supported;
+    }
+
     private bool CanToggleMiPlayPlayback() =>
-        IsMiPlayMode && !IsBusy && !IsMiPlayPlaybackControlBusy && _engine.CanToggleMiPlayPlayback();
+        !IsBusy && !IsMiPlayPlaybackControlBusy && _engine.CanToggleMiPlayPlayback();
 
     private async Task ToggleMiPlayPlaybackAsync()
     {
@@ -1118,12 +1092,8 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
         {
             SpeakerPlaybackStatusText = GetSpeakerPlaybackStatusText();
             RaiseMiPlayPlaybackControlStateChanged();
-            var singleProfile = diagnostics.State == MiPlayCastState.Idle
-                ? SystemLanguage.Select("未连接", "Not connected")
-                : "MiPlay AAC";
-            var singleDiagnostics = SystemLanguage.Select(
-                $"MiPlay 缓冲 {diagnostics.BufferedMilliseconds} 毫秒 · 音频单元 {diagnostics.AccessUnits} · RTP 帧 {diagnostics.RtpFrames} · 溢出 {diagnostics.Overruns} · 欠载 {diagnostics.Underruns}",
-                $"MiPlay buffer {diagnostics.BufferedMilliseconds} ms · Audio units {diagnostics.AccessUnits} · RTP frames {diagnostics.RtpFrames} · Overruns {diagnostics.Overruns} · Underruns {diagnostics.Underruns}");
+            var singleProfile = FormatMiPlayProfileText(diagnostics);
+            var singleDiagnostics = FormatMiPlayDiagnosticsText(diagnostics);
             UpdateSessionDiagnostics(e.Renderer, diagnostics.Message, singleProfile, singleDiagnostics, diagnostics.LastError);
             if (!string.IsNullOrWhiteSpace(diagnostics.ProtocolEvidence))
             {
@@ -1137,7 +1107,9 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
                     $"accessUnits={diagnostics.AccessUnits}, rtpFrames={diagnostics.RtpFrames}, " +
                     $"sendGapMin={diagnostics.MinimumMediaSendGapMilliseconds:F3}ms, sendGapMax={diagnostics.MaximumMediaSendGapMilliseconds:F3}ms, " +
                     $"encodedAgeMin={diagnostics.MinimumEncodedAccessUnitAgeMilliseconds:F3}ms, encodedAgeMax={diagnostics.MaximumEncodedAccessUnitAgeMilliseconds:F3}ms, " +
-                    $"receiverLatencyMs={diagnostics.ReceiverReportedLatencyMilliseconds?.ToString() ?? "unknown"}");
+                    $"receiverLatencyMs={diagnostics.ReceiverReportedLatencyMilliseconds?.ToString() ?? "unknown"}, " +
+                    $"bitrate={diagnostics.ReceiverReportedBitrate?.ToString() ?? "unknown"}, " +
+                    $"encrypted={diagnostics.MediaEncrypted?.ToString() ?? "unknown"}");
                 _nextDiagnosticsLogAt = DateTimeOffset.UtcNow.AddSeconds(5);
             }
             if (diagnostics.State == MiPlayCastState.Error)
@@ -1230,9 +1202,43 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
             ?? SystemLanguage.Select("正在投送", "Casting");
     }
 
+    private static string FormatMiPlayProfileText(MiPlayCastDiagnostics diagnostics)
+    {
+        if (diagnostics.State == MiPlayCastState.Idle)
+        {
+            return SystemLanguage.Select("未连接", "Not connected");
+        }
+        if (string.IsNullOrWhiteSpace(diagnostics.NegotiatedCodecLabel))
+        {
+            return "MiPlay AAC";
+        }
+        var proto = diagnostics.NegotiatedUseV2.HasValue
+            ? (diagnostics.NegotiatedUseV2.Value ? " · V2" : " · V1")
+            : string.Empty;
+        var enc = diagnostics.MediaEncrypted == true ? " AES" : string.Empty;
+        return $"MiPlay {diagnostics.NegotiatedCodecLabel}{proto}{enc}";
+    }
+
+    private static string FormatMiPlayDiagnosticsText(MiPlayCastDiagnostics diagnostics)
+    {
+        var latencyPart = diagnostics.ReceiverReportedLatencyMilliseconds is int lat
+            ? SystemLanguage.Select($" · 延迟 {lat} ms", $" · Latency {lat} ms")
+            : string.Empty;
+        var bitratePart = diagnostics.ReceiverReportedBitrate is int bps && bps > 0
+            ? $" · {bps / 1000} kbps"
+            : string.Empty;
+        return SystemLanguage.Select(
+            $"缓冲 {diagnostics.BufferedMilliseconds} ms{latencyPart}{bitratePart} · 音频单元 {diagnostics.AccessUnits} · RTP {diagnostics.RtpFrames} · 溢出 {diagnostics.Overruns} · 欠载 {diagnostics.Underruns}",
+            $"Buffer {diagnostics.BufferedMilliseconds} ms{latencyPart}{bitratePart} · AU {diagnostics.AccessUnits} · RTP {diagnostics.RtpFrames} · Overruns {diagnostics.Overruns} · Underruns {diagnostics.Underruns}");
+    }
+
     private static string GetAggregateProfileText(IReadOnlyList<CastDiagnostics> dlna, IReadOnlyList<MiPlayCastDiagnostics> miPlay)
     {
-        if (miPlay.Count > 0 && dlna.Count == 0) return "MiPlay AAC";
+        if (miPlay.Count > 0 && dlna.Count == 0)
+        {
+            var miPlayProfiles = miPlay.Select(FormatMiPlayProfileText).Distinct().ToArray();
+            return miPlayProfiles.Length == 1 ? miPlayProfiles[0] : "MiPlay";
+        }
         if (dlna.Count > 0 && miPlay.Count > 0) return SystemLanguage.Select("多协议", "Multiple protocols");
         var profiles = dlna.Select(d => d.Profile).Distinct().ToArray();
         if (profiles.Length != 1) return SystemLanguage.Select("多种格式", "Multiple formats");
@@ -1248,11 +1254,19 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
     {
         var count = dlna.Count + miPlay.Count;
         var maxBuf = dlna.Select(d => d.BufferedMilliseconds).Concat(miPlay.Select(d => d.BufferedMilliseconds)).DefaultIfEmpty().Max();
+        var maxLatency = miPlay
+            .Where(d => d.ReceiverReportedLatencyMilliseconds.HasValue)
+            .Select(d => d.ReceiverReportedLatencyMilliseconds!.Value)
+            .DefaultIfEmpty(-1)
+            .Max();
+        var latencyPart = maxLatency >= 0
+            ? SystemLanguage.Select($" · 最大延迟 {maxLatency} ms", $" · Max latency {maxLatency} ms")
+            : string.Empty;
         var overruns = dlna.Sum(d => d.Overruns) + miPlay.Sum(d => d.Overruns);
         var underruns = dlna.Sum(d => d.Underruns) + miPlay.Sum(d => d.Underruns);
         return SystemLanguage.Select(
-            $"{count} 个会话 · 最大缓冲 {maxBuf} 毫秒 · 溢出 {overruns} · 欠载 {underruns}",
-            $"{count} sessions · Max buffer {maxBuf} ms · Overruns {overruns} · Underruns {underruns}");
+            $"{count} 个会话 · 最大缓冲 {maxBuf} ms{latencyPart} · 溢出 {overruns} · 欠载 {underruns}",
+            $"{count} sessions · Max buffer {maxBuf} ms{latencyPart} · Overruns {overruns} · Underruns {underruns}");
     }
 
     private string GetSpeakerPlaybackStatusText()
@@ -1386,8 +1400,6 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
         OnPropertyChanged(nameof(CastingStatusVisibility));
         OnPropertyChanged(nameof(InactiveStatusVisibility));
         OnPropertyChanged(nameof(CanUseProcessCapture));
-        OnPropertyChanged(nameof(CanChangeTransport));
-        OnPropertyChanged(nameof(CanChangeMiPlayTimeOffset));
         OnPropertyChanged(nameof(CanUseSpeakerOnlyPlayback));
         OnPropertyChanged(nameof(CanUseStereoSplit));
         OnPropertyChanged(nameof(MiPlayPlaybackControlVisibility));

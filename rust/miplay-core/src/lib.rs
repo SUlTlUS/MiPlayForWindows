@@ -8,6 +8,7 @@ pub mod ffi;
 pub mod history;
 pub mod mpeg_ts;
 pub mod multi_room;
+pub mod nearby;
 pub mod pcm_ring;
 pub mod rtsp;
 pub mod safety;
@@ -39,15 +40,27 @@ pub use discovery::{
 pub use dlna_http::{build_indefinite_wav_header, DlnaHttpStreamServer, DlnaServerStats};
 pub use history::{AudioHistoryBuffer, HistoryPacket, DEFAULT_RETENTION_WINDOW_US};
 pub use mpeg_ts::{
-    normalize_adts_frame, should_include_program_tables, write_adts_header, AdtsStreamParser,
-    MpegTsAudioMuxer, RtpTcpPacketizer, AAC_SILENCE_48K_STEREO, DEFAULT_SSRC,
+    build_xiaomi_v2_lpcm_payload, normalize_adts_frame, should_include_program_tables,
+    write_adts_header, AdtsStreamParser, MpegTsAudioMuxer, RtpTcpPacketizer,
+    AAC_SILENCE_48K_STEREO, DEFAULT_SSRC,
 };
 pub use multi_room::MiPlayMultiRoomHub;
+pub use nearby::{
+    ble_advertisement_to_json, build_mibeacon_service_data, estimate_ble_distance_meters,
+    parse_ble_advertisement, uwb_is_pointed_at, BleAdvSource, BleNearbyAdvertisement,
+    NearbyProximityZone, P2pHandoffState, P2pHandoffStateMachine, P2pLinkConfig,
+    UwbPointingConfig, UwbProximityFilter, UwbRangingSample, UwbTargetState,
+    AD_TYPE_MANUFACTURER_DATA, AD_TYPE_SERVICE_DATA_16, MIBEACON_SERVICE_UUID, XIAOMI_COMPANY_ID,
+};
 pub use pcm_ring::{
     generate_probe_burst_pcm16_stereo, resample_pcm16_stereo, route_pcm16_stereo, ChannelRoute,
     PcmRingBuffer, PcmRingStats,
 };
-pub use rtsp::{format_utc_date_from_unix_secs, RtspMessage, RtspPhase, WfdSourceRtspSession};
+pub use rtsp::{
+    format_utc_date_from_unix_secs, mask_m4_encryption_bytes, parse_sp_protection_encrypt_len,
+    parse_sp_protection_supports_aes_cbc, NegotiatedMediaEncryption, RtspMessage, RtspPhase,
+    VideoLatencyReport, WfdSourceRtspSession, M4_ENCRYPTION_XOR_MASK, SOURCE_LIB_VERSION,
+};
 pub use safety::{
     aes128_decrypt_block, aes128_encrypt_block, compute_safety_hmac_hex, constant_time_eq,
     derive_type1_key, hmac_md5, hmac_sha1, hmac_sha256, sha1_digest, sha256_digest,

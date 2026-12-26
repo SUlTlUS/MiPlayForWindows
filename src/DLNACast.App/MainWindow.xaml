@@ -256,7 +256,8 @@
                                           VerticalAlignment="Center" />
                                 <TextBlock Grid.Column="1" Text="{Binding DiagnosticsText}" FontSize="11"
                                            Foreground="{ThemeResource MutedTextBrush}"
-                                           TextWrapping="NoWrap" TextTrimming="CharacterEllipsis"
+                                           TextWrapping="Wrap" TextTrimming="CharacterEllipsis"
+                                           ToolTipService.ToolTip="{Binding DiagnosticsText}"
                                            VerticalAlignment="Center" />
                             </Grid>
 
@@ -285,82 +286,7 @@
                         </Grid>
                     </Border>
 
-                    <Grid ColumnSpacing="16">
-                        <Grid.ColumnDefinitions>
-                            <ColumnDefinition Width="*" />
-                            <ColumnDefinition Width="*" />
-                        </Grid.ColumnDefinitions>
-
                     <Border Style="{StaticResource AppCardStyle}">
-                        <StackPanel Spacing="16">
-                            <StackPanel Spacing="2">
-                                <TextBlock Text="{Binding Text.Transport}" Style="{StaticResource SectionTitleStyle}" />
-                                <TextBlock Text="{Binding Text.TransportHint}" Style="{StaticResource SecondaryTextStyle}" FontSize="12" />
-                            </StackPanel>
-
-                            <Grid RowSpacing="8">
-                                <Grid.RowDefinitions>
-                                    <RowDefinition Height="Auto" />
-                                    <RowDefinition Height="Auto" />
-                                </Grid.RowDefinitions>
-                                <Border Padding="14,10" CornerRadius="{ThemeResource OverlayCornerRadius}" Background="{ThemeResource SubtleSurfaceBrush}">
-                                    <RadioButton GroupName="TransportMode" IsChecked="{Binding IsDlnaMode, Mode=TwoWay}" IsEnabled="{Binding CanChangeTransport}">
-                                        <StackPanel Spacing="3">
-                                            <TextBlock Text="DLNA" FontWeight="SemiBold" />
-                                            <TextBlock Text="{Binding Text.DlnaDescription}" Style="{StaticResource SecondaryTextStyle}" FontSize="12" />
-                                        </StackPanel>
-                                    </RadioButton>
-                                </Border>
-                                <Border Grid.Row="1" Padding="14,10" CornerRadius="{ThemeResource OverlayCornerRadius}" Background="{ThemeResource SubtleSurfaceBrush}">
-                                    <RadioButton GroupName="TransportMode" IsChecked="{Binding IsMiPlayMode, Mode=TwoWay}" IsEnabled="{Binding CanChangeTransport}">
-                                        <StackPanel Spacing="3">
-                                            <TextBlock Text="{Binding Text.MiPlay}" FontWeight="SemiBold" />
-                                            <TextBlock Text="{Binding Text.MiPlayDescription}" Style="{StaticResource SecondaryTextStyle}" FontSize="12" />
-                                        </StackPanel>
-                                    </RadioButton>
-                                </Border>
-                            </Grid>
-
-                            <Border Padding="14,10"
-                                    CornerRadius="{ThemeResource OverlayCornerRadius}"
-                                    Background="{ThemeResource SubtleSurfaceBrush}"
-                                    Visibility="{Binding MiPlayTimeOffsetVisibility}">
-                                <Grid RowSpacing="10">
-                                    <Grid.RowDefinitions>
-                                        <RowDefinition Height="Auto" />
-                                        <RowDefinition Height="Auto" />
-                                    </Grid.RowDefinitions>
-                                    <StackPanel Spacing="3">
-                                        <TextBlock Text="{Binding Text.MiPlayTimeOffset}" FontWeight="SemiBold" />
-                                        <TextBlock Text="{Binding Text.MiPlayTimeOffsetHint}"
-                                                   Style="{StaticResource SecondaryTextStyle}"
-                                                   FontSize="12"
-                                                   TextWrapping="Wrap" />
-                                    </StackPanel>
-                                    <StackPanel Grid.Row="1"
-                                                Orientation="Horizontal"
-                                                Spacing="6"
-                                                HorizontalAlignment="Left">
-                                        <NumberBox Width="118"
-                                                   Minimum="0"
-                                                   Maximum="2000"
-                                                   SmallChange="50"
-                                                   SpinButtonPlacementMode="Compact"
-                                                   Value="{Binding MiPlayTimeOffsetMilliseconds, Mode=TwoWay}"
-                                                   IsEnabled="{Binding CanChangeMiPlayTimeOffset}"
-                                                   AutomationProperties.Name="{Binding Text.MiPlayTimeOffset}"
-                                                   AutomationProperties.HelpText="{Binding Text.MiPlayTimeOffsetHint}" />
-                                        <TextBlock Text="{Binding Text.MiPlayTimeOffsetUnit}"
-                                                   Style="{StaticResource SecondaryTextStyle}"
-                                                   VerticalAlignment="Center" />
-                                    </StackPanel>
-                                </Grid>
-                            </Border>
-
-                        </StackPanel>
-                    </Border>
-
-                    <Border Grid.Column="1" Style="{StaticResource AppCardStyle}">
                         <StackPanel Spacing="14">
                             <Grid ColumnSpacing="12">
                                 <Grid.ColumnDefinitions>
@@ -428,7 +354,6 @@
                             </Grid>
                         </StackPanel>
                     </Border>
-                    </Grid>
 
                 </StackPanel>
 

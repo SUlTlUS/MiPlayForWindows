@@ -1040,17 +1040,38 @@ impl SafetyCommandFrame {
 pub struct AudioAccessUnitCipher {
     key: [u8; AES_BLOCK_LEN],
     next_iv: [u8; AES_BLOCK_LEN],
+    encrypt_max_len: usize,
 }
 
 impl AudioAccessUnitCipher {
     pub fn new(key: [u8; AES_BLOCK_LEN], iv: [u8; AES_BLOCK_LEN]) -> Self {
-        Self { key, next_iv: iv }
+        Self::with_max_len(key, iv, 0)
+    }
+
+    /// Creates an access-unit cipher with an optional per-AU byte cap (`wfd_content_SP_protection`
+    /// 3rd parameter, e.g. `256`). When `encrypt_max_len > 0` and `input.len() >= encrypt_max_len`,
+    /// only the first `encrypt_max_len & !15` bytes are AES-128-CBC encrypted; the rest stay clear.
+    pub fn with_max_len(
+        key: [u8; AES_BLOCK_LEN],
+        initial_iv: [u8; AES_BLOCK_LEN],
+        encrypt_max_len: usize,
+    ) -> Self {
+        Self { key, next_iv: initial_iv, encrypt_max_len }
+    }
+
+    #[inline]
+    fn encrypted_prefix_len(&self, total_len: usize) -> usize {
+        if self.encrypt_max_len > 0 && total_len >= self.encrypt_max_len {
+            self.encrypt_max_len & !15
+        } else {
+            total_len & !15
+        }
     }
 
     pub fn encrypt(&mut self, access_unit: &[u8]) -> ([u8; AES_BLOCK_LEN], Vec<u8>) {
         let starting_iv = self.next_iv;
         let mut out = access_unit.to_vec();
-        let full_len = out.len() - (out.len() % AES_BLOCK_LEN);
+        let full_len = self.encrypted_prefix_len(out.len());
         if full_len == 0 {
             return (starting_iv, out);
         }
@@ -1070,7 +1091,7 @@ impl AudioAccessUnitCipher {
 
     pub fn decrypt(&mut self, encrypted_au: &[u8]) -> Vec<u8> {
         let mut out = encrypted_au.to_vec();
-        let full_len = out.len() - (out.len() % AES_BLOCK_LEN);
+        let full_len = self.encrypted_prefix_len(out.len());
         if full_len == 0 {
             return out;
         }

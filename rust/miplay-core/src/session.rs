@@ -14,7 +14,10 @@ use crate::audio_formats::{AudioCodecPreference, AudioEncodeType};
 use crate::clock_sync::{ClockSync, TimerResponseLayout, TimerSample, WfdMediaClock, WfdTimerPacket};
 use crate::control::{MiPlayControlClient, SafetyHandshakeResult};
 use crate::history::{AudioHistoryBuffer, HistoryPacket};
-use crate::mpeg_ts::{should_include_program_tables, MpegTsAudioMuxer, RtpTcpPacketizer, DEFAULT_SSRC};
+use crate::mpeg_ts::{
+    normalize_adts_frame, should_include_program_tables, MpegTsAudioMuxer, RtpTcpPacketizer,
+    AAC_ELD_STREAM_TYPE, AUDIO_STREAM_ID, DEFAULT_SSRC, WFD_LPCM_FRAME_BYTES,
+};
 use crate::rtsp::{RtspMessage, RtspPhase, WfdSourceRtspSession};
 use crate::safety::{AudioAccessUnitCipher, AES_BLOCK_LEN};
 
@@ -45,6 +48,12 @@ pub struct MiPlayEngineStats {
     pub history_count: u64,
     pub best_rtt_us: i64,
     pub drift_ppm: f64,
+    pub receiver_latency_ms: u32,
+    pub receiver_bitrate_bps: u32,
+    pub receiver_rtp_packets: u64,
+    pub video_latency_reports: u64,
+    pub media_encrypted: u32,
+    pub recommended_buffer_ms: u32,
 }
 
 struct SharedState {
@@ -66,7 +75,18 @@ struct SharedState {
     history: Mutex<AudioHistoryBuffer>,
     clock_sync: Mutex<ClockSync>,
     last_error: Mutex<String>,
+    last_negotiation: Mutex<String>,
+    lpcm_pending: Mutex<Vec<u8>>,
+    wfd_lpcm_samples_sent: AtomicU64,
     pcr_counter: AtomicU64,
+    receiver_latency_ms: AtomicU32,
+    receiver_bitrate_bps: AtomicU32,
+    receiver_rtp_packets: AtomicU64,
+    video_latency_reports: AtomicU64,
+    enable_media_encryption: AtomicBool,
+    host_supports_aac_eld: AtomicBool,
+    media_encrypted: AtomicU32,
+    recommended_buffer_ms: AtomicU32,
 }
 
 pub struct MiPlayStreamEngine {
@@ -117,7 +137,18 @@ impl MiPlayStreamEngine {
                 history: Mutex::new(AudioHistoryBuffer::default()),
                 clock_sync: Mutex::new(ClockSync::new(32, 3)),
                 last_error: Mutex::new(String::new()),
+                last_negotiation: Mutex::new(String::new()),
+                lpcm_pending: Mutex::new(Vec::with_capacity(4096)),
+                wfd_lpcm_samples_sent: AtomicU64::new(0),
                 pcr_counter: AtomicU64::new(0),
+                receiver_latency_ms: AtomicU32::new(0),
+                receiver_bitrate_bps: AtomicU32::new(0),
+                receiver_rtp_packets: AtomicU64::new(0),
+                video_latency_reports: AtomicU64::new(0),
+                enable_media_encryption: AtomicBool::new(advertise_v2),
+                host_supports_aac_eld: AtomicBool::new(false),
+                media_encrypted: AtomicU32::new(0),
+                recommended_buffer_ms: AtomicU32::new(40),
             }),
             control_thread: None,
             timer_thread: None,
@@ -231,6 +262,12 @@ impl MiPlayStreamEngine {
                     preference,
                     true,
                 );
+                rtsp.set_media_encryption_enabled(
+                    shared_ctrl.enable_media_encryption.load(Ordering::Acquire),
+                );
+                rtsp.set_host_supports_aac_eld(
+                    shared_ctrl.host_supports_aac_eld.load(Ordering::Acquire),
+                );
                 let start = rtsp.start();
                 if let Ok(mut slot) = shared_ctrl.rtsp_session.lock() {
                     *slot = Some(rtsp);
@@ -260,21 +297,51 @@ impl MiPlayStreamEngine {
                         rx_buf.extend_from_slice(&tmp[..n]);
                         while let Some((msg, consumed)) = RtspMessage::try_decode(&rx_buf) {
                             rx_buf.drain(..consumed);
-                            let (outbound, accepted, phase, ready, negotiated, note) = {
+                            let (outbound, accepted, phase, ready, negotiated, neg_summary, neg_enc, video_latency, rec_buf_ms, note) = {
                                 let Ok(mut slot) = shared_ctrl.rtsp_session.lock() else {
                                     break;
                                 };
                                 let Some(rtsp) = slot.as_mut() else {
                                     break;
                                 };
-                                let t = rtsp.process_inbound(&msg, initial_offset);
-                                let neg = if t.ready {
-                                    Some(rtsp.negotiated_audio_format().clone())
+                                let effective_time_offset = if rtsp.phase() == RtspPhase::AwaitingPlay
+                                    && rtsp.negotiated_audio_format().use_v2_header
+                                    && rtsp.negotiated_audio_format().encode_type == AudioEncodeType::Lpcm
+                                {
+                                    monotonic_us().saturating_add(initial_offset)
                                 } else {
-                                    None
+                                    initial_offset
                                 };
-                                (t.outbound, t.accepted, t.phase, t.ready, neg, t.note)
+                                let t = rtsp.process_inbound(&msg, effective_time_offset);
+                                let (neg, summary, enc) = if t.ready {
+                                    (
+                                        Some(rtsp.negotiated_audio_format().clone()),
+                                        Some(rtsp.negotiation_summary().to_string()),
+                                        rtsp.negotiated_encryption(),
+                                    )
+                                } else {
+                                    (None, None, None)
+                                };
+                                (
+                                    t.outbound,
+                                    t.accepted,
+                                    t.phase,
+                                    t.ready,
+                                    neg,
+                                    summary,
+                                    enc,
+                                    rtsp.last_video_latency(),
+                                    rtsp.recommended_buffer_ms(),
+                                    t.note,
+                                )
                             };
+                            if let Some(vl) = video_latency {
+                                shared_ctrl.receiver_latency_ms.store(vl.latency_ms, Ordering::Release);
+                                shared_ctrl.receiver_bitrate_bps.store(vl.bitrate_bps, Ordering::Release);
+                                shared_ctrl.receiver_rtp_packets.store(vl.rtp_packet_num, Ordering::Release);
+                                shared_ctrl.video_latency_reports.store(vl.report_count, Ordering::Release);
+                                shared_ctrl.recommended_buffer_ms.store(rec_buf_ms, Ordering::Release);
+                            }
                             for out in outbound {
                                 if !write_all_locked(&shared_ctrl, &out) {
                                     set_last_error(&shared_ctrl, "RTSP socket write failed");
@@ -294,10 +361,25 @@ impl MiPlayStreamEngine {
                                 return;
                             }
                             if ready {
+                                if let Some(enc) = neg_enc {
+                                    if let Ok(mut cslot) = shared_ctrl.audio_cipher.lock() {
+                                        *cslot = Some(AudioAccessUnitCipher::with_max_len(
+                                            enc.key,
+                                            enc.iv,
+                                            enc.encrypt_data_len,
+                                        ));
+                                    }
+                                    shared_ctrl.media_encrypted.store(1, Ordering::Release);
+                                }
                                 if let Some(neg) = negotiated {
                                     shared_ctrl.encode_type.store(neg.encode_type as u32, Ordering::Release);
                                     shared_ctrl.sample_rate.store(neg.sample_rate, Ordering::Release);
                                     shared_ctrl.use_v2.store(if neg.use_v2_header { 1 } else { 0 }, Ordering::Release);
+                                }
+                                if let Some(summary) = neg_summary {
+                                    if let Ok(mut slot) = shared_ctrl.last_negotiation.lock() {
+                                        *slot = summary;
+                                    }
                                 }
                                 shared_ctrl.state.store(EngineState::Streaming as u8, Ordering::Release);
                             }
@@ -338,14 +420,23 @@ impl MiPlayStreamEngine {
         } else {
             (None, 0)
         };
+        let normalized = normalize_adts_frame(adts);
+        let clear_au = match &normalized {
+            Ok(norm) => norm.as_slice(),
+            Err(_) => adts,
+        };
         let encrypted = {
             let mut cslot = self.shared.audio_cipher.lock().map_err(|_| "audio cipher poisoned")?;
-            cslot.as_mut().map(|c| c.encrypt(adts).1)
+            cslot.as_mut().map(|c| c.encrypt(clear_au))
         };
-        let payload = encrypted.as_deref().unwrap_or(adts);
         let ts = {
             let mut muxer = self.shared.muxer.lock().map_err(|_| "muxer poisoned")?;
-            match muxer.mux_adts_access_unit(payload, pts_90khz, pcr_opt, pcr_ext) {
+            let mux_res = if let Some((ref start_iv, ref ct)) = encrypted {
+                muxer.mux_adts_access_unit_encrypted(ct, start_iv, pts_90khz, pcr_opt, pcr_ext)
+            } else {
+                muxer.mux_adts_access_unit(clear_au, pts_90khz, pcr_opt, pcr_ext)
+            };
+            match mux_res {
                 Ok(b) => b,
                 Err(e) => {
                     set_last_error(&self.shared, &format!("ADTS mux failed (len={}): {}", adts.len(), e));
@@ -354,17 +445,69 @@ impl MiPlayStreamEngine {
             }
         };
         if let Ok(mut history) = self.shared.history.lock() {
-            history.append(HistoryPacket { bytes: adts.to_vec(), pts_us, is_lpcm: false });
+            history.append(HistoryPacket { bytes: clear_au.to_vec(), pts_us, is_lpcm: false });
             self.shared.history_count.store(history.len() as u64, Ordering::Release);
         }
         self.send_ts(&ts, pts_90khz as u32)
     }
 
+    /// Muxes and sends an AAC-ELD access unit produced by a host-side encoder (e.g. external
+    /// FFmpeg with `libfdk_aac`) over `stream_type = 0x8C`, `stream_id = 0xC0`.
+    pub fn push_aac_eld(
+        &self,
+        aac_eld_au: &[u8],
+        _sample_rate: u32,
+        pts_us: u64,
+    ) -> Result<(), &'static str> {
+        let state = self.shared.state.load(Ordering::Acquire);
+        if state != EngineState::Streaming as u8 {
+            set_last_error_if_empty(
+                &self.shared,
+                &format!("push_aac_eld called while engine state is {}", state),
+            );
+            return Err("engine not streaming");
+        }
+        if aac_eld_au.is_empty() {
+            return Err("AAC-ELD access unit must not be empty");
+        }
+        let pts_90khz = (pts_us.saturating_mul(9)) / 100;
+        let au_idx = self.shared.pcr_counter.fetch_add(1, Ordering::Relaxed);
+        let (pcr_opt, pcr_ext) = if should_include_program_tables(au_idx) {
+            let (base, ext) = WfdMediaClock::create_tablet_pcr_27mhz(pts_us);
+            (Some(base), ext)
+        } else {
+            (None, 0)
+        };
+        let encrypted = {
+            let mut cslot = self.shared.audio_cipher.lock().map_err(|_| "audio cipher poisoned")?;
+            cslot.as_mut().map(|c| c.encrypt(aac_eld_au))
+        };
+        let ts = {
+            let mut muxer = self.shared.muxer.lock().map_err(|_| "muxer poisoned")?;
+            let (payload, iv_opt) = match &encrypted {
+                Some((iv, ct)) => (ct.as_slice(), Some(iv)),
+                None => (aac_eld_au, None),
+            };
+            match muxer.mux_extended_codec_with_iv(
+                AAC_ELD_STREAM_TYPE,
+                AUDIO_STREAM_ID,
+                payload,
+                pts_90khz,
+                pcr_opt,
+                pcr_ext,
+                iv_opt,
+            ) {
+                Ok(b) => b,
+                Err(e) => {
+                    set_last_error(&self.shared, &format!("AAC-ELD mux failed: {}", e));
+                    return Err(e);
+                }
+            }
+        };
+        self.send_ts(&ts, pts_90khz as u32)
+    }
+
     pub fn push_pcm16(&self, pcm16_le: &[u8], sample_rate: u32, pts_us: u64) -> Result<(), &'static str> {
-        // WFD LPCM subheader stores stereo sample-frame count in a single u8 (<= 255).
-        // Chunk larger buffers (e.g. 4096-byte / 1024-sample AAC frames) into 960-byte
-        // (240-frame = 5 ms @ 48 kHz) access units so each fits cleanly in one RTP packet.
-        const MAX_LPCM_CHUNK_BYTES: usize = 960;
         let state = self.shared.state.load(Ordering::Acquire);
         if state != EngineState::Streaming as u8 {
             set_last_error_if_empty(
@@ -380,19 +523,78 @@ impl MiPlayStreamEngine {
             );
             return Err("LPCM input must contain complete stereo 16-bit frames");
         }
-        let mut offset = 0usize;
-        let mut cur_pts_us = pts_us;
-        while offset < pcm16_le.len() {
-            let chunk_len = (pcm16_le.len() - offset).min(MAX_LPCM_CHUNK_BYTES);
-            let chunk = &pcm16_le[offset..offset + chunk_len];
-            self.push_pcm16_chunk(chunk, sample_rate, cur_pts_us)?;
-            let chunk_frames = (chunk_len / 4) as u64;
-            if sample_rate > 0 {
-                cur_pts_us = cur_pts_us.saturating_add(chunk_frames.saturating_mul(1_000_000) / (sample_rate as u64));
-            }
-            offset += chunk_len;
+        if self.shared.use_v2.load(Ordering::Acquire) != 0 {
+            return self.push_xiaomi_v2_lpcm(pcm16_le, sample_rate, pts_us);
+        }
+        // Standard WFD LPCM (including LX06 `audio-speaker-mico-cloud`) requires exact
+        // multiples of 320 bytes (80 stereo 16-bit samples per frame_count unit).
+        // Buffer any remainder and emit 1..=6 frames (320..=1920 bytes) per AU.
+        const MAX_WFD_LPCM_CHUNK_BYTES: usize = 6 * WFD_LPCM_FRAME_BYTES;
+        {
+            let mut pending = self.shared.lpcm_pending.lock().map_err(|_| "lpcm pending lock poisoned")?;
+            pending.extend_from_slice(pcm16_le);
+        }
+        loop {
+            let chunk = {
+                let mut pending = self.shared.lpcm_pending.lock().map_err(|_| "lpcm pending lock poisoned")?;
+                if pending.len() < WFD_LPCM_FRAME_BYTES {
+                    break;
+                }
+                let take = ((pending.len() / WFD_LPCM_FRAME_BYTES) * WFD_LPCM_FRAME_BYTES)
+                    .min(MAX_WFD_LPCM_CHUNK_BYTES);
+                pending.drain(..take).collect::<Vec<u8>>()
+            };
+            let chunk_samples = (chunk.len() / 4) as u64;
+            let sent_before = self.shared.wfd_lpcm_samples_sent.fetch_add(chunk_samples, Ordering::Relaxed);
+            let chunk_pts_us = sent_before.saturating_mul(1_000_000) / (sample_rate.max(1) as u64);
+            self.push_pcm16_chunk(&chunk, sample_rate, chunk_pts_us)?;
         }
         Ok(())
+    }
+
+    fn push_xiaomi_v2_lpcm(&self, pcm16_le: &[u8], sample_rate: u32, pts_us: u64) -> Result<(), &'static str> {
+        let pts_90khz = (pts_us.saturating_mul(9)) / 100;
+        let au_idx = self.shared.pcr_counter.fetch_add(1, Ordering::Relaxed);
+        let include_config = au_idx == 0;
+        let include_pcr = should_include_program_tables(au_idx);
+        let (pcr_opt, pcr_ext) = if include_pcr {
+            let (base, ext) = WfdMediaClock::create_tablet_pcr_27mhz(monotonic_us());
+            (Some(base), ext)
+        } else {
+            (None, 0)
+        };
+        let encrypted = {
+            let mut cslot = self.shared.audio_cipher.lock().map_err(|_| "audio cipher poisoned")?;
+            cslot.as_mut().map(|c| c.encrypt(pcm16_le).1)
+        };
+        let payload = encrypted.as_deref().unwrap_or(pcm16_le);
+        let ts = {
+            let mut muxer = self.shared.muxer.lock().map_err(|_| "muxer poisoned")?;
+            match muxer.mux_xiaomi_v2_lpcm_access_unit(
+                payload,
+                sample_rate,
+                2,
+                16,
+                pts_us,
+                include_config,
+                pcr_opt,
+                pcr_ext,
+            ) {
+                Ok(b) => b,
+                Err(e) => {
+                    set_last_error(
+                        &self.shared,
+                        &format!("V2 LPCM mux failed (len={}, rate={}): {}", pcm16_le.len(), sample_rate, e),
+                    );
+                    return Err(e);
+                }
+            }
+        };
+        if let Ok(mut history) = self.shared.history.lock() {
+            history.append(HistoryPacket { bytes: pcm16_le.to_vec(), pts_us, is_lpcm: true });
+            self.shared.history_count.store(history.len() as u64, Ordering::Release);
+        }
+        self.send_ts(&ts, pts_90khz as u32)
     }
 
     fn push_pcm16_chunk(&self, pcm16_le: &[u8], sample_rate: u32, pts_us: u64) -> Result<(), &'static str> {
@@ -476,6 +678,14 @@ impl MiPlayStreamEngine {
             .unwrap_or_default()
     }
 
+    pub fn last_negotiation(&self) -> String {
+        self.shared
+            .last_negotiation
+            .lock()
+            .map(|s| s.clone())
+            .unwrap_or_default()
+    }
+
     pub fn stats(&self) -> MiPlayEngineStats {
         let (best_rtt_us, drift_ppm) = if let Ok(sync) = self.shared.clock_sync.lock() {
             (sync.best_rtt_us(), sync.drift_ppm())
@@ -496,6 +706,12 @@ impl MiPlayStreamEngine {
             history_count: self.shared.history_count.load(Ordering::Acquire),
             best_rtt_us,
             drift_ppm,
+            receiver_latency_ms: self.shared.receiver_latency_ms.load(Ordering::Acquire),
+            receiver_bitrate_bps: self.shared.receiver_bitrate_bps.load(Ordering::Acquire),
+            receiver_rtp_packets: self.shared.receiver_rtp_packets.load(Ordering::Acquire),
+            video_latency_reports: self.shared.video_latency_reports.load(Ordering::Acquire),
+            media_encrypted: self.shared.media_encrypted.load(Ordering::Acquire),
+            recommended_buffer_ms: self.shared.recommended_buffer_ms.load(Ordering::Acquire),
         }
     }
 
@@ -638,6 +854,14 @@ impl MiPlayStreamEngine {
             .enable_safety_cipher(key, encrypt_iv, decrypt_iv)
     }
 
+    pub fn set_media_encryption_enabled(&self, enabled: bool) {
+        self.shared.enable_media_encryption.store(enabled, Ordering::Release);
+    }
+
+    pub fn set_aac_eld_supported(&self, enabled: bool) {
+        self.shared.host_supports_aac_eld.store(enabled, Ordering::Release);
+    }
+
     pub fn enable_audio_cipher(
         &self,
         key: [u8; AES_BLOCK_LEN],
@@ -649,6 +873,7 @@ impl MiPlayStreamEngine {
             .lock()
             .map_err(|_| "audio cipher lock poisoned".to_string())?;
         *slot = Some(AudioAccessUnitCipher::new(key, iv));
+        self.shared.media_encrypted.store(1, Ordering::Release);
         Ok(())
     }
 

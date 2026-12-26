@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Diagnostics;
 
 namespace DLNACast.Core.MiPlay;
@@ -17,8 +18,13 @@ public sealed class MiPlayFfmpegAacEncoder : IMiPlayAacEncoder
     public const int OutputBitRate = 128_000;
     public const int InputProbeSizeBytes = 32;
 
+    private static readonly ConcurrentDictionary<string, bool> FdkAacSupportCache =
+        new(StringComparer.OrdinalIgnoreCase);
+
     private readonly Process process;
     private readonly MiPlayAdtsStreamParser parser = new();
+    private readonly bool isLatm;
+    private readonly List<byte> latmPending = new(8 * 1024);
     private readonly Queue<byte[]> readyAccessUnits = new();
     private readonly byte[] outputBuffer = new byte[16 * 1024];
     private readonly Task<string> standardErrorTask;
@@ -26,13 +32,69 @@ public sealed class MiPlayFfmpegAacEncoder : IMiPlayAacEncoder
     private bool outputCompleted;
     private bool disposed;
 
-    private MiPlayFfmpegAacEncoder(Process process)
+    private MiPlayFfmpegAacEncoder(Process process, bool isLatm = false)
     {
         this.process = process;
+        this.isLatm = isLatm;
         standardErrorTask = process.StandardError.ReadToEndAsync();
     }
 
     public int ProcessId => process.Id;
+
+    /// <summary>
+    /// Probes an external FFmpeg executable (outside `rust/miplay-core`) for `libfdk_aac`
+    /// encoder support, cached per path with a bounded timeout.
+    /// </summary>
+    public static bool ProbeFdkAacSupport(string? executablePath)
+    {
+        if (string.IsNullOrWhiteSpace(executablePath) ||
+            string.Equals(
+                executablePath,
+                MiPlayMediaFoundationAacEncoder.InProcessEncoderSentinel,
+                StringComparison.OrdinalIgnoreCase))
+        {
+            return false;
+        }
+        if ((Path.IsPathRooted(executablePath) || executablePath.Contains(Path.DirectorySeparatorChar)) &&
+            !File.Exists(executablePath))
+        {
+            return false;
+        }
+
+        return FdkAacSupportCache.GetOrAdd(executablePath, static path =>
+        {
+            try
+            {
+                var startInfo = new ProcessStartInfo
+                {
+                    FileName = path,
+                    UseShellExecute = false,
+                    CreateNoWindow = true,
+                    RedirectStandardOutput = true,
+                    RedirectStandardError = true,
+                };
+                startInfo.ArgumentList.Add("-hide_banner");
+                startInfo.ArgumentList.Add("-encoders");
+                using var proc = Process.Start(startInfo);
+                if (proc is null)
+                {
+                    return false;
+                }
+                var outputTask = proc.StandardOutput.ReadToEndAsync();
+                if (!proc.WaitForExit(1500))
+                {
+                    try { proc.Kill(entireProcessTree: true); } catch { }
+                    return false;
+                }
+                var stdout = outputTask.GetAwaiter().GetResult();
+                return proc.ExitCode == 0 && stdout.Contains("libfdk_aac", StringComparison.Ordinal);
+            }
+            catch
+            {
+                return false;
+            }
+        });
+    }
 
     public static IReadOnlyList<string> CreateArgumentList(
         int outputBitRate = OutputBitRate,
@@ -42,7 +104,7 @@ public sealed class MiPlayFfmpegAacEncoder : IMiPlayAacEncoder
         {
             throw new ArgumentOutOfRangeException(nameof(outputBitRate));
         }
-        if (codecName is not ("aac" or "aac_mf"))
+        if (codecName is not ("aac" or "aac_mf" or "libfdk_aac"))
         {
             throw new ArgumentOutOfRangeException(nameof(codecName));
         }
@@ -74,10 +136,51 @@ public sealed class MiPlayFfmpegAacEncoder : IMiPlayAacEncoder
         ];
     }
 
+    public static IReadOnlyList<string> CreateAacEldArgumentList(int outputBitRate = OutputBitRate)
+    {
+        if (outputBitRate is < 64_000 or > 320_000)
+        {
+            throw new ArgumentOutOfRangeException(nameof(outputBitRate));
+        }
+
+        return
+        [
+            "-hide_banner",
+            "-loglevel", "error",
+            "-nostdin",
+            "-probesize", InputProbeSizeBytes.ToString(),
+            "-f", "s16le",
+            "-ar", InputSampleRate.ToString(),
+            "-ac", InputChannels.ToString(),
+            "-i", "pipe:0",
+            "-map_metadata", "-1",
+            "-vn",
+            "-c:a", "libfdk_aac",
+            "-profile:a", "aac_eld",
+            "-ar", OutputSampleRate.ToString(),
+            "-ac", OutputChannels.ToString(),
+            "-b:a", outputBitRate.ToString(),
+            "-f", "latm",
+            "-flush_packets", "1",
+            "pipe:1",
+        ];
+    }
+
     public static MiPlayFfmpegAacEncoder Start(
         string executablePath,
         int outputBitRate = OutputBitRate,
-        string codecName = "aac")
+        string codecName = "aac") =>
+        StartInternal(executablePath, CreateArgumentList(outputBitRate, codecName), isLatm: false);
+
+    public static MiPlayFfmpegAacEncoder StartAacEld(
+        string executablePath,
+        int outputBitRate = OutputBitRate) =>
+        StartInternal(executablePath, CreateAacEldArgumentList(outputBitRate), isLatm: true);
+
+    private static MiPlayFfmpegAacEncoder StartInternal(
+        string executablePath,
+        IReadOnlyList<string> arguments,
+        bool isLatm)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(executablePath);
         if ((Path.IsPathRooted(executablePath) || executablePath.Contains(Path.DirectorySeparatorChar)) &&
@@ -95,7 +198,7 @@ public sealed class MiPlayFfmpegAacEncoder : IMiPlayAacEncoder
             RedirectStandardOutput = true,
             RedirectStandardError = true,
         };
-        foreach (var argument in CreateArgumentList(outputBitRate, codecName))
+        foreach (var argument in arguments)
         {
             startInfo.ArgumentList.Add(argument);
         }
@@ -107,7 +210,7 @@ public sealed class MiPlayFfmpegAacEncoder : IMiPlayAacEncoder
             {
                 throw new InvalidOperationException("FFmpeg did not start.");
             }
-            return new MiPlayFfmpegAacEncoder(process);
+            return new MiPlayFfmpegAacEncoder(process, isLatm);
         }
         catch
         {
@@ -179,17 +282,47 @@ public sealed class MiPlayFfmpegAacEncoder : IMiPlayAacEncoder
                     throw new InvalidOperationException(
                         $"FFmpeg AAC encoder exited with code {process.ExitCode}: {standardError.Trim()}");
                 }
-                if (parser.PendingByteCount != 0)
+                var pendingBytes = isLatm ? latmPending.Count : parser.PendingByteCount;
+                if (pendingBytes != 0)
                 {
                     throw new InvalidDataException(
-                        $"FFmpeg ended with {parser.PendingByteCount} incomplete ADTS bytes.");
+                        $"FFmpeg ended with {pendingBytes} incomplete {(isLatm ? "LATM" : "ADTS")} bytes.");
                 }
                 return null;
             }
 
-            foreach (var accessUnit in parser.Push(outputBuffer.AsSpan(0, read)))
+            if (isLatm)
             {
-                readyAccessUnits.Enqueue(accessUnit);
+                latmPending.AddRange(outputBuffer.AsSpan(0, read));
+                var offset = 0;
+                while (latmPending.Count - offset >= 3)
+                {
+                    if (latmPending[offset] != 0x56 || (latmPending[offset + 1] & 0xE0) != 0xE0)
+                    {
+                        throw new InvalidDataException("FFmpeg LATM stream lost LOAS synchronization.");
+                    }
+                    var payloadLen = ((latmPending[offset + 1] & 0x1F) << 8) | latmPending[offset + 2];
+                    var totalLen = 3 + payloadLen;
+                    if (latmPending.Count - offset < totalLen)
+                    {
+                        break;
+                    }
+                    var frame = new byte[totalLen];
+                    latmPending.CopyTo(offset, frame, 0, totalLen);
+                    readyAccessUnits.Enqueue(frame);
+                    offset += totalLen;
+                }
+                if (offset > 0)
+                {
+                    latmPending.RemoveRange(0, offset);
+                }
+            }
+            else
+            {
+                foreach (var accessUnit in parser.Push(outputBuffer.AsSpan(0, read)))
+                {
+                    readyAccessUnits.Enqueue(accessUnit);
+                }
             }
         }
 

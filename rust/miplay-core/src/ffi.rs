@@ -273,6 +273,54 @@ pub unsafe extern "C" fn miplay_engine_push_adts(
 }
 
 #[no_mangle]
+pub unsafe extern "C" fn miplay_engine_push_aac_eld(
+    handle: *const MiPlayStreamEngine,
+    au_ptr: *const u8,
+    au_len: usize,
+    sample_rate: u32,
+    pts_us: u64,
+) -> i32 {
+    catch_unwind(AssertUnwindSafe(|| {
+        if handle.is_null() || au_ptr.is_null() {
+            return -1;
+        }
+        let data = slice::from_raw_parts(au_ptr, au_len);
+        if (*handle).push_aac_eld(data, sample_rate, pts_us).is_ok() { 0 } else { -2 }
+    }))
+    .unwrap_or(-99)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn miplay_engine_set_media_encryption(
+    handle: *const MiPlayStreamEngine,
+    enabled: u32,
+) -> i32 {
+    catch_unwind(AssertUnwindSafe(|| {
+        if handle.is_null() {
+            return -1;
+        }
+        (*handle).set_media_encryption_enabled(enabled != 0);
+        0
+    }))
+    .unwrap_or(-99)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn miplay_engine_set_aac_eld_supported(
+    handle: *const MiPlayStreamEngine,
+    enabled: u32,
+) -> i32 {
+    catch_unwind(AssertUnwindSafe(|| {
+        if handle.is_null() {
+            return -1;
+        }
+        (*handle).set_aac_eld_supported(enabled != 0);
+        0
+    }))
+    .unwrap_or(-99)
+}
+
+#[no_mangle]
 pub unsafe extern "C" fn miplay_engine_push_pcm16(
     handle: *const MiPlayStreamEngine,
     pcm_ptr: *const u8,
@@ -446,6 +494,51 @@ pub unsafe extern "C" fn miplay_engine_set_media_info(
             Err(_) => return -2,
         };
         if (*handle).set_media_info(name, volume).is_ok() { 0 } else { -3 }
+    }))
+    .unwrap_or(-99)
+}
+
+#[no_mangle]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn miplay_engine_send_media_metadata(
+    handle: *const MiPlayStreamEngine,
+    artist_ptr: *const u8,
+    artist_len: usize,
+    album_ptr: *const u8,
+    album_len: usize,
+    title_ptr: *const u8,
+    title_len: usize,
+    duration_ms: i32,
+    source_name_ptr: *const u8,
+    source_name_len: usize,
+    volume: u32,
+) -> i32 {
+    unsafe fn opt_utf8<'a>(ptr: *const u8, len: usize) -> Result<&'a str, ()> {
+        if ptr.is_null() || len == 0 {
+            return Ok("");
+        }
+        std::str::from_utf8(slice::from_raw_parts(ptr, len)).map_err(|_| ())
+    }
+    catch_unwind(AssertUnwindSafe(|| {
+        if handle.is_null() {
+            return -1;
+        }
+        let (Ok(artist), Ok(album), Ok(title), Ok(source_name)) = (
+            opt_utf8(artist_ptr, artist_len),
+            opt_utf8(album_ptr, album_len),
+            opt_utf8(title_ptr, title_len),
+            opt_utf8(source_name_ptr, source_name_len),
+        ) else {
+            return -2;
+        };
+        if (*handle)
+            .send_media_metadata(artist, album, title, duration_ms, source_name, volume)
+            .is_ok()
+        {
+            0
+        } else {
+            -3
+        }
     }))
     .unwrap_or(-99)
 }
@@ -1486,6 +1579,31 @@ pub unsafe extern "C" fn miplay_engine_last_error(
 }
 
 #[no_mangle]
+pub unsafe extern "C" fn miplay_engine_last_negotiation(
+    handle: *const MiPlayStreamEngine,
+    out_buf: *mut u8,
+    out_cap: usize,
+    out_len: *mut usize,
+) -> i32 {
+    catch_unwind(AssertUnwindSafe(|| {
+        if handle.is_null() || out_buf.is_null() || out_len.is_null() {
+            return -1;
+        }
+        let msg = (*handle).last_negotiation();
+        let bytes = msg.as_bytes();
+        *out_len = bytes.len();
+        if bytes.len() > out_cap {
+            return -3;
+        }
+        if !bytes.is_empty() {
+            slice::from_raw_parts_mut(out_buf, bytes.len()).copy_from_slice(bytes);
+        }
+        0
+    }))
+    .unwrap_or(-99)
+}
+
+#[no_mangle]
 pub unsafe extern "C" fn miplay_pcm_route_stereo(
     in_ptr: *const u8,
     in_len: usize,
@@ -1667,5 +1785,115 @@ pub unsafe extern "C" fn miplay_coap_packet_encode_post(
         slice::from_raw_parts_mut(out_buf, encoded.len()).copy_from_slice(&encoded);
         0
     }))
+    .unwrap_or(-99)
+}
+
+// --- BLE / UWB Nearby Discovery & Wi-Fi P2P Handoff FFI ---
+
+#[no_mangle]
+pub unsafe extern "C" fn miplay_ble_parse_advertisement(
+    raw_ptr: *const u8,
+    raw_len: usize,
+    rssi_dbm: i8,
+    tx_power_dbm: i8,
+    out_json_buf: *mut u8,
+    out_cap: usize,
+    out_len: *mut usize,
+) -> i32 {
+    catch_unwind(AssertUnwindSafe(|| {
+        if raw_ptr.is_null() || out_json_buf.is_null() || out_len.is_null() {
+            return -1;
+        }
+        let raw = slice::from_raw_parts(raw_ptr, raw_len);
+        let Some(adv) = crate::nearby::parse_ble_advertisement(raw, rssi_dbm, tx_power_dbm) else {
+            return -2;
+        };
+        let json = crate::nearby::ble_advertisement_to_json(&adv);
+        let bytes = json.as_bytes();
+        *out_len = bytes.len();
+        if bytes.len() > out_cap {
+            return -3;
+        }
+        slice::from_raw_parts_mut(out_json_buf, bytes.len()).copy_from_slice(bytes);
+        0
+    }))
+    .unwrap_or(-99)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn miplay_p2p_encode_config_json(
+    ssid_ptr: *const u8,
+    ssid_len: usize,
+    psk_ptr: *const u8,
+    psk_len: usize,
+    freq_mhz: u32,
+    mac_ptr: *const u8,
+    go_ip_be: u32,
+    control_port: u16,
+    out_buf: *mut u8,
+    out_cap: usize,
+    out_len: *mut usize,
+) -> i32 {
+    catch_unwind(AssertUnwindSafe(|| {
+        if ssid_ptr.is_null() || out_buf.is_null() || out_len.is_null() {
+            return -1;
+        }
+        let Ok(ssid) = std::str::from_utf8(slice::from_raw_parts(ssid_ptr, ssid_len)) else {
+            return -2;
+        };
+        let psk = if psk_ptr.is_null() || psk_len == 0 {
+            ""
+        } else {
+            match std::str::from_utf8(slice::from_raw_parts(psk_ptr, psk_len)) {
+                Ok(s) => s,
+                Err(_) => return -2,
+            }
+        };
+        let mut go_mac = [0u8; 6];
+        if !mac_ptr.is_null() {
+            go_mac.copy_from_slice(slice::from_raw_parts(mac_ptr, 6));
+        }
+        let cfg = crate::nearby::P2pLinkConfig {
+            ssid: ssid.to_string(),
+            psk: psk.to_string(),
+            freq_mhz,
+            go_mac,
+            go_ip: Ipv4Addr::from(go_ip_be.to_be_bytes()),
+            control_port,
+            id_hash: Vec::new(),
+        };
+        let bytes = cfg.encode_json();
+        *out_len = bytes.len();
+        if bytes.len() > out_cap {
+            return -3;
+        }
+        slice::from_raw_parts_mut(out_buf, bytes.len()).copy_from_slice(&bytes);
+        0
+    }))
+    .unwrap_or(-99)
+}
+
+#[no_mangle]
+pub extern "C" fn miplay_uwb_is_pointed_at(
+    distance_cm: u32,
+    azimuth_deg: f32,
+    elevation_deg: f32,
+    max_distance_cm: u32,
+    max_azimuth_deg: f32,
+    max_elevation_deg: f32,
+) -> i32 {
+    catch_unwind(|| {
+        let cfg = crate::nearby::UwbPointingConfig {
+            max_distance_cm,
+            max_azimuth_deg,
+            max_elevation_deg,
+            ema_alpha: 1.0,
+        };
+        if crate::nearby::uwb_is_pointed_at(distance_cm, azimuth_deg, elevation_deg, &cfg) {
+            1
+        } else {
+            0
+        }
+    })
     .unwrap_or(-99)
 }

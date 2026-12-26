@@ -1,0 +1,4 @@
+[submodule "rust"]
+	path = rust
+	url = https://github.com/SUlTlUS/MiPlayCore.git
+	branch = main

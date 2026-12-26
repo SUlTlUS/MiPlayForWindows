@@ -49,7 +49,11 @@ public sealed record MiPlayCastDiagnostics(
     double MinimumEncodedAccessUnitAgeMilliseconds = 0,
     double MaximumEncodedAccessUnitAgeMilliseconds = 0,
     bool? ReceiverPaused = null,
-    bool? ContainsAudiblePcm = null);
+    bool? ContainsAudiblePcm = null,
+    string? NegotiatedCodecLabel = null,
+    bool? NegotiatedUseV2 = null,
+    bool? MediaEncrypted = null,
+    int? RecommendedBufferMilliseconds = null);
 
 public sealed record MiPlaySystemAudioRequest(
     RendererDevice Renderer,

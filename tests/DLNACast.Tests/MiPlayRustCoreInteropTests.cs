@@ -316,7 +316,8 @@ public sealed class MiPlayRustCoreInteropTests
             controlPort: ctrlPort,
             advertiseV2: true,
             preference: MiPlayAudioCodecPreference.AutoPreferLowLatency,
-            bindAddressOverride: IPAddress.Loopback);
+            bindAddressOverride: IPAddress.Loopback,
+            enableSmtcSync: false);
         await using var transmitter = new MiPlaySystemAudioTransmitter(runner);
 
         var uri = new Uri($"http://127.0.0.2:{ctrlPort}/control");
@@ -967,6 +968,91 @@ public sealed class MiPlayRustCoreInteropTests
         public IReadOnlyList<AudioSourceItem> GetOutputDevices() => [new("synthetic", "Synthetic")];
         public IReadOnlyList<AudioSourceItem> GetCandidateProcesses() => [];
         public IAudioCaptureSource CreateCapture(CaptureSelection selection) => new SyntheticToneSource(selection);
+    }
+
+    [Fact]
+    public void NearbyBleUwbAndP2pHelpersRoundTripViaRustFfi()
+    {
+        // BLE AD structure: Service Data (0x16), UUID 0xFE95, fc=0x0030 (MAC+cap), pid=0x051F, cnt=5,
+        // reversed MAC 63:EE:DD:CC:BB:AA, cap=0x2D, idHash=1122
+        byte[] ad =
+        [
+            15, 0x16, 0x95, 0xFE,
+            0x30, 0x00, 0x1F, 0x05, 0x05,
+            0x63, 0xEE, 0xDD, 0xCC, 0xBB, 0xAA,
+            0x2D,
+            0x11, 0x22,
+        ];
+        // Note: length byte must match remaining bytes (17)
+        ad[0] = (byte)(ad.Length - 1);
+
+        var bleJson = MiPlayRustCore.ParseBleAdvertisementJson(ad, rssiDbm: -50, txPowerDbm: -59);
+        Assert.NotNull(bleJson);
+        Assert.Contains("\"mac\":\"AA:BB:CC:DD:EE:63\"", bleJson, StringComparison.Ordinal);
+        Assert.Contains("\"idHash\":\"1122\"", bleJson, StringComparison.Ordinal);
+
+        Assert.True(MiPlayRustCore.IsUwbPointedAt(120, -10f, 5f));
+        Assert.False(MiPlayRustCore.IsUwbPointedAt(120, 45f, 5f));
+        Assert.False(MiPlayRustCore.IsUwbPointedAt(300, 0f, 0f));
+
+        byte[] mac = [0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0x63];
+        var p2pJson = MiPlayRustCore.EncodeP2pLinkConfigJson(
+            "DIRECT-LX06-6333",
+            "secret123",
+            5_180,
+            mac,
+            IPAddress.Parse("192.168.49.1"),
+            5_000);
+        Assert.Contains("\"p2p_ssid\":\"DIRECT-LX06-6333\"", p2pJson, StringComparison.Ordinal);
+        Assert.Contains("\"p2p_freq\":5180", p2pJson, StringComparison.Ordinal);
+        Assert.Contains("\"goIp\":\"192.168.49.1\"", p2pJson, StringComparison.Ordinal);
+        Assert.Contains("\"p2pMac\":\"AA:BB:CC:DD:EE:63\"", p2pJson, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task RustEngineSendMediaMetadataEmits0x0012ControlFrame()
+    {
+        using var listener = new TcpListener(IPAddress.Loopback, 0);
+        listener.Start();
+        var controlPort = ((IPEndPoint)listener.LocalEndpoint).Port;
+
+        var receivedTask = Task.Run(async () =>
+        {
+            using var peer = await listener.AcceptTcpClientAsync();
+            await using var stream = peer.GetStream();
+            var header = new byte[9];
+            while (true)
+            {
+                await stream.ReadExactlyAsync(header);
+                Assert.Equal((byte)'$', header[0]);
+                var cmd = BinaryPrimitives.ReadUInt16BigEndian(header.AsSpan(1, 2));
+                var len = BinaryPrimitives.ReadUInt32BigEndian(header.AsSpan(5, 4));
+                var payload = new byte[len];
+                if (len > 0) await stream.ReadExactlyAsync(payload);
+                if (cmd == 0x0012)
+                {
+                    var text = Encoding.UTF8.GetString(payload);
+                    if (text.Contains("\"mTitle\":\"Song\"", StringComparison.Ordinal))
+                    {
+                        return (cmd, text);
+                    }
+                }
+            }
+        });
+
+        using var engine = new MiPlayRustStreamEngine(IPAddress.Loopback, advertiseV2: true);
+        engine.Start();
+        engine.ConnectControl(IPAddress.Loopback, controlPort);
+        engine.SendMediaMetadata("Artist", "Album", "Song", 180_000, "Spotify", 40);
+
+        var (cmd, json) = await receivedTask.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.Equal((ushort)0x0012, cmd);
+        Assert.Contains("\"mArtist\":\"Artist\"", json, StringComparison.Ordinal);
+        Assert.Contains("\"mAlbum\":\"Album\"", json, StringComparison.Ordinal);
+        Assert.Contains("\"mTitle\":\"Song\"", json, StringComparison.Ordinal);
+        Assert.Contains("\"mDuration\":180000", json, StringComparison.Ordinal);
+        Assert.Contains("\"mSourceName\":\"Spotify\"", json, StringComparison.Ordinal);
+        engine.Stop();
     }
 
     private sealed class SyntheticToneSource(CaptureSelection selection) : IAudioCaptureSource
