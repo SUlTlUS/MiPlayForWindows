@@ -24,6 +24,7 @@ public sealed class PcmFrameBuffer : IAsyncDisposable
     private readonly long _frameTimestampTicks;
     private readonly bool _preserveFrameSequence;
     private readonly SemaphoreSlim? _writableSlots;
+    private readonly Action<PcmFrameRead>? _directSink;
     private PendingLatencyProbe? _latencyProbe;
     private long _overruns;
     private long _underruns;
@@ -47,6 +48,29 @@ public sealed class PcmFrameBuffer : IAsyncDisposable
         PcmFrameFormat format,
         int maximumMilliseconds = MaximumBufferMilliseconds,
         bool preserveFrameSequence = false)
+        : this(channelRoute, format, maximumMilliseconds, preserveFrameSequence, directSink: null)
+    {
+    }
+
+    internal PcmFrameBuffer(
+        AudioChannelRoute channelRoute,
+        PcmFrameFormat format,
+        Action<PcmFrameRead> directSink)
+        : this(
+            channelRoute,
+            format,
+            MaximumBufferMilliseconds,
+            preserveFrameSequence: false,
+            directSink ?? throw new ArgumentNullException(nameof(directSink)))
+    {
+    }
+
+    private PcmFrameBuffer(
+        AudioChannelRoute channelRoute,
+        PcmFrameFormat format,
+        int maximumMilliseconds,
+        bool preserveFrameSequence,
+        Action<PcmFrameRead>? directSink)
     {
         if (!Enum.IsDefined(channelRoute)) throw new ArgumentOutOfRangeException(nameof(channelRoute));
         ArgumentNullException.ThrowIfNull(format);
@@ -60,6 +84,7 @@ public sealed class PcmFrameBuffer : IAsyncDisposable
         _channelRoute = channelRoute;
         Format = format;
         _preserveFrameSequence = preserveFrameSequence;
+        _directSink = directSink;
         _capacityFrames = Math.Max(
             1,
             (int)Math.Floor(maximumMilliseconds / format.FrameDurationMilliseconds));
@@ -155,6 +180,15 @@ public sealed class PcmFrameBuffer : IAsyncDisposable
             presentationTimeMicroseconds,
             reanchorPresentationTimeline,
             captureDiscontinuity);
+        if (_directSink is { } sink)
+        {
+            lock (_queueGate)
+            {
+                if (_completed) return;
+            }
+            sink(frame);
+            return;
+        }
         lock (_queueGate)
         {
             if (_completed) return;

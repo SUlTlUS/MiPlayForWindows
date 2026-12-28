@@ -41,7 +41,7 @@ public sealed class AppSettingsStoreTests
 
             var loaded = await new AppSettingsStore(basePath).LoadAsync();
 
-            Assert.Equal(1_000, loaded.MiPlayTimeOffsetMilliseconds);
+            Assert.Equal(0, loaded.MiPlayTimeOffsetMilliseconds);
         }
         finally
         {

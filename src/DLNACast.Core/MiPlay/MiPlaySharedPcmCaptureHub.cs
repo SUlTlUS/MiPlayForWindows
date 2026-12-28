@@ -22,11 +22,10 @@ public sealed class MiPlaySharedPcmCaptureHub(IAudioSourceCatalog audioSources)
     private readonly SemaphoreSlim _lifecycleGate = new(1, 1);
     private readonly Lock _subscribersGate = new();
     private readonly List<Subscriber> _subscribers = [];
+    private volatile Subscriber[] _subscriberSnapshot = [];
 
     private SwitchableAudioCaptureSource? _capture;
     private PcmFrameBuffer? _ingestBuffer;
-    private CancellationTokenSource? _pumpCts;
-    private Task? _pumpTask;
     private CaptureSelection? _activeSelection;
 
     public async Task<IMiPlayPcmCaptureLease> AcquireLeaseAsync(
@@ -42,16 +41,14 @@ public sealed class MiPlaySharedPcmCaptureHub(IAudioSourceCatalog audioSources)
         {
             if (_capture is null || _ingestBuffer is null)
             {
-                var ingest = new PcmFrameBuffer(AudioChannelRoute.Stereo, PcmFrameFormat.MiPlayAacEld);
+                var ingest = new PcmFrameBuffer(AudioChannelRoute.Stereo, PcmFrameFormat.MiPlayAacEld, OnFrameCaptured);
                 var capture = new SwitchableAudioCaptureSource(_audioSources, selection);
-                var pumpCts = new CancellationTokenSource();
                 try
                 {
-                    await capture.StartAsync(ingest, pumpCts.Token).ConfigureAwait(false);
+                    await capture.StartAsync(ingest, cancellationToken).ConfigureAwait(false);
                 }
                 catch
                 {
-                    pumpCts.Dispose();
                     await capture.DisposeAsync().ConfigureAwait(false);
                     await ingest.DisposeAsync().ConfigureAwait(false);
                     throw;
@@ -59,9 +56,7 @@ public sealed class MiPlaySharedPcmCaptureHub(IAudioSourceCatalog audioSources)
 
                 _ingestBuffer = ingest;
                 _capture = capture;
-                _pumpCts = pumpCts;
                 _activeSelection = selection;
-                _pumpTask = Task.Run(() => RunPumpAsync(ingest, pumpCts.Token));
             }
             else if (!Equals(_activeSelection, selection))
             {
@@ -79,6 +74,7 @@ public sealed class MiPlaySharedPcmCaptureHub(IAudioSourceCatalog audioSources)
                 }
                 destination.TrimToLatest(0);
                 _subscribers.Add(subscriber);
+                _subscriberSnapshot = [.. _subscribers];
             }
 
             return new Lease(this, subscriber);
@@ -115,8 +111,6 @@ public sealed class MiPlaySharedPcmCaptureHub(IAudioSourceCatalog audioSources)
     {
         SwitchableAudioCaptureSource? captureToStop = null;
         PcmFrameBuffer? ingestToDispose = null;
-        CancellationTokenSource? ctsToCancel = null;
-        Task? pumpToAwait = null;
 
         await _lifecycleGate.WaitAsync().ConfigureAwait(false);
         try
@@ -125,6 +119,7 @@ public sealed class MiPlaySharedPcmCaptureHub(IAudioSourceCatalog audioSources)
             lock (_subscribersGate)
             {
                 _subscribers.Remove(subscriber);
+                _subscriberSnapshot = [.. _subscribers];
                 shouldStop = _subscribers.Count == 0;
             }
 
@@ -132,12 +127,8 @@ public sealed class MiPlaySharedPcmCaptureHub(IAudioSourceCatalog audioSources)
             {
                 captureToStop = _capture;
                 ingestToDispose = _ingestBuffer;
-                ctsToCancel = _pumpCts;
-                pumpToAwait = _pumpTask;
                 _capture = null;
                 _ingestBuffer = null;
-                _pumpCts = null;
-                _pumpTask = null;
                 _activeSelection = null;
             }
         }
@@ -146,10 +137,6 @@ public sealed class MiPlaySharedPcmCaptureHub(IAudioSourceCatalog audioSources)
             _lifecycleGate.Release();
         }
 
-        if (ctsToCancel is not null)
-        {
-            try { ctsToCancel.Cancel(); } catch { }
-        }
         if (ingestToDispose is not null)
         {
             ingestToDispose.Complete();
@@ -159,54 +146,18 @@ public sealed class MiPlaySharedPcmCaptureHub(IAudioSourceCatalog audioSources)
             try { await captureToStop.StopAsync().ConfigureAwait(false); } catch { }
             try { await captureToStop.DisposeAsync().ConfigureAwait(false); } catch { }
         }
-        if (pumpToAwait is not null)
-        {
-            try { await pumpToAwait.ConfigureAwait(false); } catch { }
-        }
         if (ingestToDispose is not null)
         {
             await ingestToDispose.DisposeAsync().ConfigureAwait(false);
         }
-        ctsToCancel?.Dispose();
     }
 
-    private async Task RunPumpAsync(PcmFrameBuffer ingest, CancellationToken cancellationToken)
+    private void OnFrameCaptured(PcmFrameRead frame)
     {
-        Subscriber[] snapshot = [];
-        try
+        var snapshot = _subscriberSnapshot;
+        for (var i = 0; i < snapshot.Length; i++)
         {
-            while (!cancellationToken.IsCancellationRequested)
-            {
-                if (ingest.BufferedFrames > 2)
-                {
-                    ingest.TrimToLatest(1);
-                }
-
-                var next = await ingest.ReadNextCapturedFrameAsync(cancellationToken)
-                    .ConfigureAwait(false);
-                if (next is not PcmFrameRead frame)
-                {
-                    return;
-                }
-
-                lock (_subscribersGate)
-                {
-                    if (_subscribers.Count == 0) continue;
-                    snapshot = _subscribers.ToArray();
-                }
-
-                foreach (var subscriber in snapshot)
-                {
-                    subscriber.Write(frame);
-                }
-            }
-        }
-        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
-        {
-        }
-        catch
-        {
-            // Individual subscriber sessions time out or stop cleanly via their own tokens.
+            snapshot[i].Write(frame);
         }
     }
 

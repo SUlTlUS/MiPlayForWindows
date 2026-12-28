@@ -10,7 +10,7 @@ public sealed record AppSettings(
     bool AllowMp3Fallback = true,
     bool MinimizeToTray = true,
     bool SpeakerOnlyPlayback = true,
-    int MiPlayTimeOffsetMilliseconds = 1_000,
+    int MiPlayTimeOffsetMilliseconds = 0,
     bool UseRustMiPlayCore = true,
     string? SilentOutputEndpointId = null);
 

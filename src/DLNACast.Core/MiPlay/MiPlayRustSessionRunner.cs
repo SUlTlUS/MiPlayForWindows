@@ -21,7 +21,8 @@ public sealed class MiPlayRustSessionRunner :
     IMiPlayPlaybackController,
     IMiPlayReceiverVolumeController,
     IMiPlayAudioCaptureController,
-    IMiPlayLatencyProbeController
+    IMiPlayLatencyProbeController,
+    IMiPlayTimeOffsetController
 {
     private const int AacPreWarmFrameCount = 3;
 
@@ -121,6 +122,20 @@ public sealed class MiPlayRustSessionRunner :
             (_activeEngine ?? throw new InvalidOperationException("No active Rust MiPlay session.")).SetVolume(volume);
         }
         ReceiverVolumeChanged?.Invoke(this, new MiPlayReceiverVolumeChangedEventArgs(volume));
+        return Task.CompletedTask;
+    }
+
+    public Task SetPlaybackDelayAsync(TimeSpan delay, CancellationToken cancellationToken = default)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        lock (_engineGate)
+        {
+            if (_activeEngine is { } engine && _isStreaming)
+            {
+                var delayUs = (ulong)Math.Max(0, Math.Round(delay.TotalMilliseconds * 1_000.0));
+                engine.SetPlaybackDelayUs(delayUs);
+            }
+        }
         return Task.CompletedTask;
     }
 

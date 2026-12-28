@@ -166,3 +166,8 @@ public interface IMiPlayPlaybackController
         ResumeAsync(cancellationToken);
     Task CloseAsync(CancellationToken cancellationToken = default);
 }
+
+public interface IMiPlayTimeOffsetController
+{
+    Task SetPlaybackDelayAsync(TimeSpan delay, CancellationToken cancellationToken = default);
+}

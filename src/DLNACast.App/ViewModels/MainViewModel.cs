@@ -51,6 +51,8 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
     private bool _isProcessMode;
     private bool _isStereoSplitMode;
     private bool _isSpeakerOnlyPlayback = true;
+    private int _miPlayTimeOffsetMilliseconds;
+    private CancellationTokenSource? _timeOffsetApplyCts;
     private bool _isBusy;
     private bool _isPrivateNetwork;
     private string _networkSummary = SystemLanguage.Select("正在检查网络…", "Checking the network…");
@@ -166,6 +168,65 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
     public bool CanUseSpeakerOnlyPlayback => !IsBusy;
     public bool CanUseStereoSplit => !IsBusy;
     public string AppVersionText => $"v{_updateService.CurrentVersionText}";
+
+    public double MiPlayTimeOffsetMilliseconds
+    {
+        get => _miPlayTimeOffsetMilliseconds;
+        set
+        {
+            var clamped = Math.Clamp((int)Math.Round(value), 0, 1_000);
+            if (_miPlayTimeOffsetMilliseconds == clamped) return;
+            _miPlayTimeOffsetMilliseconds = clamped;
+            OnPropertyChanged();
+            OnPropertyChanged(nameof(MiPlayTimeOffsetValueText));
+            ScheduleApplyMiPlayTimeOffset(clamped);
+        }
+    }
+
+    public string MiPlayTimeOffsetValueText => _miPlayTimeOffsetMilliseconds == 0
+        ? SystemLanguage.Select("0 ms · 极低延迟直通", "0 ms · Pass-through")
+        : SystemLanguage.Select($"{_miPlayTimeOffsetMilliseconds} ms · 时钟同步", $"{_miPlayTimeOffsetMilliseconds} ms · Clock sync");
+
+    private void ScheduleApplyMiPlayTimeOffset(int milliseconds)
+    {
+        var previous = Interlocked.Exchange(ref _timeOffsetApplyCts, null);
+        if (previous is not null)
+        {
+            try { previous.Cancel(); } catch { }
+            previous.Dispose();
+        }
+        if (!_isInitialized) return;
+
+        var cts = CancellationTokenSource.CreateLinkedTokenSource(_lifetime.Token);
+        _timeOffsetApplyCts = cts;
+        _ = ApplyMiPlayTimeOffsetAsync(milliseconds, cts.Token);
+    }
+
+    private async Task ApplyMiPlayTimeOffsetAsync(int milliseconds, CancellationToken cancellationToken)
+    {
+        try
+        {
+            await Task.Delay(150, cancellationToken);
+            await _settingsSaveGate.WaitAsync(cancellationToken);
+            try
+            {
+                _settings = _settings with { MiPlayTimeOffsetMilliseconds = milliseconds };
+                await _engine.SettingsStore.SaveAsync(_settings, cancellationToken);
+            }
+            finally
+            {
+                _settingsSaveGate.Release();
+            }
+            await _engine.SetMiPlayTimeOffsetAsync(TimeSpan.FromMilliseconds(milliseconds), cancellationToken);
+        }
+        catch (OperationCanceledException)
+        {
+        }
+        catch (Exception ex)
+        {
+            _engine.Logger.Error($"Failed to apply MiPlay TIME_OFFSET ({milliseconds} ms)", ex);
+        }
+    }
 
     public bool IsCheckingForUpdates
     {
@@ -515,6 +576,10 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
         _engine.PreferredSilentOutputEndpointId = _settings.SilentOutputEndpointId;
         _isSpeakerOnlyPlayback = _settings.SpeakerOnlyPlayback;
         OnPropertyChanged(nameof(IsSpeakerOnlyPlayback));
+        _miPlayTimeOffsetMilliseconds = Math.Clamp(_settings.MiPlayTimeOffsetMilliseconds, 0, 1_000);
+        OnPropertyChanged(nameof(MiPlayTimeOffsetMilliseconds));
+        OnPropertyChanged(nameof(MiPlayTimeOffsetValueText));
+        await _engine.SetMiPlayTimeOffsetAsync(TimeSpan.FromMilliseconds(_miPlayTimeOffsetMilliseconds), _lifetime.Token);
         IsProcessMode = string.Equals(_settings.CaptureMode, "Process", StringComparison.OrdinalIgnoreCase);
         _isInitialized = true;
         RefreshNetworkStatus();
@@ -1164,7 +1229,7 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
             var selection = CreateCaptureSelection(IsProcessMode, SelectedSource);
             var miPlayFlags = await Task.WhenAll(targets.Select(t => ProbeMiPlaySupportAsync(t.Renderer.Address, _lifetime.Token)));
             var useMiPlayGroup = miPlayFlags.Length > 0 && miPlayFlags.All(supported => supported);
-            var offset = TimeSpan.Zero;
+            var offset = TimeSpan.FromMilliseconds(_miPlayTimeOffsetMilliseconds);
             CastTargetResult[] results;
             var updatedRunningMiPlayGroup = false;
             if (useMiPlayGroup && _engine.HasActiveSharedMiPlaySession && _engine.GetActiveSessionCount() > 0)
@@ -1257,7 +1322,7 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
                 selection,
                 _settings.AllowMp3Fallback,
                 IsSpeakerOnlyPlayback,
-                TimeSpan.Zero,
+                TimeSpan.FromMilliseconds(_miPlayTimeOffsetMilliseconds),
                 MiPlayAudioCodecPreference.AutoPreferLowLatency,
                 _lifetime.Token);
             if (result.Error is not null) throw result.Error;
@@ -1968,6 +2033,12 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
     public async ValueTask DisposeAsync()
     {
         _lifetime.Cancel();
+        var pendingOffset = Interlocked.Exchange(ref _timeOffsetApplyCts, null);
+        if (pendingOffset is not null)
+        {
+            try { pendingOffset.Cancel(); } catch { }
+            pendingOffset.Dispose();
+        }
         _castDurationTimer.Stop();
         _castDurationTimer.Tick -= OnCastDurationTimerTick;
         _engine.DlnaDiagnosticsChanged -= OnEngineDlnaDiagnosticsChanged;

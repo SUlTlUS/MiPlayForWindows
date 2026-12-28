@@ -243,6 +243,31 @@ public sealed class MiPlaySystemAudioTransmitter : IAsyncDisposable
         await volumeController.SetReceiverVolumeAsync(volume, cancellationToken).ConfigureAwait(false);
     }
 
+    public async Task SetPlaybackDelayAsync(
+        TimeSpan delay,
+        CancellationToken cancellationToken = default)
+    {
+        IMiPlayTimeOffsetController? controller;
+        await gate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            if (!IsActive || Diagnostics.State == MiPlayCastState.Stopping)
+            {
+                return;
+            }
+            controller = runner as IMiPlayTimeOffsetController;
+        }
+        finally
+        {
+            gate.Release();
+        }
+
+        if (controller is not null)
+        {
+            await controller.SetPlaybackDelayAsync(delay, cancellationToken).ConfigureAwait(false);
+        }
+    }
+
     public async Task SetCaptureSelectionAsync(
         CaptureSelection selection,
         CancellationToken cancellationToken = default)

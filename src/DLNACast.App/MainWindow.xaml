@@ -591,6 +591,40 @@
                                     CornerRadius="{ThemeResource OverlayCornerRadius}"
                                     Background="{ThemeResource SubtleSurfaceBrush}"
                                     BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}"
+                                    BorderThickness="1">
+                                <StackPanel Spacing="6">
+                                    <Grid ColumnSpacing="8">
+                                        <Grid.ColumnDefinitions>
+                                            <ColumnDefinition Width="*" />
+                                            <ColumnDefinition Width="Auto" />
+                                        </Grid.ColumnDefinitions>
+                                        <TextBlock Text="{Binding Text.MiPlayTimeOffsetLabel}"
+                                                   FontSize="12"
+                                                   FontWeight="SemiBold"
+                                                   VerticalAlignment="Center" />
+                                        <TextBlock Grid.Column="1"
+                                                   Text="{Binding MiPlayTimeOffsetValueText}"
+                                                   FontSize="11"
+                                                   FontFamily="Consolas"
+                                                   Foreground="{ThemeResource TextFillColorSecondaryBrush}"
+                                                   VerticalAlignment="Center" />
+                                    </Grid>
+                                    <Slider Margin="0"
+                                            Minimum="0"
+                                            Maximum="1000"
+                                            StepFrequency="50"
+                                            Value="{Binding MiPlayTimeOffsetMilliseconds, Mode=TwoWay}"
+                                            AutomationProperties.Name="{Binding Text.MiPlayTimeOffsetLabel}" />
+                                    <TextBlock Text="{Binding Text.MiPlayTimeOffsetHint}"
+                                               FontSize="11"
+                                               Foreground="{ThemeResource MutedTextBrush}"
+                                               TextWrapping="Wrap" />
+                                </StackPanel>
+                            </Border>
+                            <Border Padding="12,10"
+                                    CornerRadius="{ThemeResource OverlayCornerRadius}"
+                                    Background="{ThemeResource SubtleSurfaceBrush}"
+                                    BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}"
                                     BorderThickness="1"
                                     Visibility="{Binding VirtualDriverInstallBannerVisibility}">
                                 <Grid ColumnSpacing="10" RowSpacing="8">

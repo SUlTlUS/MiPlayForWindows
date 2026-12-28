@@ -947,6 +947,9 @@ public static class MiPlayRustCore
     internal static extern int miplay_engine_update_time_offset(IntPtr handle, ulong offsetUs);
 
     [DllImport(LibraryName, CallingConvention = CallingConvention.Cdecl)]
+    internal static extern int miplay_engine_set_playback_delay(IntPtr handle, ulong delayUs);
+
+    [DllImport(LibraryName, CallingConvention = CallingConvention.Cdecl)]
     internal static extern int miplay_engine_enable_control_safety(
         IntPtr handle,
         byte[] key16,
@@ -1437,6 +1440,13 @@ public sealed class MiPlayRustStreamEngine : IDisposable
         ThrowIfDisposed();
         var rc = MiPlayRustCore.miplay_engine_update_time_offset(_handle, offsetUs);
         if (rc != 0) throw new InvalidOperationException($"Rust miplay_engine_update_time_offset failed with code {rc}.");
+    }
+
+    public void SetPlaybackDelayUs(ulong delayUs)
+    {
+        ThrowIfDisposed();
+        var rc = MiPlayRustCore.miplay_engine_set_playback_delay(_handle, delayUs);
+        if (rc != 0) throw new InvalidOperationException($"Rust miplay_engine_set_playback_delay failed with code {rc}.");
     }
 
     public void EnableControlSafety(

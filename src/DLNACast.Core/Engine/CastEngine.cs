@@ -37,7 +37,7 @@ public sealed class CastEngine : ICastEngine
     private string? _activeMiPlayGroupEncoderPath;
     private CastProtocol _activeProtocol = CastProtocol.Dlna;
     private bool _isSpeakerOnlyPlayback = true;
-    private double _miPlayTimeOffsetMilliseconds = 1_000;
+    private double _miPlayTimeOffsetMilliseconds;
     private MiPlayAudioCodecPreference _activeCodecPreference = MiPlayAudioCodecPreference.AutoPreferLowLatency;
     private IReadOnlyList<RendererDevice> _renderers = [];
     private IReadOnlyList<AudioSourceItem> _audioSources = [];
@@ -708,15 +708,41 @@ public sealed class CastEngine : ICastEngine
         }
     }
 
-    public Task SetMiPlayTimeOffsetAsync(TimeSpan timeOffset, CancellationToken cancellationToken = default)
+    public async Task SetMiPlayTimeOffsetAsync(TimeSpan timeOffset, CancellationToken cancellationToken = default)
     {
         cancellationToken.ThrowIfCancellationRequested();
+        var clampedMs = Math.Clamp(timeOffset.TotalMilliseconds, 0, 2_000);
+        var clamped = TimeSpan.FromMilliseconds(clampedMs);
+        MiPlaySessionHandle[] activeSessions;
         lock (_sessionGate)
         {
-            _miPlayTimeOffsetMilliseconds = timeOffset.TotalMilliseconds;
+            _miPlayTimeOffsetMilliseconds = clampedMs;
+            activeSessions = _miPlaySessions.Values
+                .Where(s => s.Transmitter.IsActive)
+                .ToArray();
+        }
+        if (activeSessions.Length > 0)
+        {
+            await Task.WhenAll(activeSessions.Select(async session =>
+            {
+                try
+                {
+                    await session.Transmitter.SetPlaybackDelayAsync(clamped, cancellationToken)
+                        .ConfigureAwait(false);
+                }
+                catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+                {
+                    throw;
+                }
+                catch (Exception ex)
+                {
+                    Logger.Error(
+                        $"Failed to update MiPlay TIME_OFFSET to {clampedMs:0} ms on {session.Device.FriendlyName}",
+                        ex);
+                }
+            })).ConfigureAwait(false);
         }
         RaiseStateChanged();
-        return Task.CompletedTask;
     }
 
     public async Task<bool> ToggleMiPlayPlaybackAsync(CancellationToken cancellationToken = default)
