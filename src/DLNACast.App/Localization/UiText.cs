@@ -43,6 +43,12 @@ public sealed class UiText
     public string TrayHint => SystemLanguage.Select(
         "关闭窗口后，应用仍会在系统托盘运行。",
         "The app keeps running in the system tray after the window is closed.");
+    public string LaunchAtStartup => SystemLanguage.Select(
+        "开机自动启动（后台托盘）",
+        "Launch at Windows startup (minimized to tray)");
+    public string LaunchAtStartupTooltip => SystemLanguage.Select(
+        "登录 Windows 时自动在系统托盘静默启动 MiPlay Cast",
+        "Automatically start MiPlay Cast silently in the system tray when signing in to Windows");
     public string VirtualDriverDialogTitle => SystemLanguage.Select(
         "配置单应用静默输出",
         "Set up single-app silent output");

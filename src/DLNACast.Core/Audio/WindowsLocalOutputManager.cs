@@ -1,3 +1,5 @@
+using System.Diagnostics;
+using System.Text.Json;
 using DLNACast.Core.Abstractions;
 using DLNACast.Core.Localization;
 using DLNACast.Core.Models;
@@ -24,17 +26,178 @@ public sealed class WindowsLocalOutputManager : ILocalOutputManager, ILocalOutpu
 
     private static readonly Role[] Roles = [Role.Console, Role.Multimedia, Role.Communications];
     private readonly IWindowsAudioOutputBackend _backend;
+    private readonly string? _restoreStatePath;
     private string? _preferredSilentOutputEndpointId;
 
     public WindowsLocalOutputManager()
-        : this(LiveWindowsAudioOutputBackend.Instance)
+        : this(LiveWindowsAudioOutputBackend.Instance, GetDefaultRestoreStatePath())
     {
     }
 
-    internal WindowsLocalOutputManager(IWindowsAudioOutputBackend backend)
+    internal WindowsLocalOutputManager(IWindowsAudioOutputBackend backend, string? restoreStatePath = null)
     {
         _backend = backend ?? throw new ArgumentNullException(nameof(backend));
+        _restoreStatePath = restoreStatePath;
     }
+
+    private static string GetDefaultRestoreStatePath()
+    {
+        try
+        {
+            return Path.Combine(Windows.Storage.ApplicationData.Current.LocalFolder.Path, "route-restore.json");
+        }
+        catch
+        {
+            return Path.Combine(
+                Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+                "DLNACast",
+                "route-restore.json");
+        }
+    }
+
+    public static bool IsVirtualBusEndpoint(string? friendlyName) =>
+        GetVirtualSpeakerPriority(friendlyName ?? string.Empty) >= 0;
+
+    /// <summary>
+    /// Restores the user's original Windows default audio endpoints if a previous MiPlay Cast
+    /// process exited abnormally (crash / force-kill / power loss) while routed to a virtual speaker.
+    /// Skips restoration if the recorded owner PID + start timestamp is still alive.
+    /// </summary>
+    public static void RestoreOrphanedSystemRouteIfNeeded() =>
+        RestoreOrphanedSystemRouteIfNeeded(LiveWindowsAudioOutputBackend.Instance, GetDefaultRestoreStatePath());
+
+    internal static bool RestoreOrphanedSystemRouteIfNeeded(
+        IWindowsAudioOutputBackend backend,
+        string restoreStatePath)
+    {
+        if (string.IsNullOrWhiteSpace(restoreStatePath) || !File.Exists(restoreStatePath))
+        {
+            return false;
+        }
+
+        RouteRestoreSnapshot? snapshot;
+        try
+        {
+            snapshot = JsonSerializer.Deserialize<RouteRestoreSnapshot>(File.ReadAllText(restoreStatePath));
+        }
+        catch
+        {
+            TryDeleteFile(restoreStatePath);
+            return false;
+        }
+
+        if (snapshot is null || snapshot.Endpoints is null || snapshot.Endpoints.Count == 0)
+        {
+            TryDeleteFile(restoreStatePath);
+            return false;
+        }
+
+        if (IsOwnerProcessStillAlive(snapshot.OwnerPid, snapshot.OwnerStartTimeUtcTicks))
+        {
+            return false;
+        }
+
+        var restoredAny = false;
+        try
+        {
+            var currentDefaults = backend.GetDefaultSystemEndpoints(Roles);
+            var matchesVirtual = currentDefaults.Values.Any(id =>
+                string.Equals(id, snapshot.VirtualEndpointId, StringComparison.OrdinalIgnoreCase));
+            if (matchesVirtual)
+            {
+                foreach (var (roleName, endpointId) in snapshot.Endpoints)
+                {
+                    if (Enum.TryParse<Role>(roleName, ignoreCase: true, out var role) &&
+                        !string.IsNullOrWhiteSpace(endpointId))
+                    {
+                        try
+                        {
+                            backend.SetDefaultSystemEndpoint(endpointId, role);
+                            restoredAny = true;
+                        }
+                        catch
+                        {
+                        }
+                    }
+                }
+            }
+        }
+        catch
+        {
+        }
+        finally
+        {
+            TryDeleteFile(restoreStatePath);
+        }
+
+        return restoredAny;
+    }
+
+    private static bool IsOwnerProcessStillAlive(int pid, long startTimeUtcTicks)
+    {
+        if (pid <= 0 || pid == Environment.ProcessId) return false;
+        try
+        {
+            using var proc = Process.GetProcessById(pid);
+            if (proc.HasExited) return false;
+            if (startTimeUtcTicks <= 0) return true;
+            return Math.Abs(proc.StartTime.ToUniversalTime().Ticks - startTimeUtcTicks) < TimeSpan.TicksPerSecond * 2;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    private static void TryDeleteFile(string path)
+    {
+        try { if (File.Exists(path)) File.Delete(path); } catch { }
+    }
+
+    private void SaveRestoreSnapshot(string virtualEndpointId, IReadOnlyDictionary<Role, string> previousEndpoints)
+    {
+        if (string.IsNullOrWhiteSpace(_restoreStatePath)) return;
+        try
+        {
+            long startTicks = 0;
+            try
+            {
+                using var self = Process.GetCurrentProcess();
+                startTicks = self.StartTime.ToUniversalTime().Ticks;
+            }
+            catch
+            {
+            }
+
+            var snapshot = new RouteRestoreSnapshot(
+                OwnerPid: Environment.ProcessId,
+                OwnerStartTimeUtcTicks: startTicks,
+                VirtualEndpointId: virtualEndpointId,
+                Endpoints: previousEndpoints.ToDictionary(kv => kv.Key.ToString(), kv => kv.Value));
+            var dir = Path.GetDirectoryName(_restoreStatePath);
+            if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
+            var tmp = _restoreStatePath + ".tmp";
+            File.WriteAllText(tmp, JsonSerializer.Serialize(snapshot));
+            File.Move(tmp, _restoreStatePath, overwrite: true);
+        }
+        catch
+        {
+        }
+    }
+
+    private void ClearRestoreSnapshot()
+    {
+        if (!string.IsNullOrWhiteSpace(_restoreStatePath))
+        {
+            TryDeleteFile(_restoreStatePath);
+        }
+    }
+
+    private sealed record RouteRestoreSnapshot(
+        int OwnerPid,
+        long OwnerStartTimeUtcTicks,
+        string VirtualEndpointId,
+        Dictionary<string, string> Endpoints);
 
     public string? PreferredSilentOutputEndpointId
     {
@@ -101,16 +264,19 @@ public sealed class WindowsLocalOutputManager : ILocalOutputManager, ILocalOutpu
     private ILocalOutputLease RouteSystemAudio(VirtualSpeakerEndpoint virtualSpeaker)
     {
         var previousEndpoints = _backend.GetDefaultSystemEndpoints(Roles);
+        SaveRestoreSnapshot(virtualSpeaker.Id, previousEndpoints);
         try
         {
             foreach (var role in Roles)
             {
                 _backend.SetDefaultSystemEndpoint(virtualSpeaker.Id, role);
             }
+            EnsureVirtualBusUnityGain(virtualSpeaker.Id);
         }
         catch
         {
             RestoreSystemDefaults(previousEndpoints);
+            ClearRestoreSnapshot();
             throw;
         }
 
@@ -118,6 +284,27 @@ public sealed class WindowsLocalOutputManager : ILocalOutputManager, ILocalOutpu
             this,
             new CaptureSelection.SystemMix(virtualSpeaker.Id, virtualSpeaker.FriendlyName),
             previousEndpoints);
+    }
+
+    private void EnsureVirtualBusUnityGain(string virtualEndpointId)
+    {
+        if (!ReferenceEquals(_backend, LiveWindowsAudioOutputBackend.Instance)) return;
+        try
+        {
+            using var enumerator = new MMDeviceEnumerator();
+            using var device = enumerator.GetDevice(virtualEndpointId);
+            if (device.AudioEndpointVolume.Mute)
+            {
+                device.AudioEndpointVolume.Mute = false;
+            }
+            if (device.AudioEndpointVolume.MasterVolumeLevelScalar < 0.99f)
+            {
+                device.AudioEndpointVolume.MasterVolumeLevelScalar = 1.0f;
+            }
+        }
+        catch
+        {
+        }
     }
 
     private ILocalOutputLease MuteSystemAudio(CaptureSelection.SystemMix systemMix)
@@ -204,6 +391,7 @@ public sealed class WindowsLocalOutputManager : ILocalOutputManager, ILocalOutpu
             if (Interlocked.Exchange(ref _restored, 1) == 0)
             {
                 owner.RestoreSystemDefaults(previousEndpoints);
+                owner.ClearRestoreSnapshot();
             }
             return ValueTask.CompletedTask;
         }

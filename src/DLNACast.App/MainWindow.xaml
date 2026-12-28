@@ -881,10 +881,23 @@
                     </Border>
 
                     <Border Style="{StaticResource AppCardStyle}" Padding="18">
-                        <StackPanel Orientation="Horizontal" Spacing="10">
-                            <FontIcon Glyph="&#xE946;" FontSize="16" Foreground="{ThemeResource MutedTextBrush}" />
-                            <TextBlock Text="{Binding Text.TrayHint}" Style="{StaticResource SecondaryTextStyle}" FontSize="12" />
-                        </StackPanel>
+                        <Grid ColumnSpacing="12">
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="*" />
+                                <ColumnDefinition Width="Auto" />
+                            </Grid.ColumnDefinitions>
+                            <StackPanel Orientation="Horizontal" Spacing="10" VerticalAlignment="Center">
+                                <FontIcon Glyph="&#xE946;" FontSize="16" Foreground="{ThemeResource MutedTextBrush}" />
+                                <TextBlock Text="{Binding Text.TrayHint}" Style="{StaticResource SecondaryTextStyle}" FontSize="12" TextWrapping="Wrap" />
+                            </StackPanel>
+                            <CheckBox Grid.Column="1"
+                                      Content="{Binding Text.LaunchAtStartup}"
+                                      IsChecked="{Binding LaunchAtStartup, Mode=TwoWay}"
+                                      ToolTipService.ToolTip="{Binding Text.LaunchAtStartupTooltip}"
+                                      AutomationProperties.Name="{Binding Text.LaunchAtStartup}"
+                                      MinWidth="0"
+                                      VerticalAlignment="Center" />
+                        </Grid>
                     </Border>
                 </StackPanel>
             </Grid>
