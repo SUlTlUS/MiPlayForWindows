@@ -279,6 +279,21 @@ public sealed class MiPlayRustSessionRunner :
                 }
             }
 
+            if (!IPAddress.IsLoopback(request.Renderer.Address) && !IPAddress.IsLoopback(bindAddress))
+            {
+                var firewallCoverage = WindowsFirewallHelper.InspectCurrentProcessInboundRules();
+                if (!firewallCoverage.IsLanInboundAllowed)
+                {
+                    report(new MiPlayCastDiagnostics(
+                        MiPlayCastState.Bootstrapping,
+                        SystemLanguage.Select(
+                            "检测到防火墙未放行专用/公用网络入站连接，正在请求放行…",
+                            "Requesting Windows Firewall inbound access for reverse RTSP…")));
+                    await WindowsFirewallHelper.EnsureCurrentProcessInboundAllowedAsync(sessionCts.Token)
+                        .ConfigureAwait(false);
+                }
+            }
+
             report(new MiPlayCastDiagnostics(
                 MiPlayCastState.AwaitingReceiver,
                 SystemLanguage.Select("等待音箱反向连接 RTSP…", "Waiting for receiver reverse RTSP connection…")));
@@ -304,6 +319,14 @@ public sealed class MiPlayRustSessionRunner :
             var negotiated = engine.GetStats();
             if (negotiated.State != (uint)MiPlayRustEngineState.Streaming)
             {
+                if (!IPAddress.IsLoopback(request.Renderer.Address)
+                    && !WindowsFirewallHelper.InspectCurrentProcessInboundRules().IsLanInboundAllowed)
+                {
+                    throw new TimeoutException(SystemLanguage.Select(
+                        $"{request.Renderer.FriendlyName} 反向 RTSP 连接被 Windows 防火墙拦截（缺少专用/公用网络入站放行规则）。请同意防火墙放行提示或手动放行 DLNACast.App.exe 的 TCP/UDP 入站后重试。",
+                        $"{request.Renderer.FriendlyName}'s reverse RTSP connection was blocked by Windows Firewall (missing Private/Public inbound rule for DLNACast.App.exe). Approve the firewall prompt or allow inbound TCP/UDP and retry."));
+                }
+
                 throw new TimeoutException(SystemLanguage.Select(
                     $"{request.Renderer.FriendlyName} 在 10 秒内未完成反向 RTSP 握手（若音箱异常可尝试重启该音箱）。",
                     $"{request.Renderer.FriendlyName} did not complete reverse RTSP handshake within 10 seconds (try restarting the speaker if it stays unresponsive)."));
