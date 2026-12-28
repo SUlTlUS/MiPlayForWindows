@@ -514,15 +514,24 @@
                                     <TextBlock Text="{Binding Text.AudioSource}" Style="{StaticResource SectionTitleStyle}" />
                                     <TextBlock Text="{Binding Text.AudioSourceHint}" Style="{StaticResource SecondaryTextStyle}" FontSize="12" />
                                 </StackPanel>
-                                <ToggleButton Grid.Column="1"
-                                              MinWidth="0"
-                                              HorizontalAlignment="Right"
-                                              VerticalAlignment="Top"
-                                              Content="{Binding Text.SpeakersOnly}"
-                                              IsChecked="{Binding IsSpeakerOnlyPlayback, Mode=TwoWay}"
-                                              IsEnabled="{Binding CanUseSpeakerOnlyPlayback}"
-                                              ToolTipService.ToolTip="{Binding Text.SpeakersOnlyTooltip}"
-                                              AutomationProperties.Name="{Binding Text.SpeakersOnly}" />
+                                <StackPanel Grid.Column="1"
+                                            Orientation="Horizontal"
+                                            Spacing="8"
+                                            HorizontalAlignment="Right"
+                                            VerticalAlignment="Center"
+                                            ToolTipService.ToolTip="{Binding Text.SpeakersOnlyTooltip}">
+                                    <TextBlock Text="{Binding Text.SpeakersOnly}"
+                                               FontSize="12"
+                                               FontWeight="SemiBold"
+                                               VerticalAlignment="Center" />
+                                    <ToggleSwitch MinWidth="0"
+                                                  Padding="0"
+                                                  OnContent=""
+                                                  OffContent=""
+                                                  IsOn="{Binding IsSpeakerOnlyPlayback, Mode=TwoWay}"
+                                                  IsEnabled="{Binding CanUseSpeakerOnlyPlayback}"
+                                                  AutomationProperties.Name="{Binding Text.SpeakersOnly}" />
+                                </StackPanel>
                             </Grid>
                             <Grid RowSpacing="8">
                                 <Grid.RowDefinitions>
@@ -598,22 +607,30 @@
                                             <ColumnDefinition Width="*" />
                                             <ColumnDefinition Width="Auto" />
                                         </Grid.ColumnDefinitions>
-                                        <TextBlock Text="{Binding Text.MiPlayTimeOffsetLabel}"
-                                                   FontSize="12"
-                                                   FontWeight="SemiBold"
-                                                   VerticalAlignment="Center" />
-                                        <TextBlock Grid.Column="1"
-                                                   Text="{Binding MiPlayTimeOffsetValueText}"
-                                                   FontSize="11"
-                                                   FontFamily="Consolas"
-                                                   Foreground="{ThemeResource TextFillColorSecondaryBrush}"
-                                                   VerticalAlignment="Center" />
+                                        <StackPanel Spacing="2" VerticalAlignment="Center">
+                                            <TextBlock Text="{Binding Text.MiPlayTimeOffsetLabel}"
+                                                       FontSize="12"
+                                                       FontWeight="SemiBold" />
+                                            <TextBlock Text="{Binding MiPlayTimeOffsetValueText}"
+                                                       FontSize="11"
+                                                       FontFamily="Consolas"
+                                                       Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                                        </StackPanel>
+                                        <ToggleSwitch Grid.Column="1"
+                                                      MinWidth="0"
+                                                      Padding="0"
+                                                      OnContent=""
+                                                      OffContent=""
+                                                      VerticalAlignment="Center"
+                                                      IsOn="{Binding IsMiPlayTimeOffsetEnabled, Mode=TwoWay}"
+                                                      AutomationProperties.Name="{Binding Text.MiPlayTimeOffsetLabel}" />
                                     </Grid>
                                     <Slider Margin="0"
-                                            Minimum="0"
+                                            Minimum="100"
                                             Maximum="1000"
                                             StepFrequency="50"
                                             Value="{Binding MiPlayTimeOffsetMilliseconds, Mode=TwoWay}"
+                                            Visibility="{Binding MiPlayTimeOffsetSliderVisibility}"
                                             AutomationProperties.Name="{Binding Text.MiPlayTimeOffsetLabel}" />
                                     <TextBlock Text="{Binding Text.MiPlayTimeOffsetHint}"
                                                FontSize="11"

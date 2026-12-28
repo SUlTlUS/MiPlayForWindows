@@ -59,8 +59,8 @@ public sealed class UiText
     public string SilentOutputAutoOption => SystemLanguage.Select("自动检测虚拟声卡（VB-Cable 等）", "Auto-detect virtual audio device (VB-Cable, etc.)");
     public string MiPlayTimeOffsetLabel => SystemLanguage.Select("同步缓冲延迟 (TIME_OFFSET)", "Sync buffer delay (TIME_OFFSET)");
     public string MiPlayTimeOffsetHint => SystemLanguage.Select(
-        "0 ms 为极低延迟直通（推荐单音箱）；开启时钟同步从 100 ms 起步（多音箱或立体声建议 150–250 ms）。",
-        "0 ms uses ultra-low-latency pass-through (best for a single speaker); clock sync starts at 100 ms (150–250 ms recommended for multi-speaker or stereo).");
+        "关闭时为 0 ms 极低延迟直通（推荐单音箱）；开启后启用时钟同步并可调节缓冲（100–1000 ms，多音箱/立体声建议 150–250 ms）。",
+        "Off uses 0 ms ultra-low-latency pass-through (best for a single speaker); turn on for clock sync and buffer adjustment (100–1000 ms, 150–250 ms recommended for multi-speaker or stereo).");
     public string MetricSpeakers => SystemLanguage.Select("活跃音箱", "Speakers");
     public string MetricBuffer => SystemLanguage.Select("缓冲", "Buffer");
     public string MetricLatency => SystemLanguage.Select("设备延迟", "Latency");

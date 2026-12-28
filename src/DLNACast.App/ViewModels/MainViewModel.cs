@@ -52,6 +52,7 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
     private bool _isStereoSplitMode;
     private bool _isSpeakerOnlyPlayback = true;
     private int _miPlayTimeOffsetMilliseconds;
+    private int _lastNonZeroMiPlayTimeOffsetMilliseconds = 200;
     private CancellationTokenSource? _timeOffsetApplyCts;
     private bool _isBusy;
     private bool _isPrivateNetwork;
@@ -169,34 +170,39 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
     public bool CanUseStereoSplit => !IsBusy;
     public string AppVersionText => $"v{_updateService.CurrentVersionText}";
 
-    public double MiPlayTimeOffsetMilliseconds
+    public bool IsMiPlayTimeOffsetEnabled
     {
-        get => _miPlayTimeOffsetMilliseconds;
+        get => _miPlayTimeOffsetMilliseconds > 0;
         set
         {
-            var raw = Math.Clamp((int)Math.Round(value), 0, 1_000);
-            var snapped = raw switch
-            {
-                > 0 and < 100 when _miPlayTimeOffsetMilliseconds == 0 => 100,
-                > 0 and < 100 => 0,
-                _ => raw,
-            };
-            if (_miPlayTimeOffsetMilliseconds == snapped)
-            {
-                if (snapped != raw)
-                {
-                    _dispatcher.TryEnqueue(() => OnPropertyChanged(nameof(MiPlayTimeOffsetMilliseconds)));
-                }
-                return;
-            }
-            _miPlayTimeOffsetMilliseconds = snapped;
+            if (value == IsMiPlayTimeOffsetEnabled) return;
+            _miPlayTimeOffsetMilliseconds = value
+                ? Math.Clamp(_lastNonZeroMiPlayTimeOffsetMilliseconds, 100, 1_000)
+                : 0;
+            OnPropertyChanged();
+            OnPropertyChanged(nameof(MiPlayTimeOffsetSliderVisibility));
+            OnPropertyChanged(nameof(MiPlayTimeOffsetMilliseconds));
+            OnPropertyChanged(nameof(MiPlayTimeOffsetValueText));
+            ScheduleApplyMiPlayTimeOffset(_miPlayTimeOffsetMilliseconds);
+        }
+    }
+
+    public Visibility MiPlayTimeOffsetSliderVisibility =>
+        IsMiPlayTimeOffsetEnabled ? Visibility.Visible : Visibility.Collapsed;
+
+    public double MiPlayTimeOffsetMilliseconds
+    {
+        get => IsMiPlayTimeOffsetEnabled ? _miPlayTimeOffsetMilliseconds : _lastNonZeroMiPlayTimeOffsetMilliseconds;
+        set
+        {
+            var clamped = Math.Clamp((int)Math.Round(value), 100, 1_000);
+            _lastNonZeroMiPlayTimeOffsetMilliseconds = clamped;
+            if (!IsMiPlayTimeOffsetEnabled) return;
+            if (_miPlayTimeOffsetMilliseconds == clamped) return;
+            _miPlayTimeOffsetMilliseconds = clamped;
             OnPropertyChanged();
             OnPropertyChanged(nameof(MiPlayTimeOffsetValueText));
-            if (snapped != raw)
-            {
-                _dispatcher.TryEnqueue(() => OnPropertyChanged(nameof(MiPlayTimeOffsetMilliseconds)));
-            }
-            ScheduleApplyMiPlayTimeOffset(snapped);
+            ScheduleApplyMiPlayTimeOffset(clamped);
         }
     }
 
@@ -594,8 +600,14 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
         _isSpeakerOnlyPlayback = _settings.SpeakerOnlyPlayback;
         OnPropertyChanged(nameof(IsSpeakerOnlyPlayback));
         var loadedOffset = Math.Clamp(_settings.MiPlayTimeOffsetMilliseconds, 0, 1_000);
-        if (loadedOffset is > 0 and < 100) loadedOffset = 100;
+        if (loadedOffset > 0)
+        {
+            if (loadedOffset < 100) loadedOffset = 100;
+            _lastNonZeroMiPlayTimeOffsetMilliseconds = loadedOffset;
+        }
         _miPlayTimeOffsetMilliseconds = loadedOffset;
+        OnPropertyChanged(nameof(IsMiPlayTimeOffsetEnabled));
+        OnPropertyChanged(nameof(MiPlayTimeOffsetSliderVisibility));
         OnPropertyChanged(nameof(MiPlayTimeOffsetMilliseconds));
         OnPropertyChanged(nameof(MiPlayTimeOffsetValueText));
         await _engine.SetMiPlayTimeOffsetAsync(TimeSpan.FromMilliseconds(_miPlayTimeOffsetMilliseconds), _lifetime.Token);
