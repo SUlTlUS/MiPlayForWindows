@@ -1,7 +1,9 @@
+using System.Diagnostics;
 using System.Text.Json;
 using DLNACast.Core.Abstractions;
 using DLNACast.Core.Localization;
 using DLNACast.Core.Models;
+using Microsoft.Win32;
 using NAudio.CoreAudioApi;
 
 namespace DLNACast.Core.Audio;
@@ -66,6 +68,23 @@ public sealed class WindowsLocalOutputManager : ILocalOutputManager, ILocalOutpu
         return -1;
     }
 
+    internal static string NormalizeEndpointId(string endpointId)
+    {
+        if (string.IsNullOrWhiteSpace(endpointId)) return string.Empty;
+        const string prefix = @"\\?\SWD#MMDEVAPI#";
+        var normalized = endpointId.Trim();
+        if (normalized.StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
+        {
+            normalized = normalized[prefix.Length..];
+        }
+        var suffixIndex = normalized.IndexOf("#{", StringComparison.Ordinal);
+        if (suffixIndex > 0)
+        {
+            normalized = normalized[..suffixIndex];
+        }
+        return normalized;
+    }
+
     public static string GetSingleAppDriverRequiredMessage() => SystemLanguage.Select(
         "单应用模式的“仅音箱播放”需要无声输出设备：建议安装微软签名的 VB-Cable（免关安全启动），或在下方选择电脑空闲输出口（如显示器音频）；也可关闭“仅音箱播放”。",
         "Single-app speaker-only playback needs a silent output endpoint: install Microsoft-signed VB-Cable (no Secure Boot changes), pick an unused PC audio output below (e.g. monitor HDMI), or turn off speaker-only playback.");
@@ -105,6 +124,15 @@ public sealed class WindowsLocalOutputManager : ILocalOutputManager, ILocalOutpu
 
     public void RecoverStuckSystemDefaultIfNeeded()
     {
+        try
+        {
+            _backend.ClearStuckPerAppVirtualSpeakerBindings();
+        }
+        catch
+        {
+            // Recovery is best-effort and must never block startup.
+        }
+
         if (string.IsNullOrWhiteSpace(_recoveryFilePath) || !File.Exists(_recoveryFilePath))
         {
             return;
@@ -263,7 +291,17 @@ public sealed class WindowsLocalOutputManager : ILocalOutputManager, ILocalOutpu
             {
                 foreach (var role in Roles)
                 {
-                    previousEndpoints[role] = _backend.GetPersistedProcessEndpoint(pid, role);
+                    var prev = _backend.GetPersistedProcessEndpoint(pid, role);
+                    if (!string.IsNullOrWhiteSpace(prev))
+                    {
+                        var normalizedPrev = NormalizeEndpointId(prev);
+                        if (string.Equals(normalizedPrev, NormalizeEndpointId(virtualSpeaker.Id), StringComparison.OrdinalIgnoreCase) ||
+                            _backend.IsVirtualSpeakerEndpoint(normalizedPrev))
+                        {
+                            prev = null;
+                        }
+                    }
+                    previousEndpoints[role] = prev;
                 }
 
                 foreach (var role in Roles)
@@ -392,6 +430,7 @@ public sealed class WindowsLocalOutputManager : ILocalOutputManager, ILocalOutpu
         VirtualSpeakerEndpoint? TryFindEndpointById(string endpointId);
         VirtualSpeakerEndpoint? TryFindFallbackPhysicalSpeaker();
         bool IsVirtualSpeakerEndpoint(string endpointId);
+        void ClearStuckPerAppVirtualSpeakerBindings();
         IReadOnlyList<int> GetProcessTreeIds(int rootProcessId);
         IReadOnlyDictionary<Role, string> GetDefaultSystemEndpoints(IReadOnlyList<Role> roles);
         void SetDefaultSystemEndpoint(string endpointId, Role role);
@@ -464,8 +503,78 @@ public sealed class WindowsLocalOutputManager : ILocalOutputManager, ILocalOutpu
 
         public bool IsVirtualSpeakerEndpoint(string endpointId)
         {
-            var endpoint = TryFindEndpointById(endpointId);
+            var endpoint = TryFindEndpointById(NormalizeEndpointId(endpointId));
             return endpoint is not null && GetVirtualSpeakerPriority(endpoint.FriendlyName) >= 0;
+        }
+
+        public void ClearStuckPerAppVirtualSpeakerBindings()
+        {
+            if (!OperatingSystem.IsWindows()) return;
+
+            var virtualIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            using (var enumerator = new MMDeviceEnumerator())
+            {
+                foreach (var device in enumerator.EnumerateAudioEndPoints(DataFlow.Render, DeviceState.Active))
+                {
+                    using (device)
+                    {
+                        if (GetVirtualSpeakerPriority(device.FriendlyName) >= 0)
+                        {
+                            virtualIds.Add(NormalizeEndpointId(device.ID));
+                        }
+                    }
+                }
+            }
+            if (virtualIds.Count == 0) return;
+
+            const string defaultEndpointKeyPath = @"Software\Microsoft\Multimedia\Audio\DefaultEndpoint";
+            using var rootKey = Registry.CurrentUser.OpenSubKey(defaultEndpointKeyPath, writable: true);
+            if (rootKey is null) return;
+
+            var roleValueNames = new[] { "000_000", "001_000", "002_000" };
+            foreach (var subKeyName in rootKey.GetSubKeyNames())
+            {
+                try
+                {
+                    using var subKey = rootKey.OpenSubKey(subKeyName, writable: true);
+                    if (subKey is null) continue;
+
+                    var matchedAny = false;
+                    foreach (var valueName in roleValueNames)
+                    {
+                        if (subKey.GetValue(valueName) is string rawEndpoint &&
+                            virtualIds.Contains(NormalizeEndpointId(rawEndpoint)))
+                        {
+                            matchedAny = true;
+                            subKey.DeleteValue(valueName, throwOnMissingValue: false);
+                            subKey.DeleteValue(valueName + "_p", throwOnMissingValue: false);
+                        }
+                    }
+
+                    if (!matchedAny) continue;
+                    var imagePath = subKey.GetValue(null) as string;
+                    if (string.IsNullOrWhiteSpace(imagePath)) continue;
+                    var processName = Path.GetFileNameWithoutExtension(imagePath);
+                    if (string.IsNullOrWhiteSpace(processName)) continue;
+
+                    foreach (var proc in Process.GetProcessesByName(processName))
+                    {
+                        using (proc)
+                        {
+                            if (proc.Id == Environment.ProcessId || proc.HasExited) continue;
+                            foreach (var role in Roles)
+                            {
+                                try { WindowsAudioPolicy.SetPersistedDefaultEndpoint(proc.Id, role, null); }
+                                catch { }
+                            }
+                        }
+                    }
+                }
+                catch
+                {
+                    // Best-effort cleanup per registry entry.
+                }
+            }
         }
 
         public IReadOnlyList<int> GetProcessTreeIds(int rootProcessId) =>

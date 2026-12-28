@@ -290,6 +290,28 @@ public sealed class WindowsLocalOutputManagerTests
         Assert.Null(backend.ProcessEndpoints[(102, Role.Multimedia)]);
     }
 
+    [Fact]
+    public async Task ProcessModeNeverRestoresAppBackToVirtualSpeakerWhenPreviouslyStuck()
+    {
+        var vbCable = new WindowsLocalOutputManager.VirtualSpeakerEndpoint(
+            "vb-cable-id",
+            "CABLE Input (VB-Audio Virtual Cable)");
+        var backend = new FakeAudioOutputBackend(vbCable);
+        backend.VirtualEndpointIds.Add("vb-cable-id");
+        backend.ProcessEndpoints[(4242, Role.Multimedia)] =
+            @"\\?\SWD#MMDEVAPI#vb-cable-id#{e6327cad-dcec-4949-ae8a-991e976a79d2}";
+        var manager = new WindowsLocalOutputManager(backend);
+
+        var lease = await manager.RouteForCastAsync(
+            new CaptureSelection.Process(4242, "cloudmusic", IncludeChildren: true),
+            CancellationToken.None);
+        await lease.DisposeAsync();
+
+        Assert.Null(backend.ProcessEndpoints[(4242, Role.Console)]);
+        Assert.Null(backend.ProcessEndpoints[(4242, Role.Multimedia)]);
+        Assert.Null(backend.ProcessEndpoints[(4242, Role.Communications)]);
+    }
+
     private sealed class FakeAudioOutputBackend(
         WindowsLocalOutputManager.VirtualSpeakerEndpoint? virtualSpeaker)
         : WindowsLocalOutputManager.IWindowsAudioOutputBackend
@@ -315,7 +337,9 @@ public sealed class WindowsLocalOutputManagerTests
             FallbackPhysicalSpeaker;
 
         public bool IsVirtualSpeakerEndpoint(string endpointId) =>
-            VirtualEndpointIds.Contains(endpointId);
+            VirtualEndpointIds.Contains(WindowsLocalOutputManager.NormalizeEndpointId(endpointId));
+
+        public void ClearStuckPerAppVirtualSpeakerBindings() { }
 
         public IReadOnlyList<int> GetProcessTreeIds(int rootProcessId) =>
             ProcessTrees.TryGetValue(rootProcessId, out var tree) ? tree : [rootProcessId];
