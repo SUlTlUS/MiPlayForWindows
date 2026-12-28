@@ -1024,6 +1024,13 @@ public static class MiPlayRustCore
     internal static extern int miplay_engine_set_playback_delay(IntPtr handle, ulong delayUs);
 
     [DllImport(LibraryName, CallingConvention = CallingConvention.Cdecl)]
+    internal static extern int miplay_engine_get_clock_anchor(
+        IntPtr handle,
+        out ulong outTimeOffsetUs,
+        out ulong outPtsUs,
+        out ulong outClockNowUs);
+
+    [DllImport(LibraryName, CallingConvention = CallingConvention.Cdecl)]
     internal static extern int miplay_control_is_session_owned(uint ipv4Be, ushort port);
 
     [DllImport(LibraryName, CallingConvention = CallingConvention.Cdecl)]
@@ -1547,6 +1554,18 @@ public sealed class MiPlayRustStreamEngine : IDisposable
         ThrowIfDisposed();
         var rc = MiPlayRustCore.miplay_engine_set_playback_delay(_handle, delayUs);
         if (rc != 0) throw new InvalidOperationException($"Rust miplay_engine_set_playback_delay failed with code {rc}.");
+    }
+
+    public (ulong TimeOffsetUs, ulong LastPtsUs, ulong ClockNowUs) GetClockAnchor()
+    {
+        ThrowIfDisposed();
+        var rc = MiPlayRustCore.miplay_engine_get_clock_anchor(
+            _handle,
+            out var timeOffsetUs,
+            out var ptsUs,
+            out var clockNowUs);
+        if (rc != 0) throw new InvalidOperationException($"Rust miplay_engine_get_clock_anchor failed with code {rc}.");
+        return (timeOffsetUs, ptsUs, clockNowUs);
     }
 
     public void EnableControlSafety(
