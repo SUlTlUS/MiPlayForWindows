@@ -107,6 +107,80 @@ public static class MiPlayRustCore
         return NativeLibrary.TryLoad(LibraryName, out var defaultHandle) ? defaultHandle : IntPtr.Zero;
     }
 
+    public static bool IsControlEndpointSessionOwned(
+        IPAddress address,
+        int port = MiPlayProtocolConstants.DefaultControlPort)
+    {
+        ArgumentNullException.ThrowIfNull(address);
+        if (!IsAvailable) return false;
+        var ipv4Be = BinaryPrimitives.ReadUInt32BigEndian(address.MapToIPv4().GetAddressBytes());
+        return miplay_control_is_session_owned(ipv4Be, (ushort)port) != 0;
+    }
+
+    public static string? TryProbeDeviceInfoJson(
+        IPAddress address,
+        int port = MiPlayProtocolConstants.DefaultControlPort,
+        int timeoutMs = 1200)
+    {
+        ArgumentNullException.ThrowIfNull(address);
+        if (!IsAvailable) return null;
+        var ipv4Be = BinaryPrimitives.ReadUInt32BigEndian(address.MapToIPv4().GetAddressBytes());
+        var buffer = new byte[8192];
+        var rc = miplay_probe_device_info_json(
+            ipv4Be,
+            (ushort)port,
+            (uint)Math.Max(100, timeoutMs),
+            buffer,
+            (nuint)buffer.Length,
+            out var len);
+        if (rc == -3 && len > (nuint)buffer.Length && len <= 1024 * 1024)
+        {
+            buffer = new byte[(int)len];
+            rc = miplay_probe_device_info_json(
+                ipv4Be,
+                (ushort)port,
+                (uint)Math.Max(100, timeoutMs),
+                buffer,
+                (nuint)buffer.Length,
+                out len);
+        }
+        return rc == 0 && len > 0 ? Encoding.UTF8.GetString(buffer, 0, (int)len) : null;
+    }
+
+    public static int? TryGetIdleVolume(
+        IPAddress address,
+        int port = MiPlayProtocolConstants.DefaultControlPort,
+        int timeoutMs = 2000)
+    {
+        ArgumentNullException.ThrowIfNull(address);
+        if (!IsAvailable) return null;
+        var ipv4Be = BinaryPrimitives.ReadUInt32BigEndian(address.MapToIPv4().GetAddressBytes());
+        var rc = miplay_get_idle_volume(
+            ipv4Be,
+            (ushort)port,
+            (uint)Math.Max(100, timeoutMs),
+            out var volume);
+        return rc == 0 && volume <= 100 ? (int)volume : null;
+    }
+
+    public static bool TrySetIdleVolume(
+        IPAddress address,
+        int volume,
+        int port = MiPlayProtocolConstants.DefaultControlPort,
+        int timeoutMs = 2000)
+    {
+        ArgumentNullException.ThrowIfNull(address);
+        if (!IsAvailable) return false;
+        var clamped = (uint)Math.Clamp(volume, 0, 100);
+        var ipv4Be = BinaryPrimitives.ReadUInt32BigEndian(address.MapToIPv4().GetAddressBytes());
+        var rc = miplay_set_idle_volume(
+            ipv4Be,
+            (ushort)port,
+            clamped,
+            (uint)Math.Max(100, timeoutMs));
+        return rc == 0;
+    }
+
     public static uint GetAbiVersion() => miplay_core_version();
 
     public static MiPlayNegotiatedAudioFormat NegotiateAudioFormat(
@@ -948,6 +1022,32 @@ public static class MiPlayRustCore
 
     [DllImport(LibraryName, CallingConvention = CallingConvention.Cdecl)]
     internal static extern int miplay_engine_set_playback_delay(IntPtr handle, ulong delayUs);
+
+    [DllImport(LibraryName, CallingConvention = CallingConvention.Cdecl)]
+    internal static extern int miplay_control_is_session_owned(uint ipv4Be, ushort port);
+
+    [DllImport(LibraryName, CallingConvention = CallingConvention.Cdecl)]
+    internal static extern int miplay_probe_device_info_json(
+        uint ipv4Be,
+        ushort port,
+        uint timeoutMs,
+        byte[] outBuf,
+        nuint outCap,
+        out nuint outLen);
+
+    [DllImport(LibraryName, CallingConvention = CallingConvention.Cdecl)]
+    internal static extern int miplay_get_idle_volume(
+        uint ipv4Be,
+        ushort port,
+        uint timeoutMs,
+        out uint outVolume);
+
+    [DllImport(LibraryName, CallingConvention = CallingConvention.Cdecl)]
+    internal static extern int miplay_set_idle_volume(
+        uint ipv4Be,
+        ushort port,
+        uint volume,
+        uint timeoutMs);
 
     [DllImport(LibraryName, CallingConvention = CallingConvention.Cdecl)]
     internal static extern int miplay_engine_enable_control_safety(

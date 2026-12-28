@@ -1377,7 +1377,7 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
                 if (liveDefault is not null) SetSelectedSource(liveDefault);
             }
             var selection = CreateCaptureSelection(IsProcessMode, SelectedSource);
-            var miPlayFlags = await Task.WhenAll(targets.Select(t => ProbeMiPlaySupportAsync(t.Renderer.Address, _lifetime.Token)));
+            var miPlayFlags = await Task.WhenAll(targets.Select(t => ProbeMiPlaySupportAsync(t.Renderer, _lifetime.Token)));
             var useMiPlayGroup = miPlayFlags.Length > 0 && miPlayFlags.All(supported => supported);
             var offset = TimeSpan.FromMilliseconds(_miPlayTimeOffsetMilliseconds);
             CastTargetResult[] results;
@@ -1470,7 +1470,7 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
                 if (liveDefault is not null) SetSelectedSource(liveDefault);
             }
             var selection = CreateCaptureSelection(IsProcessMode, SelectedSource);
-            var useMiPlay = await ProbeMiPlaySupportAsync(renderer.Device.Address, _lifetime.Token);
+            var useMiPlay = await ProbeMiPlaySupportAsync(renderer.Device, _lifetime.Token);
             var protocol = useMiPlay ? CastProtocol.MiPlay : CastProtocol.Dlna;
             var result = await _engine.StartSingleTargetAsync(
                 protocol,
@@ -1542,11 +1542,22 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
         }
     }
 
-    private async Task<bool> ProbeMiPlaySupportAsync(IPAddress address, CancellationToken cancellationToken)
+    private async Task<bool> ProbeMiPlaySupportAsync(RendererDevice device, CancellationToken cancellationToken)
     {
+        if (device.Udn.StartsWith("miplay:", StringComparison.OrdinalIgnoreCase))
+        {
+            return true;
+        }
+
+        var address = device.Address;
         if (_miPlaySupportCache.TryGetValue(address, out var cached))
         {
             return cached;
+        }
+
+        if (MiPlayRustCore.IsControlEndpointSessionOwned(address))
+        {
+            return true;
         }
         var supported = false;
         try

@@ -23,6 +23,7 @@ namespace DLNACast.Core.MiPlay;
 public sealed class MiPlayLegacySystemAudioSessionRunner :
     IMiPlaySystemAudioSessionRunner,
     IMiPlayReceiverVolumeController,
+    IMiPlayPendingVolumeController,
     IMiPlayAudioCaptureController,
     IMiPlayLatencyProbeController,
     IMiPlayPlaybackController
@@ -60,6 +61,7 @@ public sealed class MiPlayLegacySystemAudioSessionRunner :
     private MiPlaySharedAudioSession? activeSharedAudioSession;
     private CaptureSelection? desiredSelection;
     private int? receiverVolume;
+    private int? pendingVolume;
 
     public int? ReceiverVolume
     {
@@ -156,6 +158,25 @@ public sealed class MiPlayLegacySystemAudioSessionRunner :
             ? Task.FromException(new InvalidOperationException(
                 "Receiver volume can be changed only while a MiPlay stream is active."))
             : control.EnqueueAsync(volume, cancellationToken);
+    }
+
+    public Task QueuePendingVolumeAsync(
+        int volume,
+        CancellationToken cancellationToken = default)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        var clamped = Math.Clamp(volume, 0, 100);
+        ActiveVolumeControl? control;
+        lock (volumeSync)
+        {
+            control = activeVolumeControl;
+            if (control is null)
+            {
+                pendingVolume = clamped;
+                return Task.CompletedTask;
+            }
+        }
+        return control.EnqueueAsync(clamped, cancellationToken);
     }
 
     public async Task SetCaptureSelectionAsync(
@@ -1509,6 +1530,16 @@ public sealed class MiPlayLegacySystemAudioSessionRunner :
         try
         {
             receiverReady();
+            int? flushVolume;
+            lock (volumeSync)
+            {
+                flushVolume = pendingVolume;
+                pendingVolume = null;
+            }
+            if (flushVolume is int vol)
+            {
+                _ = volumeControl.EnqueueAsync(vol, cancellationToken);
+            }
             await RunRuntimeControlsAsync(
                 controlStream,
                 preOpenHeartbeatSentAt,
@@ -1861,6 +1892,7 @@ public sealed class MiPlayLegacySystemAudioSessionRunner :
             {
                 activeVolumeControl = null;
             }
+            pendingVolume = null;
         }
         control.Complete(reason);
     }

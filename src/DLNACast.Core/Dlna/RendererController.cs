@@ -1,5 +1,6 @@
 using System.Xml.Linq;
 using DLNACast.Core.Abstractions;
+using DLNACast.Core.MiPlay;
 using DLNACast.Core.Models;
 
 namespace DLNACast.Core.Dlna;
@@ -8,6 +9,7 @@ public sealed class RendererController : IRendererController, IDisposable
 {
     private readonly UpnpSoapClient _soapClient;
     private readonly bool _ownsClient;
+    private Func<string, MiPlayActiveVolumeBridge?>? _activeMiPlayVolumeLookup;
 
     public RendererController() : this(new UpnpSoapClient(), ownsClient: true) { }
 
@@ -16,6 +18,9 @@ public sealed class RendererController : IRendererController, IDisposable
         _soapClient = soapClient;
         _ownsClient = ownsClient;
     }
+
+    public void SetActiveMiPlayVolumeLookup(Func<string, MiPlayActiveVolumeBridge?>? lookup) =>
+        _activeMiPlayVolumeLookup = lookup;
 
     public async Task<string> GetSinkProtocolInfoAsync(RendererDevice device, CancellationToken cancellationToken)
     {
@@ -72,6 +77,16 @@ public sealed class RendererController : IRendererController, IDisposable
             return null;
         }
 
+        if (device.Udn.StartsWith("miplay:", StringComparison.OrdinalIgnoreCase))
+        {
+            var active = _activeMiPlayVolumeLookup?.Invoke(device.Udn);
+            if (active is not null && active.State != MiPlayVolumeBridgeState.Idle)
+            {
+                return active.GetCurrentVolume();
+            }
+            return await MiPlayVolumeClient.GetVolumeAsync(device.Address, cancellationToken).ConfigureAwait(false);
+        }
+
         var response = await _soapClient.InvokeAsync(
             device.RenderingControl,
             "GetVolume",
@@ -91,11 +106,29 @@ public sealed class RendererController : IRendererController, IDisposable
             return Task.CompletedTask;
         }
 
+        var clamped = Math.Clamp(volume, 0, 100);
+        if (device.Udn.StartsWith("miplay:", StringComparison.OrdinalIgnoreCase))
+        {
+            var active = _activeMiPlayVolumeLookup?.Invoke(device.Udn);
+            if (active is not null)
+            {
+                if (active.State == MiPlayVolumeBridgeState.Streaming)
+                {
+                    return active.SetVolumeAsync(clamped, cancellationToken);
+                }
+                if (active.State == MiPlayVolumeBridgeState.Connecting)
+                {
+                    return active.QueuePendingVolumeAsync?.Invoke(clamped, cancellationToken) ?? Task.CompletedTask;
+                }
+            }
+            return MiPlayVolumeClient.SetVolumeAsync(device.Address, clamped, cancellationToken);
+        }
+
         return InvokeNoResultAsync(device.RenderingControl, "SetVolume", new Dictionary<string, string?>
         {
             ["InstanceID"] = "0",
             ["Channel"] = "Master",
-            ["DesiredVolume"] = Math.Clamp(volume, 0, 100).ToString()
+            ["DesiredVolume"] = clamped.ToString()
         }, cancellationToken);
     }
 

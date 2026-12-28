@@ -1,6 +1,8 @@
+using System.Net;
 using DLNACast.Core.Abstractions;
 using DLNACast.Core.Audio;
 using DLNACast.Core.Casting;
+using DLNACast.Core.Dlna;
 using DLNACast.Core.Localization;
 using DLNACast.Core.MiPlay;
 using DLNACast.Core.Models;
@@ -67,6 +69,16 @@ public sealed class CastEngine : ICastEngine
         _ownsDiscovery = ownsDiscovery;
         _ownsController = ownsController;
         _usesLegacySharedMiPlaySession = usesLegacySharedMiPlaySession;
+
+        if (_discovery is RendererDiscoveryService concreteDiscovery)
+        {
+            concreteDiscovery.SetActiveMiPlayAddressPredicate(IsActiveMiPlayAddress);
+        }
+
+        if (_controller is RendererController concreteController)
+        {
+            concreteController.SetActiveMiPlayVolumeLookup(GetActiveMiPlayVolumeBridge);
+        }
     }
 
     public AppSettingsStore SettingsStore { get; }
@@ -834,6 +846,37 @@ public sealed class CastEngine : ICastEngine
 
     public Task SetRendererVolumeAsync(RendererDevice device, int volume, CancellationToken cancellationToken = default) =>
         _controller.SetVolumeAsync(device, volume, cancellationToken);
+
+    private bool IsActiveMiPlayAddress(IPAddress address)
+    {
+        lock (_sessionGate)
+        {
+            return _miPlaySessions.Values.Any(s =>
+                s.Transmitter.IsActive && s.Device.Address.Equals(address));
+        }
+    }
+
+    private MiPlayActiveVolumeBridge? GetActiveMiPlayVolumeBridge(string udn)
+    {
+        MiPlaySessionHandle? session;
+        lock (_sessionGate)
+        {
+            _miPlaySessions.TryGetValue(udn, out session);
+        }
+        if (session is null || !session.Transmitter.IsActive)
+        {
+            return null;
+        }
+
+        var state = session.Transmitter.Diagnostics.State == MiPlayCastState.Streaming
+            ? MiPlayVolumeBridgeState.Streaming
+            : MiPlayVolumeBridgeState.Connecting;
+        return new MiPlayActiveVolumeBridge(
+            state,
+            () => session.Transmitter.ReceiverVolume,
+            (vol, ct) => session.Transmitter.SetReceiverVolumeAsync(vol, ct),
+            (vol, ct) => session.Transmitter.QueuePendingVolumeAsync(vol, ct));
+    }
 
     public bool HasActiveSession(string udn)
     {
