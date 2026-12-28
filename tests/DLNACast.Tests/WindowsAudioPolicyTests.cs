@@ -3,6 +3,7 @@ using NAudio.CoreAudioApi;
 
 namespace DLNACast.Tests;
 
+[Trait("Category", "LocalOnly")]
 public sealed class WindowsAudioPolicyTests
 {
     [Fact]

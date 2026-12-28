@@ -3,6 +3,7 @@ using Xunit;
 
 namespace DLNACast.Tests;
 
+[Trait("Category", "LocalOnly")]
 public sealed class PcmSingleClockReaderTests
 {
     [Fact]

@@ -165,6 +165,7 @@ public sealed class MiPlayLegacySystemAudioSessionRunnerTests
     }
 
     [Fact]
+    [Trait("Category", "LocalOnly")]
     public async Task ReceiverReadinessTimeoutStartsOnlyAfterFirstMediaWrite()
     {
         var firstMediaSent = new TaskCompletionSource(

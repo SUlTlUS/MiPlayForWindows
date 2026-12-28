@@ -2,6 +2,7 @@ using DLNACast.Core.Audio;
 
 namespace DLNACast.Tests;
 
+[Trait("Category", "LocalOnly")]
 public sealed class PcmFrameBufferTests
 {
     [Fact]

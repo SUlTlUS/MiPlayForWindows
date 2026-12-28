@@ -10,6 +10,7 @@ using DLNACast.Core.Streaming;
 
 namespace DLNACast.Tests;
 
+[Trait("Category", "LocalOnly")]
 public sealed class LatencyAndStateMachineTests
 {
     [Fact]

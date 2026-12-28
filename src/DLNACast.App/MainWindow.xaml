@@ -693,17 +693,27 @@
                                              Spacing="8"
                                              HorizontalAlignment="Right"
                                              VerticalAlignment="Center">
-                                    <ToggleButton Height="32"
-                                                  Padding="10,0"
-                                                  CornerRadius="12"
-                                                  IsChecked="{Binding IsStereoSplitMode, Mode=TwoWay}"
-                                                  IsEnabled="{Binding CanUseStereoSplit}"
-                                                  ToolTipService.ToolTip="{Binding Text.StereoSplitTooltip}"
-                                                  AutomationProperties.Name="{Binding Text.StereoSplit}">
+                                    <StackPanel Orientation="Horizontal"
+                                                Spacing="8"
+                                                VerticalAlignment="Center"
+                                                ToolTipService.ToolTip="{Binding Text.StereoSplitTooltip}">
                                         <TextBlock Text="{Binding Text.StereoSplit}"
                                                    FontSize="12"
-                                                   FontWeight="SemiBold" />
-                                    </ToggleButton>
+                                                   FontWeight="SemiBold"
+                                                   VerticalAlignment="Center" />
+                                        <ToggleSwitch MinWidth="0"
+                                                      Padding="0"
+                                                      OnContent=""
+                                                      OffContent=""
+                                                      IsOn="{Binding IsStereoSplitMode, Mode=TwoWay}"
+                                                      IsEnabled="{Binding CanUseStereoSplit}"
+                                                      AutomationProperties.Name="{Binding Text.StereoSplit}" />
+                                    </StackPanel>
+                                    <Border Width="1"
+                                            Height="18"
+                                            Margin="2,0"
+                                            VerticalAlignment="Center"
+                                            Background="{ThemeResource CardStrokeColorDefaultBrush}" />
                                     <Button Width="32"
                                             Height="32"
                                             MinHeight="32"

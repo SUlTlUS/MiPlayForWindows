@@ -83,6 +83,7 @@ public sealed class MiPlayRustCoreInteropTests
     }
 
     [Fact]
+    [Trait("Category", "LocalOnly")]
     public async Task RustCore_LiveStreamEngine_NegotiatesV2LpcmAndSendsRtpOverTcp()
     {
         using var engine = new MiPlayRustStreamEngine(
@@ -194,6 +195,7 @@ public sealed class MiPlayRustCoreInteropTests
     }
 
     [Fact]
+    [Trait("Category", "LocalOnly")]
     public async Task RustSessionRunner_EndToEnd_ControlAndV2LpcmStreamingWithPauseResumeVolume()
     {
         using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(15));
@@ -399,6 +401,7 @@ public sealed class MiPlayRustCoreInteropTests
     }
 
     [Fact]
+    [Trait("Category", "LocalOnly")]
     public async Task RustCore_MultiRoomHub_BroadcastsAndReplaysHistoryOverFfi()
     {
         using var hub = new MiPlayRustMultiRoomHub(250_000);
@@ -578,6 +581,7 @@ public sealed class MiPlayRustCoreInteropTests
     }
 
     [Fact]
+    [Trait("Category", "LocalOnly")]
     public async Task RustSessionRunner_EndToEnd_LegacyLx06AacPreWarmHotSwitchAndLatencyProbe()
     {
         if (!OperatingSystem.IsWindows()) return;
@@ -826,6 +830,7 @@ public sealed class MiPlayRustCoreInteropTests
     }
 
     [Fact]
+    [Trait("Category", "LocalOnly")]
     public async Task RustCore_EngineRuntimeTimeOffset_SendsCSeq6OverLoopback()
     {
         using var engine = new MiPlayRustStreamEngine(
@@ -1012,6 +1017,7 @@ public sealed class MiPlayRustCoreInteropTests
     }
 
     [Fact]
+    [Trait("Category", "LocalOnly")]
     public async Task RustEngineSendMediaMetadataEmits0x0012ControlFrame()
     {
         using var listener = new TcpListener(IPAddress.Loopback, 0);

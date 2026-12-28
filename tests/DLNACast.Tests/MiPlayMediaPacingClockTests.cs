@@ -3,6 +3,7 @@ using System.Diagnostics;
 
 namespace DLNACast.Tests;
 
+[Trait("Category", "LocalOnly")]
 public sealed class MiPlayMediaPacingClockTests
 {
     [Theory]

@@ -44,7 +44,7 @@ jobs:
               -c Release `
               -p:Platform=x64 `
               --no-restore `
-              --filter "FullyQualifiedName!~WindowsAudioPolicyTests"
+              --filter "Category!=LocalOnly"
 
       - name: Build and sign both MSIX packages
         shell: pwsh

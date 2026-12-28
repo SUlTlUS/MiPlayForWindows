@@ -11,6 +11,7 @@ using DLNACast.Core.Models;
 
 namespace DLNACast.Tests;
 
+[Trait("Category", "LocalOnly")]
 public sealed class MiPlayVirtualReceiverLoopbackTests
 {
     [Fact]

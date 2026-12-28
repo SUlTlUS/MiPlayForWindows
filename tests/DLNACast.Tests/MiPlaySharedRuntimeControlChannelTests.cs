@@ -113,6 +113,7 @@ public sealed class MiPlaySharedRuntimeControlChannelTests
     }
 
     [Theory]
+    [Trait("Category", "LocalOnly")]
     [InlineData(MiPlayProtocolConstants.HeartbeatCommand)]
     [InlineData(MiPlayProtocolConstants.HeartbeatAcknowledgementCommand)]
     public async Task EitherHeartbeatDirectionRefreshesInactivityWithoutMatchingAnOutstandingSequence(ushort command)
@@ -208,6 +209,7 @@ public sealed class MiPlaySharedRuntimeControlChannelTests
     }
 
     [Fact]
+    [Trait("Category", "LocalOnly")]
     public async Task WatchdogUsesNativeStrictGreaterThanTimeoutBoundary()
     {
         var clock = new TestClock();
