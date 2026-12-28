@@ -92,7 +92,7 @@ public sealed class WindowsLocalOutputManager : ILocalOutputManager, ILocalOutpu
         return ValueTask.FromResult(selection switch
         {
             CaptureSelection.SystemMix systemMix when virtualSpeaker is not null =>
-                RouteSystemAudio(virtualSpeaker),
+                RouteSystemAudio(systemMix, virtualSpeaker),
             CaptureSelection.SystemMix systemMix =>
                 MuteSystemAudio(systemMix),
             CaptureSelection.Process process when virtualSpeaker is not null =>
@@ -153,10 +153,18 @@ public sealed class WindowsLocalOutputManager : ILocalOutputManager, ILocalOutpu
         }
     }
 
-    private ILocalOutputLease RouteSystemAudio(VirtualSpeakerEndpoint virtualSpeaker)
+    private ILocalOutputLease RouteSystemAudio(
+        CaptureSelection.SystemMix systemMix,
+        VirtualSpeakerEndpoint virtualSpeaker)
     {
         var rawPrevious = _backend.GetDefaultSystemEndpoints(Roles);
-        var fallbackId = _backend.TryFindFallbackPhysicalSpeaker()?.Id;
+        var preferredPhysicalId =
+            !string.IsNullOrWhiteSpace(systemMix.EndpointId) &&
+            !string.Equals(systemMix.EndpointId, virtualSpeaker.Id, StringComparison.OrdinalIgnoreCase) &&
+            !_backend.IsVirtualSpeakerEndpoint(systemMix.EndpointId)
+                ? systemMix.EndpointId
+                : null;
+        var fallbackId = preferredPhysicalId ?? _backend.TryFindFallbackPhysicalSpeaker()?.Id;
         var previousEndpoints = new Dictionary<Role, string>(rawPrevious.Count);
         foreach (var (role, endpointId) in rawPrevious)
         {

@@ -174,12 +174,29 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
         get => _miPlayTimeOffsetMilliseconds;
         set
         {
-            var clamped = Math.Clamp((int)Math.Round(value), 0, 1_000);
-            if (_miPlayTimeOffsetMilliseconds == clamped) return;
-            _miPlayTimeOffsetMilliseconds = clamped;
+            var raw = Math.Clamp((int)Math.Round(value), 0, 1_000);
+            var snapped = raw switch
+            {
+                > 0 and < 100 when _miPlayTimeOffsetMilliseconds == 0 => 100,
+                > 0 and < 100 => 0,
+                _ => raw,
+            };
+            if (_miPlayTimeOffsetMilliseconds == snapped)
+            {
+                if (snapped != raw)
+                {
+                    _dispatcher.TryEnqueue(() => OnPropertyChanged(nameof(MiPlayTimeOffsetMilliseconds)));
+                }
+                return;
+            }
+            _miPlayTimeOffsetMilliseconds = snapped;
             OnPropertyChanged();
             OnPropertyChanged(nameof(MiPlayTimeOffsetValueText));
-            ScheduleApplyMiPlayTimeOffset(clamped);
+            if (snapped != raw)
+            {
+                _dispatcher.TryEnqueue(() => OnPropertyChanged(nameof(MiPlayTimeOffsetMilliseconds)));
+            }
+            ScheduleApplyMiPlayTimeOffset(snapped);
         }
     }
 
@@ -576,7 +593,9 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
         _engine.PreferredSilentOutputEndpointId = _settings.SilentOutputEndpointId;
         _isSpeakerOnlyPlayback = _settings.SpeakerOnlyPlayback;
         OnPropertyChanged(nameof(IsSpeakerOnlyPlayback));
-        _miPlayTimeOffsetMilliseconds = Math.Clamp(_settings.MiPlayTimeOffsetMilliseconds, 0, 1_000);
+        var loadedOffset = Math.Clamp(_settings.MiPlayTimeOffsetMilliseconds, 0, 1_000);
+        if (loadedOffset is > 0 and < 100) loadedOffset = 100;
+        _miPlayTimeOffsetMilliseconds = loadedOffset;
         OnPropertyChanged(nameof(MiPlayTimeOffsetMilliseconds));
         OnPropertyChanged(nameof(MiPlayTimeOffsetValueText));
         await _engine.SetMiPlayTimeOffsetAsync(TimeSpan.FromMilliseconds(_miPlayTimeOffsetMilliseconds), _lifetime.Token);
@@ -1226,6 +1245,11 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
             StatusText = SystemLanguage.Select(
                 $"正在启动左声道 {leftRenderers.Length} 台、右声道 {rightRenderers.Length} 台音箱…",
                 $"Starting {leftRenderers.Length} left-channel and {rightRenderers.Length} right-channel speakers…");
+            if (!IsProcessMode)
+            {
+                var liveDefault = _engine.GetAudioSources(processMode: false).FirstOrDefault();
+                if (liveDefault is not null) SetSelectedSource(liveDefault);
+            }
             var selection = CreateCaptureSelection(IsProcessMode, SelectedSource);
             var miPlayFlags = await Task.WhenAll(targets.Select(t => ProbeMiPlaySupportAsync(t.Renderer.Address, _lifetime.Token)));
             var useMiPlayGroup = miPlayFlags.Length > 0 && miPlayFlags.All(supported => supported);
@@ -1313,6 +1337,11 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
         ErrorText = string.Empty;
         try
         {
+            if (!IsProcessMode)
+            {
+                var liveDefault = _engine.GetAudioSources(processMode: false).FirstOrDefault();
+                if (liveDefault is not null) SetSelectedSource(liveDefault);
+            }
             var selection = CreateCaptureSelection(IsProcessMode, SelectedSource);
             var useMiPlay = await ProbeMiPlaySupportAsync(renderer.Device.Address, _lifetime.Token);
             var protocol = useMiPlay ? CastProtocol.MiPlay : CastProtocol.Dlna;

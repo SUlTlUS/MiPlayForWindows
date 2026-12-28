@@ -229,6 +229,20 @@ public sealed class WindowsLocalOutputManagerTests
             Assert.Equal("realtek-id", backend.SystemDefaults[Role.Multimedia]);
             Assert.Equal("realtek-id", backend.SystemDefaults[Role.Communications]);
 
+            // When the caller explicitly passed a non-virtual physical endpoint, prefer restoring
+            // to that endpoint over the arbitrary fallback physical speaker.
+            backend.SystemDefaults[Role.Console] = "vb-cable-id";
+            backend.SystemDefaults[Role.Multimedia] = "vb-cable-id";
+            backend.SystemDefaults[Role.Communications] = "vb-cable-id";
+            var preferredLease = await manager.RouteForCastAsync(
+                new CaptureSelection.SystemMix("dualsense-id", "Speakers (DualSense)"),
+                CancellationToken.None);
+            await preferredLease.DisposeAsync();
+
+            Assert.Equal("dualsense-id", backend.SystemDefaults[Role.Console]);
+            Assert.Equal("dualsense-id", backend.SystemDefaults[Role.Multimedia]);
+            Assert.Equal("dualsense-id", backend.SystemDefaults[Role.Communications]);
+
             // Simulate unclean exit leaving recovery file behind while default is stuck on VB-Cable.
             File.WriteAllText(recoveryFile, """{"Console":"realtek-id","Multimedia":"realtek-id","Communications":"realtek-id"}""");
             backend.SystemDefaults[Role.Console] = "vb-cable-id";

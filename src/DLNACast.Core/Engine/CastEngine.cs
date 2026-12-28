@@ -682,11 +682,60 @@ public sealed class CastEngine : ICastEngine
                     .ConfigureAwait(false);
                 changedDlna.Add(session);
             }
-            foreach (var session in miPlaySessions)
+            if (speakerOnly)
             {
-                await SetMiPlaySpeakerOnlyPlaybackInternalAsync(session, speakerOnly, cancellationToken)
-                    .ConfigureAwait(false);
-                changedMiPlay.Add(session);
+                foreach (var session in miPlaySessions)
+                {
+                    await SetMiPlaySpeakerOnlyPlaybackInternalAsync(session, true, cancellationToken)
+                        .ConfigureAwait(false);
+                    changedMiPlay.Add(session);
+                }
+            }
+            else
+            {
+                // Release all local-output leases first so SharedLocalOutputManager restores
+                // Windows' default playback endpoint before we switch capture back to it.
+                foreach (var session in miPlaySessions)
+                {
+                    var lease = session.LocalMuteLease;
+                    session.LocalMuteLease = null;
+                    if (lease is not null)
+                    {
+                        await lease.DisposeAsync().ConfigureAwait(false);
+                    }
+                    changedMiPlay.Add(session);
+                }
+
+                CaptureSelection? resolvedSystemMix = null;
+                foreach (var session in miPlaySessions)
+                {
+                    var targetSelection = session.OriginalSelection;
+                    if (targetSelection is CaptureSelection.SystemMix)
+                    {
+                        if (resolvedSystemMix is null)
+                        {
+                            var liveDefault = _audioCatalog.GetOutputDevices().FirstOrDefault();
+                            resolvedSystemMix = liveDefault is not null
+                                ? new CaptureSelection.SystemMix(liveDefault.Id, liveDefault.DisplayName)
+                                : targetSelection;
+                        }
+                        targetSelection = resolvedSystemMix;
+                        session.OriginalSelection = targetSelection;
+                    }
+                    await session.Transmitter.SetCaptureSelectionAsync(targetSelection, cancellationToken)
+                        .ConfigureAwait(false);
+                }
+
+                if (resolvedSystemMix is not null)
+                {
+                    lock (_sessionGate)
+                    {
+                        if (_activeMiPlayGroupSelection is CaptureSelection.SystemMix)
+                        {
+                            _activeMiPlayGroupSelection = resolvedSystemMix;
+                        }
+                    }
+                }
             }
 
             lock (_sessionGate) _isSpeakerOnlyPlayback = speakerOnly;
