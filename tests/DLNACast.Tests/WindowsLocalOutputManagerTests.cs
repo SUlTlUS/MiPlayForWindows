@@ -195,11 +195,95 @@ public sealed class WindowsLocalOutputManagerTests
         Assert.Equal("CABLE Input (VB-Audio Virtual Cable)", manager.ResolvedVirtualSpeakerName);
     }
 
+    [Fact]
+    public async Task SystemMixStuckOnVirtualSpeakerRestoresFallbackPhysicalSpeakerAndManagesRecoveryFile()
+    {
+        var vbCable = new WindowsLocalOutputManager.VirtualSpeakerEndpoint(
+            "vb-cable-id",
+            "CABLE Input (VB-Audio Virtual Cable)");
+        var physical = new WindowsLocalOutputManager.VirtualSpeakerEndpoint(
+            "realtek-id",
+            "Speakers (Realtek)");
+        var recoveryFile = Path.Combine(Path.GetTempPath(), $"dlnacast-recovery-{Guid.NewGuid():N}.json");
+        try
+        {
+            var backend = new FakeAudioOutputBackend(vbCable)
+            {
+                FallbackPhysicalSpeaker = physical,
+            };
+            backend.VirtualEndpointIds.Add("vb-cable-id");
+            backend.SystemDefaults[Role.Console] = "vb-cable-id";
+            backend.SystemDefaults[Role.Multimedia] = "vb-cable-id";
+            backend.SystemDefaults[Role.Communications] = "vb-cable-id";
+            var manager = new WindowsLocalOutputManager(backend, recoveryFile);
+
+            var lease = await manager.RouteForCastAsync(
+                new CaptureSelection.SystemMix("vb-cable-id", "CABLE Input (VB-Audio Virtual Cable)"),
+                CancellationToken.None);
+
+            Assert.True(File.Exists(recoveryFile));
+            await lease.DisposeAsync();
+
+            Assert.False(File.Exists(recoveryFile));
+            Assert.Equal("realtek-id", backend.SystemDefaults[Role.Console]);
+            Assert.Equal("realtek-id", backend.SystemDefaults[Role.Multimedia]);
+            Assert.Equal("realtek-id", backend.SystemDefaults[Role.Communications]);
+
+            // Simulate unclean exit leaving recovery file behind while default is stuck on VB-Cable.
+            File.WriteAllText(recoveryFile, """{"Console":"realtek-id","Multimedia":"realtek-id","Communications":"realtek-id"}""");
+            backend.SystemDefaults[Role.Console] = "vb-cable-id";
+            backend.SystemDefaults[Role.Multimedia] = "vb-cable-id";
+            backend.SystemDefaults[Role.Communications] = "vb-cable-id";
+
+            manager.RecoverStuckSystemDefaultIfNeeded();
+
+            Assert.False(File.Exists(recoveryFile));
+            Assert.Equal("realtek-id", backend.SystemDefaults[Role.Console]);
+            Assert.Equal("realtek-id", backend.SystemDefaults[Role.Multimedia]);
+            Assert.Equal("realtek-id", backend.SystemDefaults[Role.Communications]);
+        }
+        finally
+        {
+            if (File.Exists(recoveryFile)) File.Delete(recoveryFile);
+        }
+    }
+
+    [Fact]
+    public async Task ProcessModeRoutesAndRestoresEntireProcessTreeWhenIncludeChildrenIsTrue()
+    {
+        var virtualSpeaker = new WindowsLocalOutputManager.VirtualSpeakerEndpoint(
+            "virtual-id",
+            WindowsLocalOutputManager.VirtualSpeakerName);
+        var backend = new FakeAudioOutputBackend(virtualSpeaker);
+        backend.ProcessTrees[100] = [100, 101, 102];
+        backend.ProcessEndpoints[(101, Role.Multimedia)] = "orig-child";
+        var manager = new WindowsLocalOutputManager(backend);
+        var selection = new CaptureSelection.Process(100, "MusicPlayer", IncludeChildren: true);
+
+        var lease = await manager.RouteForCastAsync(selection, CancellationToken.None);
+
+        foreach (var pid in new[] { 100, 101, 102 })
+        {
+            Assert.Equal("virtual-id", backend.ProcessEndpoints[(pid, Role.Console)]);
+            Assert.Equal("virtual-id", backend.ProcessEndpoints[(pid, Role.Multimedia)]);
+            Assert.Equal("virtual-id", backend.ProcessEndpoints[(pid, Role.Communications)]);
+        }
+
+        await lease.DisposeAsync();
+
+        Assert.Null(backend.ProcessEndpoints[(100, Role.Multimedia)]);
+        Assert.Equal("orig-child", backend.ProcessEndpoints[(101, Role.Multimedia)]);
+        Assert.Null(backend.ProcessEndpoints[(102, Role.Multimedia)]);
+    }
+
     private sealed class FakeAudioOutputBackend(
         WindowsLocalOutputManager.VirtualSpeakerEndpoint? virtualSpeaker)
         : WindowsLocalOutputManager.IWindowsAudioOutputBackend
     {
         public Dictionary<string, WindowsLocalOutputManager.VirtualSpeakerEndpoint> EndpointsById { get; } = new(StringComparer.OrdinalIgnoreCase);
+        public HashSet<string> VirtualEndpointIds { get; } = new(StringComparer.OrdinalIgnoreCase);
+        public WindowsLocalOutputManager.VirtualSpeakerEndpoint? FallbackPhysicalSpeaker { get; set; }
+        public Dictionary<int, IReadOnlyList<int>> ProcessTrees { get; } = new();
         public Dictionary<Role, string> SystemDefaults { get; } = new();
         public Dictionary<(int ProcessId, Role Role), string?> ProcessEndpoints { get; } = new();
         public Dictionary<string, bool> EndpointMutes { get; } = new(StringComparer.OrdinalIgnoreCase);
@@ -212,6 +296,15 @@ public sealed class WindowsLocalOutputManagerTests
 
         public WindowsLocalOutputManager.VirtualSpeakerEndpoint? TryFindEndpointById(string endpointId) =>
             EndpointsById.GetValueOrDefault(endpointId);
+
+        public WindowsLocalOutputManager.VirtualSpeakerEndpoint? TryFindFallbackPhysicalSpeaker() =>
+            FallbackPhysicalSpeaker;
+
+        public bool IsVirtualSpeakerEndpoint(string endpointId) =>
+            VirtualEndpointIds.Contains(endpointId);
+
+        public IReadOnlyList<int> GetProcessTreeIds(int rootProcessId) =>
+            ProcessTrees.TryGetValue(rootProcessId, out var tree) ? tree : [rootProcessId];
 
         public IReadOnlyDictionary<Role, string> GetDefaultSystemEndpoints(IReadOnlyList<Role> roles) =>
             roles.ToDictionary(role => role, role => SystemDefaults[role]);

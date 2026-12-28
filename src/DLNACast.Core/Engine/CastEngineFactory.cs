@@ -23,7 +23,10 @@ public static class CastEngineFactory
         var audioCatalog = new AudioSourceCatalog();
         var discovery = new RendererDiscoveryService();
         var controller = new RendererController();
-        var localOutputs = new SharedLocalOutputManager(new WindowsLocalOutputManager())
+        var windowsLocalOutputs = new WindowsLocalOutputManager(
+            Path.Combine(store.BasePath, "local-output-recovery.json"));
+        windowsLocalOutputs.RecoverStuckSystemDefaultIfNeeded();
+        var localOutputs = new SharedLocalOutputManager(windowsLocalOutputs)
         {
             PreferredSilentOutputEndpointId = loadedSettings.SilentOutputEndpointId,
         };

@@ -1,3 +1,4 @@
+using System.Text.Json;
 using DLNACast.Core.Abstractions;
 using DLNACast.Core.Localization;
 using DLNACast.Core.Models;
@@ -24,16 +25,20 @@ public sealed class WindowsLocalOutputManager : ILocalOutputManager, ILocalOutpu
 
     private static readonly Role[] Roles = [Role.Console, Role.Multimedia, Role.Communications];
     private readonly IWindowsAudioOutputBackend _backend;
+    private readonly string? _recoveryFilePath;
     private string? _preferredSilentOutputEndpointId;
 
-    public WindowsLocalOutputManager()
-        : this(LiveWindowsAudioOutputBackend.Instance)
+    public WindowsLocalOutputManager(string? recoveryFilePath = null)
+        : this(LiveWindowsAudioOutputBackend.Instance, recoveryFilePath)
     {
     }
 
-    internal WindowsLocalOutputManager(IWindowsAudioOutputBackend backend)
+    internal WindowsLocalOutputManager(
+        IWindowsAudioOutputBackend backend,
+        string? recoveryFilePath = null)
     {
         _backend = backend ?? throw new ArgumentNullException(nameof(backend));
+        _recoveryFilePath = recoveryFilePath;
     }
 
     public string? PreferredSilentOutputEndpointId
@@ -98,9 +103,76 @@ public sealed class WindowsLocalOutputManager : ILocalOutputManager, ILocalOutpu
         });
     }
 
+    public void RecoverStuckSystemDefaultIfNeeded()
+    {
+        if (string.IsNullOrWhiteSpace(_recoveryFilePath) || !File.Exists(_recoveryFilePath))
+        {
+            return;
+        }
+
+        try
+        {
+            var json = File.ReadAllText(_recoveryFilePath);
+            var saved = JsonSerializer.Deserialize<Dictionary<string, string>>(json);
+            if (saved is { Count: > 0 })
+            {
+                var current = _backend.GetDefaultSystemEndpoints(Roles);
+                var stuckOnVirtual = current.Values.Any(id => _backend.IsVirtualSpeakerEndpoint(id));
+                if (stuckOnVirtual)
+                {
+                    var fallback = _backend.TryFindFallbackPhysicalSpeaker()?.Id;
+                    var restored = new Dictionary<Role, string>();
+                    foreach (var role in Roles)
+                    {
+                        if (saved.TryGetValue(role.ToString(), out var savedId) &&
+                            !string.IsNullOrWhiteSpace(savedId) &&
+                            !_backend.IsVirtualSpeakerEndpoint(savedId))
+                        {
+                            restored[role] = savedId;
+                        }
+                        else if (fallback is not null)
+                        {
+                            restored[role] = fallback;
+                        }
+                    }
+
+                    if (restored.Count > 0)
+                    {
+                        RestoreSystemDefaults(restored);
+                    }
+                }
+            }
+        }
+        catch
+        {
+            // Recovery is best-effort and must never block startup.
+        }
+        finally
+        {
+            DeleteRecoveryFile();
+        }
+    }
+
     private ILocalOutputLease RouteSystemAudio(VirtualSpeakerEndpoint virtualSpeaker)
     {
-        var previousEndpoints = _backend.GetDefaultSystemEndpoints(Roles);
+        var rawPrevious = _backend.GetDefaultSystemEndpoints(Roles);
+        var fallbackId = _backend.TryFindFallbackPhysicalSpeaker()?.Id;
+        var previousEndpoints = new Dictionary<Role, string>(rawPrevious.Count);
+        foreach (var (role, endpointId) in rawPrevious)
+        {
+            var isVirtual = string.Equals(endpointId, virtualSpeaker.Id, StringComparison.OrdinalIgnoreCase) ||
+                            _backend.IsVirtualSpeakerEndpoint(endpointId);
+            if (isVirtual && fallbackId is not null)
+            {
+                previousEndpoints[role] = fallbackId;
+            }
+            else
+            {
+                previousEndpoints[role] = endpointId;
+            }
+        }
+
+        SaveRecoveryFile(previousEndpoints);
         try
         {
             foreach (var role in Roles)
@@ -111,6 +183,7 @@ public sealed class WindowsLocalOutputManager : ILocalOutputManager, ILocalOutpu
         catch
         {
             RestoreSystemDefaults(previousEndpoints);
+            DeleteRecoveryFile();
             throw;
         }
 
@@ -118,6 +191,36 @@ public sealed class WindowsLocalOutputManager : ILocalOutputManager, ILocalOutpu
             this,
             new CaptureSelection.SystemMix(virtualSpeaker.Id, virtualSpeaker.FriendlyName),
             previousEndpoints);
+    }
+
+    private void SaveRecoveryFile(IReadOnlyDictionary<Role, string> endpoints)
+    {
+        if (string.IsNullOrWhiteSpace(_recoveryFilePath)) return;
+        try
+        {
+            var dir = Path.GetDirectoryName(_recoveryFilePath);
+            if (!string.IsNullOrWhiteSpace(dir)) Directory.CreateDirectory(dir);
+            var payload = endpoints.ToDictionary(kv => kv.Key.ToString(), kv => kv.Value);
+            var tmp = _recoveryFilePath + ".tmp";
+            File.WriteAllText(tmp, JsonSerializer.Serialize(payload));
+            File.Move(tmp, _recoveryFilePath, overwrite: true);
+        }
+        catch
+        {
+            // Best-effort persistence only.
+        }
+    }
+
+    private void DeleteRecoveryFile()
+    {
+        if (string.IsNullOrWhiteSpace(_recoveryFilePath)) return;
+        try
+        {
+            if (File.Exists(_recoveryFilePath)) File.Delete(_recoveryFilePath);
+        }
+        catch
+        {
+        }
     }
 
     private ILocalOutputLease MuteSystemAudio(CaptureSelection.SystemMix systemMix)
@@ -135,27 +238,51 @@ public sealed class WindowsLocalOutputManager : ILocalOutputManager, ILocalOutpu
         CaptureSelection.Process process,
         VirtualSpeakerEndpoint virtualSpeaker)
     {
-        var previousEndpoints = Roles.ToDictionary(
-            role => role,
-            role => _backend.GetPersistedProcessEndpoint(process.ProcessId, role));
-
-        try
+        var targetPids = process.IncludeChildren
+            ? _backend.GetProcessTreeIds(process.ProcessId)
+            : [process.ProcessId];
+        if (targetPids.Count == 0)
         {
-            foreach (var role in Roles)
-            {
-                _backend.SetPersistedProcessEndpoint(process.ProcessId, role, virtualSpeaker.Id);
-            }
+            targetPids = [process.ProcessId];
         }
-        catch
+
+        var routed = new List<(int ProcessId, IReadOnlyDictionary<Role, string?> PreviousEndpoints)>(targetPids.Count);
+        foreach (var pid in targetPids)
         {
-            RestoreProcessDefaults(process.ProcessId, previousEndpoints);
-            throw;
+            var isPrimary = pid == process.ProcessId;
+            var previousEndpoints = new Dictionary<Role, string?>(Roles.Length);
+            try
+            {
+                foreach (var role in Roles)
+                {
+                    previousEndpoints[role] = _backend.GetPersistedProcessEndpoint(pid, role);
+                }
+
+                foreach (var role in Roles)
+                {
+                    _backend.SetPersistedProcessEndpoint(pid, role, virtualSpeaker.Id);
+                }
+
+                routed.Add((pid, previousEndpoints));
+            }
+            catch
+            {
+                RestoreProcessDefaults(pid, previousEndpoints);
+                if (isPrimary)
+                {
+                    foreach (var entry in routed)
+                    {
+                        RestoreProcessDefaults(entry.ProcessId, entry.PreviousEndpoints);
+                    }
+                    throw;
+                }
+            }
         }
 
         // Process loopback is endpoint-independent and remains the most reliable
-        // capture path. Routing the process to the silent virtual speaker removes
+        // capture path. Routing the process tree to the silent virtual speaker removes
         // local playback without changing what the process capture receives.
-        return new ProcessRouteLease(this, process, previousEndpoints);
+        return new ProcessRouteLease(this, process, routed);
     }
 
     private void RestoreSystemDefaults(IReadOnlyDictionary<Role, string> endpoints)
@@ -204,6 +331,7 @@ public sealed class WindowsLocalOutputManager : ILocalOutputManager, ILocalOutpu
             if (Interlocked.Exchange(ref _restored, 1) == 0)
             {
                 owner.RestoreSystemDefaults(previousEndpoints);
+                owner.DeleteRecoveryFile();
             }
             return ValueTask.CompletedTask;
         }
@@ -230,17 +358,19 @@ public sealed class WindowsLocalOutputManager : ILocalOutputManager, ILocalOutpu
     private sealed class ProcessRouteLease(
         WindowsLocalOutputManager owner,
         CaptureSelection captureSelection,
-        IReadOnlyDictionary<Role, string?> previousEndpoints) : ILocalOutputLease
+        IReadOnlyList<(int ProcessId, IReadOnlyDictionary<Role, string?> PreviousEndpoints)> routedProcesses) : ILocalOutputLease
     {
         private int _restored;
         public CaptureSelection CaptureSelection { get; } = captureSelection;
 
         public ValueTask DisposeAsync()
         {
-            if (Interlocked.Exchange(ref _restored, 1) == 0 &&
-                CaptureSelection is CaptureSelection.Process process)
+            if (Interlocked.Exchange(ref _restored, 1) == 0)
             {
-                owner.RestoreProcessDefaults(process.ProcessId, previousEndpoints);
+                foreach (var (processId, previousEndpoints) in routedProcesses)
+                {
+                    owner.RestoreProcessDefaults(processId, previousEndpoints);
+                }
             }
             return ValueTask.CompletedTask;
         }
@@ -252,6 +382,9 @@ public sealed class WindowsLocalOutputManager : ILocalOutputManager, ILocalOutpu
     {
         VirtualSpeakerEndpoint? TryFindVirtualSpeaker();
         VirtualSpeakerEndpoint? TryFindEndpointById(string endpointId);
+        VirtualSpeakerEndpoint? TryFindFallbackPhysicalSpeaker();
+        bool IsVirtualSpeakerEndpoint(string endpointId);
+        IReadOnlyList<int> GetProcessTreeIds(int rootProcessId);
         IReadOnlyDictionary<Role, string> GetDefaultSystemEndpoints(IReadOnlyList<Role> roles);
         void SetDefaultSystemEndpoint(string endpointId, Role role);
         string? GetPersistedProcessEndpoint(int processId, Role role);
@@ -303,6 +436,32 @@ public sealed class WindowsLocalOutputManager : ILocalOutputManager, ILocalOutpu
 
             return null;
         }
+
+        public VirtualSpeakerEndpoint? TryFindFallbackPhysicalSpeaker()
+        {
+            using var enumerator = new MMDeviceEnumerator();
+            foreach (var device in enumerator.EnumerateAudioEndPoints(DataFlow.Render, DeviceState.Active))
+            {
+                using (device)
+                {
+                    if (GetVirtualSpeakerPriority(device.FriendlyName) < 0)
+                    {
+                        return new VirtualSpeakerEndpoint(device.ID, device.FriendlyName);
+                    }
+                }
+            }
+
+            return null;
+        }
+
+        public bool IsVirtualSpeakerEndpoint(string endpointId)
+        {
+            var endpoint = TryFindEndpointById(endpointId);
+            return endpoint is not null && GetVirtualSpeakerPriority(endpoint.FriendlyName) >= 0;
+        }
+
+        public IReadOnlyList<int> GetProcessTreeIds(int rootProcessId) =>
+            ProcessTreeHelper.GetProcessTreeIds(rootProcessId);
 
         public IReadOnlyDictionary<Role, string> GetDefaultSystemEndpoints(IReadOnlyList<Role> roles)
         {

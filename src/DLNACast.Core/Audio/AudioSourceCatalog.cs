@@ -38,20 +38,29 @@ public sealed class AudioSourceCatalog : IAudioSourceCatalog
         }
 
         return [.. devices
-            .OrderByDescending(device => string.Equals(device.Id, defaultEndpointId, StringComparison.OrdinalIgnoreCase))
+            .OrderBy(device => WindowsLocalOutputManager.GetVirtualSpeakerPriority(device.DisplayName) >= 0)
+            .ThenByDescending(device => string.Equals(device.Id, defaultEndpointId, StringComparison.OrdinalIgnoreCase))
             .ThenBy(device => device.DisplayName, StringComparer.CurrentCultureIgnoreCase)];
     }
 
     public IReadOnlyList<AudioSourceItem> GetCandidateProcesses()
     {
         var activeProcessIds = GetActiveAudioProcessIds();
+        var parentMap = ProcessTreeHelper.GetParentProcessMap();
+        var rootProcessIds = new HashSet<int>();
         var candidates = new List<AudioSourceItem>();
 
         foreach (var processId in activeProcessIds)
         {
+            var rootPid = ProcessTreeHelper.ResolveSameNameRootProcessId(processId, parentMap);
+            if (!rootProcessIds.Add(rootPid))
+            {
+                continue;
+            }
+
             try
             {
-                using var process = Process.GetProcessById(processId);
+                using var process = Process.GetProcessById(rootPid);
                 if (process.Id == Environment.ProcessId || process.HasExited)
                 {
                     continue;
