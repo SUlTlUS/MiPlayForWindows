@@ -1,6 +1,7 @@
 using System.Runtime.InteropServices;
 using DLNACast.Core.Abstractions;
 using DLNACast.Core.Models;
+using Microsoft.Win32.SafeHandles;
 using NAudio.CoreAudioApi;
 using NAudio.Wave;
 
@@ -9,10 +10,14 @@ namespace DLNACast.Core.Audio;
 public sealed class SystemLoopbackCaptureSource(CaptureSelection.SystemMix selection) : IAudioCaptureSource
 {
     // A 100 ms WASAPI shared-mode ring buffer prevents silent frame drops when
-    // OS scheduling jitters, while polling every 2 ms with a high-resolution
-    // waitable timer keeps capture latency low (~1-2 ms average).
+    // OS scheduling jitters, while polling every 2 ms on a dedicated MMCSS
+    // Pro Audio thread with one reusable high-resolution waitable timer keeps
+    // capture latency minimal (~1-2 ms average) with zero per-tick allocations.
     internal const int RingBufferMilliseconds = 100;
     internal const int PollIntervalMilliseconds = 2;
+
+    private const uint CreateWaitableTimerHighResolution = 0x0000_0002;
+    private const uint TimerAllAccess = 0x001F_0003;
 
     private readonly CaptureSelection.SystemMix _selection = selection;
     private MMDevice? _device;
@@ -70,9 +75,11 @@ public sealed class SystemLoopbackCaptureSource(CaptureSelection.SystemMix selec
             _audioClient = audioClient;
             _captureClient = captureClient;
             _lifetime = lifetime;
-            _captureLoop = Task.Run(
-                () => CaptureLoopAsync(captureClient, blockAlign, assembler, loopToken),
-                loopToken);
+            _captureLoop = Task.Factory.StartNew(
+                () => CaptureLoopDedicated(captureClient, blockAlign, assembler, loopToken),
+                loopToken,
+                TaskCreationOptions.LongRunning,
+                TaskScheduler.Default);
         }
         catch
         {
@@ -92,7 +99,7 @@ public sealed class SystemLoopbackCaptureSource(CaptureSelection.SystemMix selec
         return Task.CompletedTask;
     }
 
-    private async Task CaptureLoopAsync(
+    private void CaptureLoopDedicated(
         AudioCaptureClient captureClient,
         int blockAlign,
         PcmFrameAssembler assembler,
@@ -100,7 +107,30 @@ public sealed class SystemLoopbackCaptureSource(CaptureSelection.SystemMix selec
     {
         using var _ = AudioThreadPriorityScope.TryEnterProAudio();
         var scratch = Array.Empty<byte>();
-        var pollInterval = TimeSpan.FromMilliseconds(PollIntervalMilliseconds);
+        var cancelHandle = cancellationToken.WaitHandle;
+        var dueTime = -PollIntervalMilliseconds * 10_000L;
+
+        SafeWaitHandle? timerHandle = null;
+        TimerWaitHandle? timerWaitHandle = null;
+        WaitHandle[]? waitHandles = null;
+        if (OperatingSystem.IsWindows())
+        {
+            var candidate = CreateWaitableTimerEx(
+                IntPtr.Zero,
+                null,
+                CreateWaitableTimerHighResolution,
+                TimerAllAccess);
+            if (!candidate.IsInvalid)
+            {
+                timerHandle = candidate;
+                timerWaitHandle = new TimerWaitHandle(candidate);
+                waitHandles = [timerWaitHandle, cancelHandle];
+            }
+            else
+            {
+                candidate.Dispose();
+            }
+        }
 
         try
         {
@@ -137,7 +167,31 @@ public sealed class SystemLoopbackCaptureSource(CaptureSelection.SystemMix selec
                     }
                 }
 
-                await HighResolutionDelay.DelayAsync(pollInterval, cancellationToken).ConfigureAwait(false);
+                if (timerHandle is not null && waitHandles is not null)
+                {
+                    var relativeDue = dueTime;
+                    if (SetWaitableTimerEx(
+                            timerHandle,
+                            ref relativeDue,
+                            0,
+                            IntPtr.Zero,
+                            IntPtr.Zero,
+                            IntPtr.Zero,
+                            0))
+                    {
+                        var signaled = WaitHandle.WaitAny(waitHandles, PollIntervalMilliseconds + 50);
+                        if (signaled == 1)
+                        {
+                            break;
+                        }
+                        continue;
+                    }
+                }
+
+                if (cancelHandle.WaitOne(PollIntervalMilliseconds))
+                {
+                    break;
+                }
             }
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
@@ -146,6 +200,11 @@ public sealed class SystemLoopbackCaptureSource(CaptureSelection.SystemMix selec
         catch (Exception ex) when (Volatile.Read(ref _stopping) == 0)
         {
             CaptureFailed?.Invoke(this, ex);
+        }
+        finally
+        {
+            timerWaitHandle?.Dispose();
+            timerHandle?.Dispose();
         }
     }
 
@@ -189,4 +248,36 @@ public sealed class SystemLoopbackCaptureSource(CaptureSelection.SystemMix selec
     }
 
     public async ValueTask DisposeAsync() => await StopAsync().ConfigureAwait(false);
+
+    private sealed class TimerWaitHandle : WaitHandle
+    {
+        public TimerWaitHandle(SafeWaitHandle handle)
+        {
+            SafeWaitHandle = handle;
+        }
+
+        protected override void Dispose(bool explicitDisposing)
+        {
+            SafeWaitHandle = new SafeWaitHandle(IntPtr.Zero, ownsHandle: false);
+            base.Dispose(explicitDisposing);
+        }
+    }
+
+    [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+    private static extern SafeWaitHandle CreateWaitableTimerEx(
+        IntPtr lpTimerAttributes,
+        string? lpTimerName,
+        uint dwFlags,
+        uint dwDesiredAccess);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool SetWaitableTimerEx(
+        SafeWaitHandle hTimer,
+        ref long lpDueTime,
+        int lPeriod,
+        IntPtr pfnCompletionRoutine,
+        IntPtr lpArgToCompletionRoutine,
+        IntPtr wakeContext,
+        uint tolerableDelay);
 }

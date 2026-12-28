@@ -7,8 +7,20 @@ namespace DLNACast.Core.MiPlay;
 /// </summary>
 public sealed class MiPlayPairSynchronization
 {
-    private readonly PhaseBarrier openBarrier = new(2);
-    private readonly PhaseBarrier mediaBarrier = new(2);
+    private readonly PhaseBarrier openBarrier;
+    private readonly PhaseBarrier mediaBarrier;
+
+    public MiPlayPairSynchronization(int participantCount = 2)
+    {
+        if (participantCount < 2)
+        {
+            throw new ArgumentOutOfRangeException(
+                nameof(participantCount),
+                "A MiPlay synchronization barrier requires at least two participants.");
+        }
+        openBarrier = new PhaseBarrier(participantCount);
+        mediaBarrier = new PhaseBarrier(participantCount);
+    }
 
     public Task SynchronizeOpenAsync(CancellationToken cancellationToken = default) =>
         openBarrier.SignalAndWaitAsync(cancellationToken);
@@ -43,7 +55,7 @@ public sealed class MiPlayPairSynchronization
                 if (arrivals > participantCount)
                 {
                     return Task.FromException(new InvalidOperationException(
-                        "A MiPlay pair synchronization phase accepts exactly two sessions."));
+                        $"A MiPlay synchronization phase accepts at most {participantCount} sessions."));
                 }
                 if (arrivals == participantCount)
                 {

@@ -28,26 +28,31 @@ public static class CastEngineFactory
             PreferredSilentOutputEndpointId = loadedSettings.SilentOutputEndpointId,
         };
 
+        var useRustCore = enableRust && MiPlayRustCore.IsAvailable;
+        var sharedPcmHub = useRustCore ? new MiPlaySharedPcmCaptureHub(audioCatalog) : null;
+
         return new CastEngine(
             audioCatalog,
             discovery,
             () => new CastCoordinator(
                 audioCatalog,
                 new RendererController(),
-                enableRust && MiPlayRustCore.IsAvailable ? new RustLiveStreamServer() : new LiveStreamServer(),
+                useRustCore ? new RustLiveStreamServer() : new LiveStreamServer(),
                 localOutputs),
             () => new MiPlaySystemAudioTransmitter(
-                enableRust && MiPlayRustCore.IsAvailable
+                useRustCore
                     ? new MiPlayRustSessionRunner(
                         audioCatalog,
                         advertiseV2: true,
-                        preference: MiPlayAudioCodecPreference.AutoPreferLowLatency)
+                        preference: MiPlayAudioCodecPreference.AutoPreferLowLatency,
+                        sharedCaptureHub: sharedPcmHub)
                     : new MiPlayLegacySystemAudioSessionRunner(audioCatalog)),
             localOutputs,
             controller,
             store,
             logger,
             ownsDiscovery: true,
-            ownsController: true);
+            ownsController: true,
+            usesLegacySharedMiPlaySession: !useRustCore);
     }
 }

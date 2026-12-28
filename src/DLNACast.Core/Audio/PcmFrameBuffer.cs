@@ -79,6 +79,17 @@ public sealed class PcmFrameBuffer : IAsyncDisposable
     public int FrameByteCount => Format.BytesPerFrame;
     public double FrameDurationMilliseconds => Format.FrameDurationMilliseconds;
 
+    public int BufferedFrames
+    {
+        get
+        {
+            lock (_queueGate)
+            {
+                return _queue.Count;
+            }
+        }
+    }
+
     public int BufferedMilliseconds
     {
         get
@@ -424,6 +435,48 @@ public sealed class PcmFrameBuffer : IAsyncDisposable
 
             Interlocked.Increment(ref _underruns);
             return CreateLiveFrame(_silenceFrame, isBufferUnderrunSilence: true);
+        }
+        finally
+        {
+            _readClockGate.Release();
+        }
+    }
+
+    /// <summary>
+    /// Waits without timeout for the next captured frame. Returns <c>null</c> once
+    /// the buffer has completed. Intended for shared fan-out capture hubs.
+    /// </summary>
+    internal async ValueTask<PcmFrameRead?> ReadNextCapturedFrameAsync(
+        CancellationToken cancellationToken)
+    {
+        await _readClockGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            while (true)
+            {
+                Task available;
+                lock (_queueGate)
+                {
+                    if (_queue.Count > 0)
+                    {
+                        var frame = _queue.Dequeue();
+                        _writableSlots?.Release();
+                        return frame;
+                    }
+                    if (_completed)
+                    {
+                        cancellationToken.ThrowIfCancellationRequested();
+                        return null;
+                    }
+                    if (_frameAvailable.Task.IsCompleted)
+                    {
+                        _frameAvailable = new(TaskCreationOptions.RunContinuationsAsynchronously);
+                    }
+                    available = _frameAvailable.Task;
+                }
+
+                await available.WaitAsync(cancellationToken).ConfigureAwait(false);
+            }
         }
         finally
         {

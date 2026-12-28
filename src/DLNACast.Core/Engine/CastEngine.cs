@@ -22,6 +22,7 @@ public sealed class CastEngine : ICastEngine
     private readonly IRendererController _controller;
     private readonly bool _ownsDiscovery;
     private readonly bool _ownsController;
+    private readonly bool _usesLegacySharedMiPlaySession;
 
     private readonly Lock _sessionGate = new();
     private readonly SemaphoreSlim _groupGate = new(1, 1);
@@ -31,6 +32,7 @@ public sealed class CastEngine : ICastEngine
     private readonly Dictionary<string, PendingMiPlayRejoin> _pendingMiPlayRejoins = new(StringComparer.OrdinalIgnoreCase);
 
     private MiPlaySharedAudioSession? _activeMiPlaySharedSession;
+    private bool _isRustMiPlayGroupActive;
     private CaptureSelection? _activeMiPlayGroupSelection;
     private string? _activeMiPlayGroupEncoderPath;
     private CastProtocol _activeProtocol = CastProtocol.Dlna;
@@ -51,7 +53,8 @@ public sealed class CastEngine : ICastEngine
         AppSettingsStore settingsStore,
         AppLogger logger,
         bool ownsDiscovery = false,
-        bool ownsController = false)
+        bool ownsController = false,
+        bool usesLegacySharedMiPlaySession = true)
     {
         _audioCatalog = audioCatalog ?? throw new ArgumentNullException(nameof(audioCatalog));
         _discovery = discovery ?? throw new ArgumentNullException(nameof(discovery));
@@ -63,6 +66,7 @@ public sealed class CastEngine : ICastEngine
         Logger = logger ?? throw new ArgumentNullException(nameof(logger));
         _ownsDiscovery = ownsDiscovery;
         _ownsController = ownsController;
+        _usesLegacySharedMiPlaySession = usesLegacySharedMiPlaySession;
     }
 
     public AppSettingsStore SettingsStore { get; }
@@ -94,7 +98,7 @@ public sealed class CastEngine : ICastEngine
 
     public bool HasActiveSharedMiPlaySession
     {
-        get { lock (_sessionGate) return _activeMiPlaySharedSession is not null; }
+        get { lock (_sessionGate) return _activeMiPlaySharedSession is not null || _isRustMiPlayGroupActive; }
     }
 
     public CastEngineStateSnapshot State
@@ -271,6 +275,49 @@ public sealed class CastEngine : ICastEngine
             }
 
             var encoderPath = MiPlayMediaFoundationAacEncoder.ResolvePreferredEncoderPath();
+            if (!_usesLegacySharedMiPlaySession)
+            {
+                var groupSync = new MiPlayPairSynchronization(targets.Count);
+                var rustStartTasks = new Task<CastTargetResult>[targets.Count];
+                for (var index = 0; index < targets.Count; index++)
+                {
+                    rustStartTasks[index] = StartMiPlayTargetInternalAsync(
+                        targets[index].Renderer,
+                        captureSelection,
+                        speakerOnly,
+                        timeOffset,
+                        targets[index].ChannelRoute,
+                        sharedAudioSession: null,
+                        preAcquiredLocalOutputLease: localOutputLeases[index],
+                        originalSelection: selection,
+                        encoderPath: encoderPath,
+                        waitUntilReady: true,
+                        cancellationToken,
+                        pairSynchronization: groupSync);
+                    localOutputLeases[index] = null;
+                }
+
+                var rustResults = await Task.WhenAll(rustStartTasks).ConfigureAwait(false);
+                var firstFailure = rustResults.FirstOrDefault(r => r.Error is not null)?.Error;
+                if (firstFailure is not null)
+                {
+                    groupSync.Break(firstFailure);
+                    await Task.WhenAll(targets.Select(t => StopTargetAsync(t.Renderer.Udn))).ConfigureAwait(false);
+                }
+                else
+                {
+                    lock (_sessionGate)
+                    {
+                        _isRustMiPlayGroupActive = true;
+                        _activeMiPlayGroupSelection = selection;
+                        _activeMiPlayGroupEncoderPath = encoderPath;
+                    }
+                }
+
+                RaiseStateChanged();
+                return rustResults;
+            }
+
             sharedCapture = await MiPlaySharedAudioSession.StartAsync(
                 _audioCatalog,
                 captureSelection,
@@ -339,16 +386,20 @@ public sealed class CastEngine : ICastEngine
         ArgumentNullException.ThrowIfNull(selection);
 
         MiPlaySharedAudioSession? sharedSession;
+        bool isRustGroup;
         MiPlaySessionHandle[] current;
         string? encoderPath;
         lock (_sessionGate)
         {
             sharedSession = _activeMiPlaySharedSession;
-            if (sharedSession is null)
+            isRustGroup = _isRustMiPlayGroupActive;
+            if (sharedSession is null && !isRustGroup)
             {
                 throw new InvalidOperationException("No active shared MiPlay group exists.");
             }
-            current = [.. _miPlaySessions.Values.Where(s => ReferenceEquals(s.SharedAudioSession, sharedSession))];
+            current = sharedSession is not null
+                ? [.. _miPlaySessions.Values.Where(s => ReferenceEquals(s.SharedAudioSession, sharedSession))]
+                : [.. _miPlaySessions.Values];
             _activeMiPlayGroupSelection = selection;
             _isSpeakerOnlyPlayback = speakerOnly;
             _miPlayTimeOffsetMilliseconds = timeOffset.TotalMilliseconds;
@@ -466,6 +517,10 @@ public sealed class CastEngine : ICastEngine
             _dlnaSessions.Remove(udn, out dlnaSession);
             _miPlaySessions.Remove(udn, out miPlaySession);
             _pendingMiPlayRejoins.Remove(udn);
+            if (_miPlaySessions.Count == 0 && _activeMiPlaySharedSession is null)
+            {
+                _isRustMiPlayGroupActive = false;
+            }
         }
 
         var tasks = new List<Task>(2);
@@ -490,6 +545,7 @@ public sealed class CastEngine : ICastEngine
             _recoveringMiPlayMembers.Clear();
             _pendingMiPlayRejoins.Clear();
             _activeMiPlaySharedSession = null;
+            _isRustMiPlayGroupActive = false;
             _activeMiPlayGroupSelection = null;
             _activeMiPlayGroupEncoderPath = null;
         }
@@ -908,6 +964,7 @@ public sealed class CastEngine : ICastEngine
         try
         {
             MiPlaySharedAudioSession? sharedSession;
+            bool isRustGroup;
             CaptureSelection? selection;
             string? encoderPath;
             double offsetMs;
@@ -916,13 +973,14 @@ public sealed class CastEngine : ICastEngine
             {
                 if (!_pendingMiPlayRejoins.ContainsKey(device.Udn)) return false;
                 sharedSession = _activeMiPlaySharedSession;
+                isRustGroup = _isRustMiPlayGroupActive;
                 selection = _activeMiPlayGroupSelection;
                 encoderPath = _activeMiPlayGroupEncoderPath;
                 offsetMs = _miPlayTimeOffsetMilliseconds;
                 speakerOnly = _isSpeakerOnlyPlayback;
             }
 
-            if (sharedSession is null || selection is null || encoderPath is null)
+            if ((sharedSession is null && !isRustGroup) || selection is null || encoderPath is null)
             {
                 lock (_sessionGate) _pendingMiPlayRejoins.Remove(device.Udn);
                 return false;
@@ -972,6 +1030,7 @@ public sealed class CastEngine : ICastEngine
         {
             MiPlaySessionHandle? failed;
             MiPlaySharedAudioSession? sharedSession;
+            bool isRustGroup;
             CaptureSelection? selection;
             string? encoderPath;
             double offsetMs;
@@ -985,6 +1044,7 @@ public sealed class CastEngine : ICastEngine
                     return;
                 }
                 sharedSession = failed.SharedAudioSession;
+                isRustGroup = _isRustMiPlayGroupActive;
                 selection = _activeMiPlayGroupSelection;
                 encoderPath = _activeMiPlayGroupEncoderPath;
                 offsetMs = _miPlayTimeOffsetMilliseconds;
@@ -994,7 +1054,7 @@ public sealed class CastEngine : ICastEngine
             try
             {
                 await StopAndDisposeAsync(failed).ConfigureAwait(false);
-                if (sharedSession is null || selection is null || encoderPath is null)
+                if ((sharedSession is null && !isRustGroup) || selection is null || encoderPath is null)
                 {
                     throw new InvalidOperationException(
                         "The stalled MiPlay receiver is not part of a recoverable shared group.");
@@ -1035,8 +1095,11 @@ public sealed class CastEngine : ICastEngine
                 var waitsForRediscovery = false;
                 lock (_sessionGate)
                 {
-                    if (ReferenceEquals(_activeMiPlaySharedSession, sharedSession) &&
-                        _miPlaySessions.Values.Any(s => ReferenceEquals(s.SharedAudioSession, sharedSession)))
+                    var hasRemainingGroup = sharedSession is not null
+                        ? ReferenceEquals(_activeMiPlaySharedSession, sharedSession) &&
+                          _miPlaySessions.Values.Any(s => ReferenceEquals(s.SharedAudioSession, sharedSession))
+                        : _isRustMiPlayGroupActive && _miPlaySessions.Count > 0;
+                    if (hasRemainingGroup)
                     {
                         _pendingMiPlayRejoins[device.Udn] = new PendingMiPlayRejoin(device, failed.ChannelRoute);
                         waitsForRediscovery = true;
@@ -1115,7 +1178,8 @@ public sealed class CastEngine : ICastEngine
         CaptureSelection? originalSelection,
         string? encoderPath,
         bool waitUntilReady,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        MiPlayPairSynchronization? pairSynchronization = null)
     {
         var transmitter = _miPlayTransmitterFactory();
         void Handler(object? _, MiPlayCastDiagnostics diagnostics)
@@ -1157,7 +1221,7 @@ public sealed class CastEngine : ICastEngine
                 selection,
                 encoderPath ?? MiPlayMediaFoundationAacEncoder.ResolvePreferredEncoderPath(),
                 channelRoute,
-                PairSynchronization: null,
+                PairSynchronization: pairSynchronization,
                 sharedAudioSession,
                 PlaybackDelayMicroseconds: checked((int)timeOffset.TotalMilliseconds * 1_000));
             if (waitUntilReady)
