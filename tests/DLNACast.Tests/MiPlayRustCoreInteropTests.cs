@@ -1,4 +1,5 @@
 using System.Buffers.Binary;
+using System.Diagnostics;
 using System.Net;
 using System.Net.Sockets;
 using System.Text;
@@ -1096,5 +1097,22 @@ public sealed class MiPlayRustCoreInteropTests
             await StopAsync();
             _cts?.Dispose();
         }
+    }
+
+    [Fact]
+    public void AlignIndexToWallClock_KeepsNormalPacingAndCatchesUpAfterStall()
+    {
+        var startTicks = 1_000_000L;
+        ulong index = 10; // 10 * 512 / 48000 = 106.67 ms
+
+        // 1. Small drift (15 ms ahead of index) must NOT jump index.
+        var normalNowTicks = startTicks + (long)Math.Round(0.121 * Stopwatch.Frequency);
+        MiPlayRustSessionRunner.AlignIndexToWallClock(ref index, 512UL, 48_000, startTicks, normalNowTicks);
+        Assert.Equal(10UL, index);
+
+        // 2. Large stall (100 ms ahead of index, e.g. 2 underruns) must advance index to wall clock.
+        var stallNowTicks = startTicks + (long)Math.Round(0.2067 * Stopwatch.Frequency);
+        MiPlayRustSessionRunner.AlignIndexToWallClock(ref index, 512UL, 48_000, startTicks, stallNowTicks);
+        Assert.True(index >= 19UL, $"Expected catch-up index >= 19, got {index}");
     }
 }

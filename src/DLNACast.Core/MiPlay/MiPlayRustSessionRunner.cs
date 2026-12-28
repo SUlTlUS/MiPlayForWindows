@@ -1,4 +1,5 @@
 using System.Collections.Concurrent;
+using System.Diagnostics;
 using System.Net;
 using System.Net.Sockets;
 using DLNACast.Core.Abstractions;
@@ -39,6 +40,8 @@ public sealed class MiPlayRustSessionRunner :
     private PcmFrameBuffer? _activePcmBuffer;
     private bool _isStreaming;
     private volatile bool _userPaused;
+    private long _streamClockStartTicks;
+    private long _streamClockPausedAtTicks;
 
     public MiPlayRustSessionRunner(
         IAudioSourceCatalog audioSources,
@@ -84,6 +87,10 @@ public sealed class MiPlayRustSessionRunner :
         {
             var engine = _activeEngine ?? throw new InvalidOperationException("No active Rust MiPlay session.");
             _userPaused = true;
+            if (_streamClockPausedAtTicks == 0)
+            {
+                _streamClockPausedAtTicks = Stopwatch.GetTimestamp();
+            }
             engine.Pause();
             _activePcmBuffer?.TrimToLatest(0);
         }
@@ -97,6 +104,19 @@ public sealed class MiPlayRustSessionRunner :
         {
             var engine = _activeEngine ?? throw new InvalidOperationException("No active Rust MiPlay session.");
             _activePcmBuffer?.TrimToLatest(0);
+            if (_streamClockPausedAtTicks != 0)
+            {
+                var startTicks = Interlocked.Read(ref _streamClockStartTicks);
+                if (startTicks != 0)
+                {
+                    var pausedDuration = Stopwatch.GetTimestamp() - _streamClockPausedAtTicks;
+                    if (pausedDuration > 0)
+                    {
+                        Interlocked.Exchange(ref _streamClockStartTicks, startTicks + pausedDuration);
+                    }
+                }
+                _streamClockPausedAtTicks = 0;
+            }
             _userPaused = false;
             engine.Resume();
         }
@@ -211,12 +231,14 @@ public sealed class MiPlayRustSessionRunner :
         IMiPlayPcmCaptureLease? sharedLease = null;
 
         _userPaused = false;
+        Interlocked.Exchange(ref _streamClockStartTicks, 0);
         lock (_engineGate)
         {
             _activeEngine = engine;
             _switchCapture = null;
             _activePcmBuffer = null;
             _isStreaming = false;
+            _streamClockPausedAtTicks = 0;
         }
 
         IMiPlayAacEncoder? aacEncoder = null;
@@ -234,6 +256,11 @@ public sealed class MiPlayRustSessionRunner :
         {
             lock (aacSendGate)
             {
+                AlignIndexToWallClock(
+                    ref aacFrameIndex,
+                    1_024UL,
+                    MiPlayProtocolConstants.SampleRate,
+                    Interlocked.Read(ref _streamClockStartTicks));
                 var ptsUs = aacFrameIndex * 1_024_000UL / (ulong)MiPlayProtocolConstants.SampleRate;
                 aacFrameIndex++;
                 engine.PushAdts(au, ptsUs);
@@ -356,6 +383,11 @@ public sealed class MiPlayRustSessionRunner :
                     {
                         var au = await enc.ReadAccessUnitAsync(sessionCts.Token).ConfigureAwait(false);
                         if (au is null) break;
+                        AlignIndexToWallClock(
+                            ref eldFrameIndex,
+                            eldFrameSamples,
+                            sampleRate,
+                            Interlocked.Read(ref _streamClockStartTicks));
                         var ptsUs = eldFrameIndex * eldFrameSamples * 1_000_000UL / (ulong)Math.Max(1, sampleRate);
                         eldFrameIndex++;
                         engine.PushAacEld(au, sampleRate, ptsUs);
@@ -485,8 +517,20 @@ public sealed class MiPlayRustSessionRunner :
             }
 
             pcmBuffer.TrimToLatest(1);
+            Interlocked.Exchange(ref _streamClockStartTicks, Stopwatch.GetTimestamp());
             reachedStreaming = true;
             lock (_engineGate) _isStreaming = true;
+            if (delayUs > 0)
+            {
+                try
+                {
+                    engine.SetPlaybackDelayUs(delayUs);
+                }
+                catch
+                {
+                    // Best-effort startup re-anchor after capture activation.
+                }
+            }
             receiverReady();
 
             var maxQueuedFrames = (isAacEld || isLpcm) ? 2 : 1;
@@ -509,6 +553,11 @@ public sealed class MiPlayRustSessionRunner :
                         .ConfigureAwait(false);
                     if (isLpcm)
                     {
+                        AlignIndexToWallClock(
+                            ref lpcmSampleIndex,
+                            1UL,
+                            sampleRate,
+                            Interlocked.Read(ref _streamClockStartTicks));
                         var lpcmPtsUs = lpcmSampleIndex * 1_000_000UL / (ulong)Math.Max(1, sampleRate);
                         lpcmSampleIndex += (ulong)(frame.Bytes.Length / 4);
                         engine.PushPcm16(frame.Bytes, sampleRate, lpcmPtsUs);
@@ -618,6 +667,27 @@ public sealed class MiPlayRustSessionRunner :
                 _switchCapture = null;
                 if (pcmBuffer is not null && ReferenceEquals(_activePcmBuffer, pcmBuffer)) _activePcmBuffer = null;
             }
+        }
+    }
+
+    internal static void AlignIndexToWallClock(
+        ref ulong index,
+        ulong unitSamples,
+        int rateHz,
+        long clockStartTicks,
+        long? nowTicksOverride = null)
+    {
+        if (clockStartTicks == 0 || unitSamples == 0) return;
+        var nowTicks = nowTicksOverride ?? Stopwatch.GetTimestamp();
+        var elapsedTicks = nowTicks - clockStartTicks;
+        if (elapsedTicks <= 0) return;
+
+        var safeRate = (ulong)Math.Max(1, rateHz);
+        var elapsedUs = (ulong)(elapsedTicks * 1_000_000.0 / Stopwatch.Frequency);
+        var currentPtsUs = index * unitSamples * 1_000_000UL / safeRate;
+        if (elapsedUs > currentPtsUs + 25_000UL)
+        {
+            index = (elapsedUs * safeRate) / (unitSamples * 1_000_000UL);
         }
     }
 
