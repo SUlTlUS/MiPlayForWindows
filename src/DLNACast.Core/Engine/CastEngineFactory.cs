@@ -24,7 +24,8 @@ public static class CastEngineFactory
         var discovery = new RendererDiscoveryService();
         var controller = new RendererController();
         var windowsLocalOutputs = new WindowsLocalOutputManager(
-            Path.Combine(store.BasePath, "local-output-recovery.json"));
+            Path.Combine(store.BasePath, "local-output-recovery.json"),
+            logger.Info);
         windowsLocalOutputs.RecoverStuckSystemDefaultIfNeeded();
         var localOutputs = new SharedLocalOutputManager(windowsLocalOutputs)
         {

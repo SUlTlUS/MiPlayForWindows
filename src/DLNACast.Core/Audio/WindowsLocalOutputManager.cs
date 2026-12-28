@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.Text;
 using System.Text.Json;
 using DLNACast.Core.Abstractions;
 using DLNACast.Core.Localization;
@@ -28,19 +29,22 @@ public sealed class WindowsLocalOutputManager : ILocalOutputManager, ILocalOutpu
     private static readonly Role[] Roles = [Role.Console, Role.Multimedia, Role.Communications];
     private readonly IWindowsAudioOutputBackend _backend;
     private readonly string? _recoveryFilePath;
+    private readonly Action<string>? _log;
     private string? _preferredSilentOutputEndpointId;
 
-    public WindowsLocalOutputManager(string? recoveryFilePath = null)
-        : this(LiveWindowsAudioOutputBackend.Instance, recoveryFilePath)
+    public WindowsLocalOutputManager(string? recoveryFilePath = null, Action<string>? log = null)
+        : this(LiveWindowsAudioOutputBackend.Instance, recoveryFilePath, log)
     {
     }
 
     internal WindowsLocalOutputManager(
         IWindowsAudioOutputBackend backend,
-        string? recoveryFilePath = null)
+        string? recoveryFilePath = null,
+        Action<string>? log = null)
     {
         _backend = backend ?? throw new ArgumentNullException(nameof(backend));
         _recoveryFilePath = recoveryFilePath;
+        _log = log;
     }
 
     public string? PreferredSilentOutputEndpointId
@@ -122,11 +126,120 @@ public sealed class WindowsLocalOutputManager : ILocalOutputManager, ILocalOutpu
         });
     }
 
+    public static string DescribeAudioEnvironmentSnapshot(string? preferredSilentOutputEndpointId)
+    {
+        var sb = new StringBuilder();
+        if (!OperatingSystem.IsWindows())
+        {
+            sb.AppendLine("Audio environment snapshot is only available on Windows.");
+            return sb.ToString();
+        }
+
+        sb.AppendLine($"PreferredSilentOutputEndpointId: {preferredSilentOutputEndpointId ?? "(auto)"}");
+        var endpointNames = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+
+        try
+        {
+            using var enumerator = new MMDeviceEnumerator();
+            sb.AppendLine("Default Render Endpoints:");
+            foreach (var role in Roles)
+            {
+                try
+                {
+                    using var def = enumerator.GetDefaultAudioEndpoint(DataFlow.Render, role);
+                    var mute = def.AudioEndpointVolume.Mute;
+                    var tag = GetVirtualSpeakerPriority(def.FriendlyName) >= 0 ? " [Virtual]" : string.Empty;
+                    sb.AppendLine($"  {role}: {def.FriendlyName}{tag} (Mute={mute})");
+                }
+                catch (Exception ex)
+                {
+                    sb.AppendLine($"  {role}: <error: {ex.Message}>");
+                }
+            }
+
+            sb.AppendLine("Active Render Endpoints:");
+            foreach (var device in enumerator.EnumerateAudioEndPoints(DataFlow.Render, DeviceState.Active))
+            {
+                using (device)
+                {
+                    var normalizedId = NormalizeEndpointId(device.ID);
+                    endpointNames[normalizedId] = device.FriendlyName;
+                    var mute = false;
+                    var sessionCount = -1;
+                    try { mute = device.AudioEndpointVolume.Mute; } catch { }
+                    try { sessionCount = device.AudioSessionManager.Sessions.Count; } catch { }
+                    var tag = GetVirtualSpeakerPriority(device.FriendlyName) >= 0 ? " [Virtual]" : string.Empty;
+                    sb.AppendLine($"  - {device.FriendlyName}{tag} (Mute={mute}, Sessions={sessionCount})");
+                }
+            }
+        }
+        catch (Exception ex)
+        {
+            sb.AppendLine($"Render endpoint enumeration failed: {ex.Message}");
+        }
+
+        try
+        {
+            const string defaultEndpointKeyPath = @"Software\Microsoft\Multimedia\Audio\DefaultEndpoint";
+            using var rootKey = Registry.CurrentUser.OpenSubKey(defaultEndpointKeyPath, writable: false);
+            var roleValueNames = new[] { ("Console", "000_000"), ("Multimedia", "001_000"), ("Communications", "002_000") };
+            var pinnedLines = new List<string>();
+            if (rootKey is not null)
+            {
+                foreach (var subKeyName in rootKey.GetSubKeyNames())
+                {
+                    try
+                    {
+                        using var subKey = rootKey.OpenSubKey(subKeyName, writable: false);
+                        if (subKey is null) continue;
+                        var imagePath = subKey.GetValue(null) as string;
+                        var exeName = string.IsNullOrWhiteSpace(imagePath)
+                            ? subKeyName
+                            : Path.GetFileName(imagePath);
+                        var parts = new List<string>();
+                        foreach (var (roleName, valueName) in roleValueNames)
+                        {
+                            if (subKey.GetValue(valueName) is string rawEndpoint && !string.IsNullOrWhiteSpace(rawEndpoint))
+                            {
+                                var norm = NormalizeEndpointId(rawEndpoint);
+                                var friendly = endpointNames.TryGetValue(norm, out var name) ? name : "(disconnected)";
+                                parts.Add($"{roleName}={friendly}");
+                            }
+                        }
+                        if (parts.Count > 0)
+                        {
+                            pinnedLines.Add($"  - {exeName}: {string.Join(", ", parts)}");
+                        }
+                    }
+                    catch
+                    {
+                    }
+                }
+            }
+
+            sb.AppendLine("Pinned Per-App Render Endpoints:");
+            if (pinnedLines.Count == 0)
+            {
+                sb.AppendLine("  (none)");
+            }
+            else
+            {
+                foreach (var line in pinnedLines) sb.AppendLine(line);
+            }
+        }
+        catch (Exception ex)
+        {
+            sb.AppendLine($"Per-app binding inspection failed: {ex.Message}");
+        }
+
+        return sb.ToString();
+    }
+
     public void RecoverStuckSystemDefaultIfNeeded()
     {
         try
         {
-            _backend.ClearStuckPerAppVirtualSpeakerBindings();
+            _backend.ClearStuckPerAppVirtualSpeakerBindings(_log);
         }
         catch
         {
@@ -167,6 +280,7 @@ public sealed class WindowsLocalOutputManager : ILocalOutputManager, ILocalOutpu
                     if (restored.Count > 0)
                     {
                         RestoreSystemDefaults(restored);
+                        _log?.Invoke($"Startup recovery restored stuck system default endpoints ({string.Join(", ", restored.Keys)}).");
                     }
                 }
             }
@@ -430,7 +544,7 @@ public sealed class WindowsLocalOutputManager : ILocalOutputManager, ILocalOutpu
         VirtualSpeakerEndpoint? TryFindEndpointById(string endpointId);
         VirtualSpeakerEndpoint? TryFindFallbackPhysicalSpeaker();
         bool IsVirtualSpeakerEndpoint(string endpointId);
-        void ClearStuckPerAppVirtualSpeakerBindings();
+        void ClearStuckPerAppVirtualSpeakerBindings(Action<string>? log = null);
         IReadOnlyList<int> GetProcessTreeIds(int rootProcessId);
         IReadOnlyDictionary<Role, string> GetDefaultSystemEndpoints(IReadOnlyList<Role> roles);
         void SetDefaultSystemEndpoint(string endpointId, Role role);
@@ -507,7 +621,7 @@ public sealed class WindowsLocalOutputManager : ILocalOutputManager, ILocalOutpu
             return endpoint is not null && GetVirtualSpeakerPriority(endpoint.FriendlyName) >= 0;
         }
 
-        public void ClearStuckPerAppVirtualSpeakerBindings()
+        public void ClearStuckPerAppVirtualSpeakerBindings(Action<string>? log = null)
         {
             if (!OperatingSystem.IsWindows()) return;
 
@@ -557,6 +671,7 @@ public sealed class WindowsLocalOutputManager : ILocalOutputManager, ILocalOutpu
                     var processName = Path.GetFileNameWithoutExtension(imagePath);
                     if (string.IsNullOrWhiteSpace(processName)) continue;
 
+                    log?.Invoke($"Startup recovery cleared stuck virtual-speaker binding for app '{Path.GetFileName(imagePath)}'.");
                     foreach (var proc in Process.GetProcessesByName(processName))
                     {
                         using (proc)

@@ -76,4 +76,8 @@ public sealed class UiText
         "当前为便携/开发版，仅通过安装程序安装的版本支持应用内自动更新。",
         "In-app updates are only available for installed builds.");
     public string Dismiss => SystemLanguage.Select("关闭", "Dismiss");
+    public string ExportLogs => SystemLanguage.Select("导出日志", "Export logs");
+    public string ExportLogsTooltip => SystemLanguage.Select(
+        "将运行日志、启动日志与当前配置打包导出为 ZIP，便于排查问题",
+        "Export runtime logs, startup log, and settings as a ZIP archive for troubleshooting");
 }

@@ -1,6 +1,7 @@
 using DLNACast.App.ViewModels;
 using DLNACast.Core.Audio;
 using System.ComponentModel;
+using System.Diagnostics;
 using System.IO;
 using System.Runtime.InteropServices;
 using Microsoft.UI;
@@ -10,6 +11,7 @@ using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Media;
 using Windows.Graphics;
+using Windows.Storage.Pickers;
 using Windows.UI.ViewManagement;
 using WinRT.Interop;
 
@@ -72,6 +74,41 @@ public sealed partial class MainWindow : Microsoft.UI.Xaml.Window
         _appWindow.Closing += OnClosing;
         Activated += OnActivated;
         StartupTrace.Write("MainWindow: constructor complete");
+    }
+
+    private async void OnExportLogsClicked(object sender, RoutedEventArgs e)
+    {
+        try
+        {
+            var picker = new FileSavePicker
+            {
+                SuggestedStartLocation = PickerLocationId.Desktop,
+                SuggestedFileName = $"MiPlayCast-logs-{DateTime.Now:yyyyMMdd-HHmmss}",
+            };
+            picker.FileTypeChoices.Add("ZIP", [".zip"]);
+            InitializeWithWindow.Initialize(picker, WindowNative.GetWindowHandle(this));
+
+            var file = await picker.PickSaveFileAsync();
+            if (file is null) return;
+
+            var exported = await _viewModel.ExportLogsAsync(file.Path);
+            if (!exported) return;
+
+            try
+            {
+                Process.Start(new ProcessStartInfo("explorer.exe", $"/select,\"{file.Path}\"")
+                {
+                    UseShellExecute = true,
+                });
+            }
+            catch
+            {
+            }
+        }
+        catch (Exception ex)
+        {
+            _viewModel.ReportInitializationFailure(ex);
+        }
     }
 
     private void OnViewModelPropertyChanged(object? sender, PropertyChangedEventArgs args)

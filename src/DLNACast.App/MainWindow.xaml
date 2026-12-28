@@ -68,6 +68,12 @@
                             </Border>
                             <Button MinHeight="32"
                                     Padding="12,4"
+                                    Click="OnExportLogsClicked"
+                                    Content="{Binding Text.ExportLogs}"
+                                    ToolTipService.ToolTip="{Binding Text.ExportLogsTooltip}"
+                                    AutomationProperties.Name="{Binding Text.ExportLogs}" />
+                            <Button MinHeight="32"
+                                    Padding="12,4"
                                     Command="{Binding CheckForUpdatesCommand}"
                                     Content="{Binding CheckForUpdatesButtonText}"
                                     AutomationProperties.Name="{Binding Text.CheckForUpdates}" />

@@ -339,7 +339,7 @@ public sealed class WindowsLocalOutputManagerTests
         public bool IsVirtualSpeakerEndpoint(string endpointId) =>
             VirtualEndpointIds.Contains(WindowsLocalOutputManager.NormalizeEndpointId(endpointId));
 
-        public void ClearStuckPerAppVirtualSpeakerBindings() { }
+        public void ClearStuckPerAppVirtualSpeakerBindings(Action<string>? log = null) { }
 
         public IReadOnlyList<int> GetProcessTreeIds(int rootProcessId) =>
             ProcessTrees.TryGetValue(rootProcessId, out var tree) ? tree : [rootProcessId];

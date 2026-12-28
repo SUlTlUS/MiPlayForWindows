@@ -241,6 +241,7 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
                 _settingsSaveGate.Release();
             }
             await _engine.SetMiPlayTimeOffsetAsync(TimeSpan.FromMilliseconds(milliseconds), cancellationToken);
+            _engine.Logger.Info($"TIME_OFFSET updated: {milliseconds} ms (casting={IsCasting})");
         }
         catch (OperationCanceledException)
         {
@@ -771,6 +772,92 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
         UpdateBannerMessage = string.Empty;
     }
 
+    public async Task<bool> ExportLogsAsync(string destinationZipPath)
+    {
+        try
+        {
+            var snapshot = BuildDiagnosticSnapshot();
+            await Task.Run(
+                () => _engine.Logger.ExportDiagnosticArchive(destinationZipPath, _updateService.CurrentVersionText, snapshot),
+                _lifetime.Token);
+            var fileName = Path.GetFileName(destinationZipPath);
+            StatusText = SystemLanguage.Select($"已导出日志：{fileName}", $"Logs exported: {fileName}");
+            _engine.Logger.Info(SystemLanguage.Select(
+                $"已导出诊断日志：{destinationZipPath}",
+                $"Exported diagnostic logs: {destinationZipPath}"));
+            return true;
+        }
+        catch (OperationCanceledException) when (_lifetime.IsCancellationRequested)
+        {
+            return false;
+        }
+        catch (Exception ex)
+        {
+            ErrorText = ex.Message;
+            _engine.Logger.Error(SystemLanguage.Select("导出日志失败", "Failed to export logs"), ex);
+            return false;
+        }
+    }
+
+    private string BuildDiagnosticSnapshot()
+    {
+        var sb = new System.Text.StringBuilder();
+        sb.AppendLine("=== State ===");
+        sb.AppendLine($"CapturedAt: {DateTimeOffset.Now:O}");
+        sb.AppendLine($"AppVersion: {AppVersionText}");
+        sb.AppendLine($"IsCasting: {IsCasting}");
+        sb.AppendLine($"CaptureMode: {(IsProcessMode ? "Process" : "SystemMix")}");
+        sb.AppendLine($"StereoSplit: {IsStereoSplitMode}");
+        sb.AppendLine($"SpeakerOnly: {IsSpeakerOnlyPlayback}");
+        sb.AppendLine($"TimeOffsetMs: {_miPlayTimeOffsetMilliseconds}");
+        sb.AppendLine($"SelectedSource: {SelectedSource?.DisplayName ?? "(none)"}");
+        sb.AppendLine($"StatusText: {StatusText}");
+        if (!string.IsNullOrWhiteSpace(ErrorText))
+        {
+            sb.AppendLine($"ErrorText: {ErrorText}");
+        }
+
+        sb.AppendLine();
+        sb.AppendLine("=== Network & Firewall ===");
+        sb.AppendLine($"IsPrivateNetwork: {IsPrivateNetwork}");
+        sb.AppendLine($"NetworkSummary: {NetworkSummary}");
+        try
+        {
+            var fw = WindowsFirewallHelper.InspectCurrentProcessInboundRules();
+            sb.AppendLine($"FirewallLanAllowed: {fw.IsLanInboundAllowed} (TCP={fw.EffectiveTcpProfiles}, UDP={fw.EffectiveUdpProfiles})");
+        }
+        catch (Exception ex)
+        {
+            sb.AppendLine($"FirewallInspectionError: {ex.Message}");
+        }
+
+        sb.AppendLine();
+        sb.AppendLine("=== Discovered Speakers ===");
+        foreach (var r in Renderers)
+        {
+            var miPlay = _miPlaySupportCache.TryGetValue(r.Device.Address, out var supported)
+                ? supported.ToString()
+                : "unknown";
+            var role = r.IsLeftChannel ? "Left" : r.IsRightChannel ? "Right" : r.IsSelected ? "Selected" : "Idle";
+            sb.AppendLine($"- {r.FriendlyName} ({r.Device.ModelName}) @ {r.Device.Address} | MiPlay={miPlay} | Role={role} | Vol={r.Volume}%");
+        }
+        if (Renderers.Count == 0) sb.AppendLine("(none)");
+
+        sb.AppendLine();
+        sb.AppendLine("=== Active Cast Speakers ===");
+        foreach (var s in ActiveCastSpeakers)
+        {
+            var err = string.IsNullOrWhiteSpace(s.ErrorMessage) ? string.Empty : $" | Err={s.ErrorMessage}";
+            sb.AppendLine($"- {s.FriendlyName} [{s.StateText}] {s.ProtocolSummaryText} | {s.MetricsText}{err}");
+        }
+        if (ActiveCastSpeakers.Count == 0) sb.AppendLine("(none)");
+
+        sb.AppendLine();
+        sb.AppendLine("=== Audio Environment ===");
+        sb.Append(WindowsLocalOutputManager.DescribeAudioEnvironmentSnapshot(_settings.SilentOutputEndpointId));
+        return sb.ToString();
+    }
+
     public void ReportInitializationFailure(Exception exception)
     {
         StatusText = SystemLanguage.Select("初始化失败", "Initialization failed");
@@ -804,7 +891,11 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
     {
         if (!SetField(ref _isSpeakerOnlyPlayback, value, nameof(IsSpeakerOnlyPlayback))) return;
         _settings = _settings with { SpeakerOnlyPlayback = value };
-        if (_isInitialized) _ = SaveSettingsAsync(_settings, "speaker-only");
+        if (_isInitialized)
+        {
+            _engine.Logger.Info($"Speaker-only playback set to: {value} (casting={IsCasting})");
+            _ = SaveSettingsAsync(_settings, "speaker-only");
+        }
         UpdateProcessSpeakerOnlyDriverNotice();
     }
 
@@ -1000,6 +1091,7 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
                 _lifetime.Token);
             commitSelection();
             _settings = _settings with { CaptureMode = processMode ? "Process" : "SystemMix", LastSourceId = source.Id };
+            _engine.Logger.Info($"Audio source switched while casting: mode={(processMode ? "Process" : "SystemMix")}, source={source.DisplayName}");
             StatusText = SystemLanguage.Select(
                 $"音频来源已切换为 {source.DisplayName}，投送保持连接",
                 $"Audio source changed to {source.DisplayName}; casting remains connected");
@@ -1308,6 +1400,7 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
             StatusText = SystemLanguage.Select(
                 $"立体声播放：左 {leftRenderers.Length} 台 · 右 {rightRenderers.Length} 台",
                 $"Stereo playback: left {leftRenderers.Length} · right {rightRenderers.Length}");
+            _engine.Logger.Info($"Stereo group started: left={leftRenderers.Length}, right={rightRenderers.Length}, source={SelectedSource.DisplayName}, timeOffsetMs={_miPlayTimeOffsetMilliseconds}");
         }
         catch (OperationCanceledException) when (_lifetime.IsCancellationRequested)
         {
@@ -1464,6 +1557,7 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
         try
         {
             var resumed = await _engine.ToggleMiPlayPlaybackAsync(_lifetime.Token);
+            _engine.Logger.Info($"MiPlay playback toggled: {(resumed ? "resumed" : "paused")}");
             await RunOnUiAsync(() =>
             {
                 SpeakerPlaybackStatusText = GetSpeakerPlaybackStatusText();
