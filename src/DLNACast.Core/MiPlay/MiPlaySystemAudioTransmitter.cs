@@ -243,6 +243,21 @@ public sealed class MiPlaySystemAudioTransmitter : IAsyncDisposable
         await volumeController.SetReceiverVolumeAsync(volume, cancellationToken).ConfigureAwait(false);
     }
 
+    public Task QueuePendingVolumeAsync(int volume, CancellationToken cancellationToken = default)
+    {
+        if (volume is < 0 or > 100)
+        {
+            throw new ArgumentOutOfRangeException(nameof(volume));
+        }
+
+        if (runner is IMiPlayPendingVolumeController pendingController)
+        {
+            return pendingController.QueuePendingVolumeAsync(volume, cancellationToken);
+        }
+
+        return Task.CompletedTask;
+    }
+
     public async Task SetPlaybackDelayAsync(
         TimeSpan delay,
         CancellationToken cancellationToken = default)

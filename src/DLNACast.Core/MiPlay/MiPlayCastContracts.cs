@@ -149,6 +149,11 @@ public interface IMiPlayReceiverVolumeController
     Task SetReceiverVolumeAsync(int volume, CancellationToken cancellationToken = default);
 }
 
+public interface IMiPlayPendingVolumeController
+{
+    Task QueuePendingVolumeAsync(int volume, CancellationToken cancellationToken = default);
+}
+
 /// <summary>
 /// Active receiver control plane. Open is owned by session startup; these
 /// operations serialize Pause, Resume/time-offset recovery, and Close onto the

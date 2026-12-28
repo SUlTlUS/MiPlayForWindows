@@ -20,6 +20,7 @@ public sealed class MiPlayRustSessionRunner :
     IMiPlaySystemAudioSessionRunner,
     IMiPlayPlaybackController,
     IMiPlayReceiverVolumeController,
+    IMiPlayPendingVolumeController,
     IMiPlayAudioCaptureController,
     IMiPlayLatencyProbeController,
     IMiPlayTimeOffsetController
@@ -38,6 +39,7 @@ public sealed class MiPlayRustSessionRunner :
     private Func<CaptureSelection, CancellationToken, Task>? _switchCapture;
     private PcmFrameBuffer? _activePcmBuffer;
     private bool _isStreaming;
+    private int? _pendingVolume;
     private volatile bool _userPaused;
 
     public MiPlayRustSessionRunner(
@@ -117,11 +119,45 @@ public sealed class MiPlayRustSessionRunner :
     public Task SetReceiverVolumeAsync(int volume, CancellationToken cancellationToken = default)
     {
         cancellationToken.ThrowIfCancellationRequested();
+        var clamped = Math.Clamp(volume, 0, 100);
         lock (_engineGate)
         {
-            (_activeEngine ?? throw new InvalidOperationException("No active Rust MiPlay session.")).SetVolume(volume);
+            if (_activeEngine is null)
+            {
+                throw new InvalidOperationException("No active Rust MiPlay session.");
+            }
+            if (!_isStreaming)
+            {
+                _pendingVolume = clamped;
+                return Task.CompletedTask;
+            }
+            _activeEngine.SetVolume(clamped);
         }
-        ReceiverVolumeChanged?.Invoke(this, new MiPlayReceiverVolumeChangedEventArgs(volume));
+        ReceiverVolumeChanged?.Invoke(this, new MiPlayReceiverVolumeChangedEventArgs(clamped));
+        return Task.CompletedTask;
+    }
+
+    public Task QueuePendingVolumeAsync(int volume, CancellationToken cancellationToken = default)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        var clamped = Math.Clamp(volume, 0, 100);
+        var appliedLive = false;
+        lock (_engineGate)
+        {
+            if (_activeEngine is not null && _isStreaming)
+            {
+                _activeEngine.SetVolume(clamped);
+                appliedLive = true;
+            }
+            else
+            {
+                _pendingVolume = clamped;
+            }
+        }
+        if (appliedLive)
+        {
+            ReceiverVolumeChanged?.Invoke(this, new MiPlayReceiverVolumeChangedEventArgs(clamped));
+        }
         return Task.CompletedTask;
     }
 
@@ -189,6 +225,13 @@ public sealed class MiPlayRustSessionRunner :
         ArgumentNullException.ThrowIfNull(request);
         ArgumentNullException.ThrowIfNull(receiverReady);
         ArgumentNullException.ThrowIfNull(report);
+
+        // Clear any stale pending volume synchronously before returning the task so volume
+        // changes queued during Connecting/Bootstrapping are never overwritten on Task.Run start.
+        lock (_engineGate)
+        {
+            _pendingVolume = null;
+        }
 
         // Always execute Media Foundation COM encoding and blocking socket setup on an MTA
         // ThreadPool thread rather than the caller's WinUI STA thread.
@@ -275,6 +318,10 @@ public sealed class MiPlayRustSessionRunner :
             report(new MiPlayCastDiagnostics(
                 MiPlayCastState.AwaitingReceiver,
                 SystemLanguage.Select("等待音箱反向连接 RTSP…", "Waiting for receiver reverse RTSP connection…")));
+
+            await using var endpointLease = await MiPlayControlEndpointArbiter
+                .AcquireSessionAsync(request.Renderer.Address, _controlPort, sessionCts.Token)
+                .ConfigureAwait(false);
 
             engine.ConnectControl(request.Renderer.Address, _controlPort);
 
@@ -486,7 +533,21 @@ public sealed class MiPlayRustSessionRunner :
 
             pcmBuffer.TrimToLatest(1);
             reachedStreaming = true;
-            lock (_engineGate) _isStreaming = true;
+            int? flushVolume;
+            lock (_engineGate)
+            {
+                _isStreaming = true;
+                flushVolume = _pendingVolume;
+                _pendingVolume = null;
+                if (flushVolume is int vol)
+                {
+                    engine.SetVolume(vol);
+                }
+            }
+            if (flushVolume is int appliedVol)
+            {
+                ReceiverVolumeChanged?.Invoke(this, new MiPlayReceiverVolumeChangedEventArgs(appliedVol));
+            }
             receiverReady();
 
             var maxQueuedFrames = (isAacEld || isLpcm) ? 2 : 1;
@@ -616,6 +677,7 @@ public sealed class MiPlayRustSessionRunner :
             {
                 if (ReferenceEquals(_activeEngine, engine)) _activeEngine = null;
                 _switchCapture = null;
+                _pendingVolume = null;
                 if (pcmBuffer is not null && ReferenceEquals(_activePcmBuffer, pcmBuffer)) _activePcmBuffer = null;
             }
         }
