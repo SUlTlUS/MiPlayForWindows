@@ -329,6 +329,7 @@ public sealed class WindowsLocalOutputManager : ILocalOutputManager, ILocalOutpu
             {
                 _backend.SetDefaultSystemEndpoint(virtualSpeaker.Id, role);
             }
+            EnsureVirtualBusUnityGain(virtualSpeaker.Id);
         }
         catch
         {
@@ -439,10 +440,33 @@ public sealed class WindowsLocalOutputManager : ILocalOutputManager, ILocalOutpu
             }
         }
 
+        EnsureVirtualBusUnityGain(virtualSpeaker.Id);
+
         // Process loopback is endpoint-independent and remains the most reliable
         // capture path. Routing the process tree to the silent virtual speaker removes
         // local playback without changing what the process capture receives.
         return new ProcessRouteLease(this, process, routed);
+    }
+
+    private void EnsureVirtualBusUnityGain(string virtualEndpointId)
+    {
+        if (!ReferenceEquals(_backend, LiveWindowsAudioOutputBackend.Instance)) return;
+        try
+        {
+            using var enumerator = new MMDeviceEnumerator();
+            using var device = enumerator.GetDevice(virtualEndpointId);
+            if (device.AudioEndpointVolume.Mute)
+            {
+                device.AudioEndpointVolume.Mute = false;
+            }
+            if (device.AudioEndpointVolume.MasterVolumeLevelScalar < 0.99f)
+            {
+                device.AudioEndpointVolume.MasterVolumeLevelScalar = 1.0f;
+            }
+        }
+        catch
+        {
+        }
     }
 
     private void RestoreSystemDefaults(IReadOnlyDictionary<Role, string> endpoints)

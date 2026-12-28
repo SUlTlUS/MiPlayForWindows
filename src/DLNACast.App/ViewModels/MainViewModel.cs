@@ -51,6 +51,7 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
     private bool _isProcessMode;
     private bool _isStereoSplitMode;
     private bool _isSpeakerOnlyPlayback = true;
+    private bool _launchAtStartup;
     private int _miPlayTimeOffsetMilliseconds;
     private int _lastNonZeroMiPlayTimeOffsetMilliseconds = 200;
     private CancellationTokenSource? _timeOffsetApplyCts;
@@ -594,12 +595,33 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
         }
     }
 
+    public bool LaunchAtStartup
+    {
+        get => _launchAtStartup;
+        set
+        {
+            if (value == _launchAtStartup) return;
+            if (!DLNACast.Core.Platform.WindowsStartupManager.SetEnabled(value, startMinimized: true))
+            {
+                OnPropertyChanged();
+                return;
+            }
+            _launchAtStartup = value;
+            OnPropertyChanged();
+            _settings = _settings with { LaunchAtStartup = value };
+            _engine.Logger.Info($"Action: LaunchAtStartup -> {value}");
+            if (_isInitialized) _ = SaveSettingsAsync(_settings, "launch-at-startup");
+        }
+    }
+
     public async Task InitializeAsync()
     {
         _settings = await _engine.SettingsStore.LoadAsync(_lifetime.Token);
         _engine.PreferredSilentOutputEndpointId = _settings.SilentOutputEndpointId;
         _isSpeakerOnlyPlayback = _settings.SpeakerOnlyPlayback;
         OnPropertyChanged(nameof(IsSpeakerOnlyPlayback));
+        _launchAtStartup = DLNACast.Core.Platform.WindowsStartupManager.IsEnabled();
+        OnPropertyChanged(nameof(LaunchAtStartup));
         var loadedOffset = Math.Clamp(_settings.MiPlayTimeOffsetMilliseconds, 0, 1_000);
         if (loadedOffset > 0)
         {

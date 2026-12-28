@@ -247,7 +247,13 @@ public sealed partial class MainWindow : Microsoft.UI.Xaml.Window
 
     private async void OnActivated(object sender, WindowActivatedEventArgs args)
     {
-        if (_initialized || args.WindowActivationState == WindowActivationState.Deactivated) return;
+        if (args.WindowActivationState == WindowActivationState.Deactivated) return;
+        await EnsureInitializedAsync();
+    }
+
+    public async Task EnsureInitializedAsync()
+    {
+        if (_initialized) return;
         _initialized = true;
         StartupTrace.Write("MainWindow: initialization begin");
         try
