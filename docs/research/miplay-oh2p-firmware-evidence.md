@@ -110,6 +110,12 @@ Compared with LX06 `1.88.51` (`ServerApp`), OH2P `1.62.41` refactored TCP 8899 h
 - Any assertion failure aborts `mpap`, manifesting on the sender side as an immediate TCP RST (`10054`).
 - Relevant codec capability strings: `wfd_audio_codecs_v2: %d %d`, `wfd_audio_codecs_v2 support type %d`, `LPCM 00000002 00`, `LPCM error!!!!!`, `AAC error!!!!!`.
 
+`ElementaryStreamQueue::dequeueAccessUnitPCMAudio` (`0x15b54c`):
+
+- Parses the `0xFF 0x03` 14-byte V2 LPCM config header (`channels`, `bitsPerSample`, `sampleRate`, `samplesPerFrame`).
+- At `0x15b8a4..0x15b8c0`, computes `frameBytes = ((channels * bitsPerSample) >> 3) * samplesPerFrame` and stores it via `mMirrorOption->setInt32(0x100030, frameBytes)`.
+- Combined with `PlayerRenderer.cpp:1605 CHECK_EQ(copy % mCurrentPcmInfo.mBytesPerFrame, 0U)`, every subsequent V2 LPCM access unit must have a PCM payload byte length matching AU 0's declared `samplesPerFrame` (otherwise `mpap` aborts on the first mismatched AU and resets the TCP connection).
+
 ## Cross-reference with LX06 `1.88.51`
 
 - Same multi-client TCP 8899 pool architecture (`ServerApp` in LX06 vs `ControlManager` in OH2P).

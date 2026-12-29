@@ -538,7 +538,7 @@ public sealed class PcmFrameBuffer : IAsyncDisposable
                 Task available;
                 lock (_queueGate)
                 {
-                    if (TryDequeueOrProbeLocked(out var ready))
+                    if (TryDequeueOrProbeLocked(out var ready, allowProbeWithoutCapturedFrame: false))
                     {
                         return ready;
                     }
@@ -562,7 +562,7 @@ public sealed class PcmFrameBuffer : IAsyncDisposable
                 {
                     lock (_queueGate)
                     {
-                        if (TryDequeueOrProbeLocked(out var readyAfterTimeout))
+                        if (TryDequeueOrProbeLocked(out var readyAfterTimeout, allowProbeWithoutCapturedFrame: true))
                         {
                             return readyAfterTimeout;
                         }
@@ -579,11 +579,22 @@ public sealed class PcmFrameBuffer : IAsyncDisposable
         }
     }
 
-    private bool TryDequeueOrProbeLocked(out PcmFrameRead frame)
+    private bool TryDequeueOrProbeLocked(
+        out PcmFrameRead frame,
+        bool allowProbeWithoutCapturedFrame = true)
     {
         var capturedFrame = _queue.Count > 0
             ? _queue.Dequeue()
             : (PcmFrameRead?)null;
+        if (capturedFrame is not null)
+        {
+            _writableSlots?.Release();
+        }
+        if (!allowProbeWithoutCapturedFrame && capturedFrame is null)
+        {
+            frame = default;
+            return false;
+        }
         if (_latencyProbe is { } probe)
         {
             var frameIndex = probe.FrameIndex++;
@@ -601,7 +612,6 @@ public sealed class PcmFrameBuffer : IAsyncDisposable
         }
         if (capturedFrame is PcmFrameRead captured)
         {
-            _writableSlots?.Release();
             frame = captured;
             return true;
         }

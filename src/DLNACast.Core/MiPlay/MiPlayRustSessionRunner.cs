@@ -305,7 +305,7 @@ public sealed class MiPlayRustSessionRunner :
                     1_024UL,
                     MiPlayProtocolConstants.SampleRate,
                     Interlocked.Read(ref _streamClockStartTicks));
-                var ptsUs = aacFrameIndex * 1_024_000UL / (ulong)MiPlayProtocolConstants.SampleRate;
+                var ptsUs = ComputeAacPtsUs(aacFrameIndex, MiPlayProtocolConstants.SampleRate);
                 aacFrameIndex++;
                 var pushStartTicks = Stopwatch.GetTimestamp();
                 engine.PushAdts(au, ptsUs);
@@ -403,7 +403,7 @@ public sealed class MiPlayRustSessionRunner :
                 // Immediately flush initial silent LPCM frames so the receiver's ATSParser
                 // receives AU 0 (0xFF 0x03 config+data) and AU 1 (PUSI=1 flushes AU 0)
                 // before live capture starts.
-                var silenceFrame = new byte[PcmFrameFormat.MiPlayAac.BytesPerFrame];
+                var silenceFrame = new byte[pcmFormat.BytesPerFrame];
                 for (var i = 0; i < AacPreWarmFrameCount; i++)
                 {
                     var lpcmPtsUs = lpcmSampleIndex * 1_000_000UL / (ulong)Math.Max(1, sampleRate);
@@ -745,6 +745,9 @@ public sealed class MiPlayRustSessionRunner :
             }
         }
     }
+
+    internal static ulong ComputeAacPtsUs(ulong aacFrameIndex, int sampleRate) =>
+        aacFrameIndex * 1_024UL * 1_000_000UL / (ulong)Math.Max(1, sampleRate);
 
     internal static void AlignIndexToWallClock(
         ref ulong index,

@@ -9,7 +9,7 @@
   <Identity
     Name="DLNACast.Windows"
     Publisher="CN=DLNACast Development"
-    Version="0.3.3.0"
+    Version="0.3.4.0"
     ProcessorArchitecture="x64" />
 
   <Properties>
