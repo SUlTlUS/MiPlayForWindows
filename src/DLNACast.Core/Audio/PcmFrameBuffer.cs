@@ -29,6 +29,8 @@ public sealed class PcmFrameBuffer : IAsyncDisposable
     private long _overruns;
     private long _underruns;
     private long _nextReadTimestamp;
+    private long _nextStallTimestamp;
+    private long _stallGeneration;
     private bool _completed;
 
     public PcmFrameBuffer(int maximumMilliseconds = MaximumBufferMilliseconds)
@@ -140,6 +142,11 @@ public sealed class PcmFrameBuffer : IAsyncDisposable
         framesToKeep = Math.Clamp(framesToKeep, 0, _capacityFrames);
         lock (_queueGate)
         {
+            if (framesToKeep == 0)
+            {
+                _nextStallTimestamp = 0;
+                _stallGeneration++;
+            }
             var removed = 0;
             while (_queue.Count > framesToKeep)
             {
@@ -361,6 +368,11 @@ public sealed class PcmFrameBuffer : IAsyncDisposable
         }
 
         Interlocked.Exchange(ref _nextReadTimestamp, 0);
+        lock (_queueGate)
+        {
+            _nextStallTimestamp = 0;
+            _stallGeneration++;
+        }
     }
 
     /// <summary>
@@ -520,30 +532,38 @@ public sealed class PcmFrameBuffer : IAsyncDisposable
 
     /// <summary>
     /// Single-clock event-driven read: follows the capture producer directly with
-    /// zero independent pacing timer. Returns immediately when a frame is queued,
-    /// waits asynchronously for the next captured frame when empty, and only emits
-    /// silence (counting an underrun) when the producer stalls past
-    /// <paramref name="stallTimeoutMilliseconds"/>.
+    /// zero independent pacing timer while frames are arriving. When the producer
+    /// stalls past <paramref name="stallTimeoutMilliseconds"/> (for example during
+    /// system silence between tracks), emits silence frames paced at the exact
+    /// frame duration via <see cref="HighResolutionDelay"/> so receiver playout
+    /// buffers do not drain, and immediately resumes event-driven reads as soon as
+    /// live audio arrives.
     /// </summary>
     public async ValueTask<PcmFrameRead> ReadNextFrameOrSilenceOnStallAsync(
         int stallTimeoutMilliseconds,
         CancellationToken cancellationToken)
     {
-        var timeout = TimeSpan.FromMilliseconds(Math.Max(1, stallTimeoutMilliseconds));
+        var initialTimeout = TimeSpan.FromMilliseconds(Math.Max(1, stallTimeoutMilliseconds));
         await _readClockGate.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
             while (true)
             {
                 Task available;
+                long nextStall;
+                long stallGen;
                 lock (_queueGate)
                 {
                     if (TryDequeueOrProbeLocked(out var ready, allowProbeWithoutCapturedFrame: false))
                     {
+                        _nextStallTimestamp = 0;
+                        _stallGeneration++;
                         return ready;
                     }
                     if (_completed)
                     {
+                        _nextStallTimestamp = 0;
+                        _stallGeneration++;
                         cancellationToken.ThrowIfCancellationRequested();
                         return CreateLiveFrame(_silenceFrame, isBufferUnderrunSilence: true);
                     }
@@ -552,19 +572,94 @@ public sealed class PcmFrameBuffer : IAsyncDisposable
                         _frameAvailable = new(TaskCreationOptions.RunContinuationsAsynchronously);
                     }
                     available = _frameAvailable.Task;
+                    nextStall = _nextStallTimestamp;
+                    stallGen = _stallGeneration;
                 }
 
-                try
+                TimeSpan waitDuration;
+                if (nextStall == 0)
                 {
-                    await available.WaitAsync(timeout, cancellationToken).ConfigureAwait(false);
+                    waitDuration = initialTimeout;
                 }
-                catch (TimeoutException)
+                else
                 {
+                    var remainingTicks = nextStall - Stopwatch.GetTimestamp();
+                    waitDuration = remainingTicks > 0
+                        ? TimeSpan.FromSeconds(remainingTicks / (double)Stopwatch.Frequency)
+                        : TimeSpan.Zero;
+                }
+
+                var timedOut = false;
+                if (waitDuration <= TimeSpan.Zero)
+                {
+                    timedOut = !available.IsCompleted;
+                }
+                else
+                {
+                    using var waitCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+                    var delayTask = HighResolutionDelay.DelayAsync(waitDuration, waitCts.Token).AsTask();
+                    var winner = await Task.WhenAny(available, delayTask).ConfigureAwait(false);
+                    if (ReferenceEquals(winner, available))
+                    {
+                        waitCts.Cancel();
+                        try
+                        {
+                            await delayTask.ConfigureAwait(false);
+                        }
+                        catch (OperationCanceledException)
+                        {
+                        }
+                        cancellationToken.ThrowIfCancellationRequested();
+                    }
+                    else
+                    {
+                        try
+                        {
+                            await delayTask.ConfigureAwait(false);
+                        }
+                        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+                        {
+                            cancellationToken.ThrowIfCancellationRequested();
+                        }
+                        cancellationToken.ThrowIfCancellationRequested();
+                        timedOut = true;
+                    }
+                }
+
+                if (timedOut)
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+                    var now = Stopwatch.GetTimestamp();
+                    var baseTicks = (nextStall == 0 || now - nextStall > _frameTimestampTicks * 2)
+                        ? now
+                        : nextStall;
+                    var nextDeadline = baseTicks + _frameTimestampTicks;
+
                     lock (_queueGate)
                     {
+                        if (_completed)
+                        {
+                            _nextStallTimestamp = 0;
+                            _stallGeneration++;
+                            return CreateLiveFrame(_silenceFrame, isBufferUnderrunSilence: true);
+                        }
+                        var hadCapturedFrame = _queue.Count > 0;
                         if (TryDequeueOrProbeLocked(out var readyAfterTimeout, allowProbeWithoutCapturedFrame: true))
                         {
+                            if (hadCapturedFrame)
+                            {
+                                _nextStallTimestamp = 0;
+                                _stallGeneration++;
+                            }
+                            else if (_stallGeneration == stallGen)
+                            {
+                                _nextStallTimestamp = nextDeadline;
+                            }
                             return readyAfterTimeout;
+                        }
+                        if (_stallGeneration == stallGen)
+                        {
+                            _nextStallTimestamp = nextDeadline;
                         }
                     }
 
@@ -634,6 +729,8 @@ public sealed class PcmFrameBuffer : IAsyncDisposable
         lock (_queueGate)
         {
             _completed = true;
+            _nextStallTimestamp = 0;
+            _stallGeneration++;
             _frameAvailable.TrySetResult();
             var discardedFrames = _queue.Count;
             _queue.Clear();
