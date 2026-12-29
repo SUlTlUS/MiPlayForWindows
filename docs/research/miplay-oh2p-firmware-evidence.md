@@ -116,6 +116,11 @@ Compared with LX06 `1.88.51` (`ServerApp`), OH2P `1.62.41` refactored TCP 8899 h
 - At `0x15b8a4..0x15b8c0`, computes `frameBytes = ((channels * bitsPerSample) >> 3) * samplesPerFrame` and stores it via `mMirrorOption->setInt32(0x100030, frameBytes)`.
 - Combined with `PlayerRenderer.cpp:1605 CHECK_EQ(copy % mCurrentPcmInfo.mBytesPerFrame, 0U)`, every subsequent V2 LPCM access unit must have a PCM payload byte length matching AU 0's declared `samplesPerFrame` (otherwise `mpap` aborts on the first mismatched AU and resets the TCP connection).
 
+`MiPlay_AudioDecodeImpl::open` (`0x000321dc..0x00032454`):
+
+- Compares the MIME string only against `"audio/mp4a-latm"` (`0x00032258` -> `0x00171fbc`) and `"audio/aac-eld"` (`0x00032274` -> `0x00171fd8`).
+- No `"audio/raw"` branch exists; falling through reaches `0x0003241c`, logging `[%s:%d]failed create %s decoder` for `"audio/raw"` and returning failure (closing the RTSP TCP session). OH2P therefore behaves like LX06 (`audio-speaker-mico-cloud`) in advertising raw LPCM bits in M3 without shipping a raw LPCM decoder.
+
 ## Cross-reference with LX06 `1.88.51`
 
 - Same multi-client TCP 8899 pool architecture (`ServerApp` in LX06 vs `ControlManager` in OH2P).
