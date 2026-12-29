@@ -72,6 +72,7 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
     private AppSettings _settings = new();
     private Task? _periodicRefresh;
     private DateTimeOffset _nextDiagnosticsLogAt;
+    private readonly Dictionary<string, DateTimeOffset> _nextMiPlayDiagnosticsLogAtByUdn = new(StringComparer.OrdinalIgnoreCase);
     private bool _suppressSelectionEvents;
     private bool _updatingStereoMasterVolume;
     private double _stereoMasterVolume = 30;
@@ -1656,18 +1657,23 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
             {
                 _engine.Logger.Info($"MiPlay wire evidence: {diagnostics.ProtocolEvidence}");
             }
-            if (diagnostics.State == MiPlayCastState.Streaming && DateTimeOffset.UtcNow >= _nextDiagnosticsLogAt)
+            if (diagnostics.State == MiPlayCastState.Streaming)
             {
-                _engine.Logger.Info(
-                    $"MiPlay streaming diagnostics: renderer={e.Renderer.FriendlyName}, " +
-                    $"buffer={diagnostics.BufferedMilliseconds}ms, overruns={diagnostics.Overruns}, underruns={diagnostics.Underruns}, " +
-                    $"accessUnits={diagnostics.AccessUnits}, rtpFrames={diagnostics.RtpFrames}, " +
-                    $"sendGapMin={diagnostics.MinimumMediaSendGapMilliseconds:F3}ms, sendGapMax={diagnostics.MaximumMediaSendGapMilliseconds:F3}ms, " +
-                    $"encodedAgeMin={diagnostics.MinimumEncodedAccessUnitAgeMilliseconds:F3}ms, encodedAgeMax={diagnostics.MaximumEncodedAccessUnitAgeMilliseconds:F3}ms, " +
-                    $"receiverLatencyMs={diagnostics.ReceiverReportedLatencyMilliseconds?.ToString() ?? "unknown"}, " +
-                    $"bitrate={diagnostics.ReceiverReportedBitrate?.ToString() ?? "unknown"}, " +
-                    $"encrypted={diagnostics.MediaEncrypted?.ToString() ?? "unknown"}");
-                _nextDiagnosticsLogAt = DateTimeOffset.UtcNow.AddSeconds(5);
+                var nowUtc = DateTimeOffset.UtcNow;
+                if (!_nextMiPlayDiagnosticsLogAtByUdn.TryGetValue(e.Renderer.Udn, out var nextLogAt) || nowUtc >= nextLogAt)
+                {
+                    _engine.Logger.Info(
+                        $"MiPlay streaming diagnostics: renderer={e.Renderer.FriendlyName}, " +
+                        $"buffer={diagnostics.BufferedMilliseconds}ms, overruns={diagnostics.Overruns}, underruns={diagnostics.Underruns}, " +
+                        $"accessUnits={diagnostics.AccessUnits}, rtpFrames={diagnostics.RtpFrames}, " +
+                        $"sendGapMin={diagnostics.MinimumMediaSendGapMilliseconds:F3}ms, sendGapMax={diagnostics.MaximumMediaSendGapMilliseconds:F3}ms, " +
+                        $"pushMax={diagnostics.MaximumMediaPushDurationMilliseconds:F3}ms, " +
+                        $"encodedAgeMin={diagnostics.MinimumEncodedAccessUnitAgeMilliseconds:F3}ms, encodedAgeMax={diagnostics.MaximumEncodedAccessUnitAgeMilliseconds:F3}ms, " +
+                        $"receiverLatencyMs={diagnostics.ReceiverReportedLatencyMilliseconds?.ToString() ?? "unknown"}, " +
+                        $"bitrate={diagnostics.ReceiverReportedBitrate?.ToString() ?? "unknown"}, " +
+                        $"encrypted={diagnostics.MediaEncrypted?.ToString() ?? "unknown"}");
+                    _nextMiPlayDiagnosticsLogAtByUdn[e.Renderer.Udn] = nowUtc.AddSeconds(5);
+                }
             }
             if (diagnostics.State == MiPlayCastState.Error)
             {

@@ -291,6 +291,7 @@ public sealed class MiPlayRustSessionRunner :
         var smtcStopped = false;
         Task? smtcStartTask = null;
         var aacSendGate = new Lock();
+        var sendTiming = new MiPlaySendTimingTracker();
         ulong aacFrameIndex = 0;
         var reachedStreaming = false;
         using var sessionCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
@@ -306,7 +307,12 @@ public sealed class MiPlayRustSessionRunner :
                     Interlocked.Read(ref _streamClockStartTicks));
                 var ptsUs = aacFrameIndex * 1_024_000UL / (ulong)MiPlayProtocolConstants.SampleRate;
                 aacFrameIndex++;
+                var pushStartTicks = Stopwatch.GetTimestamp();
                 engine.PushAdts(au, ptsUs);
+                if (Interlocked.Read(ref _streamClockStartTicks) != 0)
+                {
+                    sendTiming.RecordPush(pushStartTicks, Stopwatch.GetTimestamp());
+                }
             }
         }
 
@@ -433,7 +439,12 @@ public sealed class MiPlayRustSessionRunner :
                             Interlocked.Read(ref _streamClockStartTicks));
                         var ptsUs = eldFrameIndex * eldFrameSamples * 1_000_000UL / (ulong)Math.Max(1, sampleRate);
                         eldFrameIndex++;
+                        var pushStartTicks = Stopwatch.GetTimestamp();
                         engine.PushAacEld(au, sampleRate, ptsUs);
+                        if (Interlocked.Read(ref _streamClockStartTicks) != 0)
+                        {
+                            sendTiming.RecordPush(pushStartTicks, Stopwatch.GetTimestamp());
+                        }
                     }
                 }, sessionCts.Token);
             }
@@ -596,6 +607,7 @@ public sealed class MiPlayRustSessionRunner :
             {
                 if (_userPaused || engine.IsPaused)
                 {
+                    sendTiming.ResetGapAnchor();
                     pcmBuffer.TrimToLatest(0);
                     await Task.Delay(25, sessionCts.Token).ConfigureAwait(false);
                 }
@@ -617,7 +629,9 @@ public sealed class MiPlayRustSessionRunner :
                             Interlocked.Read(ref _streamClockStartTicks));
                         var lpcmPtsUs = lpcmSampleIndex * 1_000_000UL / (ulong)Math.Max(1, sampleRate);
                         lpcmSampleIndex += (ulong)(frame.Bytes.Length / 4);
+                        var pushStartTicks = Stopwatch.GetTimestamp();
                         engine.PushPcm16(frame.Bytes, sampleRate, lpcmPtsUs);
+                        sendTiming.RecordPush(pushStartTicks, Stopwatch.GetTimestamp());
                     }
                     else
                     {
@@ -646,6 +660,7 @@ public sealed class MiPlayRustSessionRunner :
                             maxKeepFrames);
                         pcmBuffer.TrimToLatest(keepFrames);
                     }
+                    var (minGapMs, maxGapMs, maxPushMs) = sendTiming.GetWindowSnapshot();
                     report(new MiPlayCastDiagnostics(
                         MiPlayCastState.Streaming,
                         BuildStreamingMessage(codecLabel, protoLabel, st),
@@ -655,13 +670,16 @@ public sealed class MiPlayRustSessionRunner :
                         AccessUnits: (long)st.AccessUnits,
                         RtpFrames: (long)st.RtpFrames,
                         WireBytes: (long)st.WireBytes,
+                        MinimumMediaSendGapMilliseconds: minGapMs,
+                        MaximumMediaSendGapMilliseconds: maxGapMs,
                         ReceiverReportedLatencyMilliseconds: st.VideoLatencyReports > 0 ? (int)st.ReceiverLatencyMs : null,
                         ReceiverReportedBitrate: st.VideoLatencyReports > 0 ? (int)st.ReceiverBitrateBps : null,
                         ReceiverReportedRtpPacketCount: st.VideoLatencyReports > 0 ? (long)st.ReceiverRtpPackets : null,
                         NegotiatedCodecLabel: codecLabel,
                         NegotiatedUseV2: isV2,
                         MediaEncrypted: st.MediaEncrypted != 0,
-                        RecommendedBufferMilliseconds: (int)st.RecommendedBufferMs));
+                        RecommendedBufferMilliseconds: (int)st.RecommendedBufferMs,
+                        MaximumMediaPushDurationMilliseconds: maxPushMs));
                 }
             }
         }
@@ -765,5 +783,133 @@ public sealed class MiPlayRustSessionRunner :
         using var socket = new Socket(AddressFamily.InterNetwork, SocketType.Dgram, ProtocolType.Udp);
         socket.Connect(remoteAddress, MiPlayProtocolConstants.DefaultControlPort);
         return socket.LocalEndPoint is IPEndPoint ep ? ep.Address : IPAddress.Loopback;
+    }
+}
+
+internal sealed class MiPlaySendTimingTracker
+{
+    public const int BucketCount = 10;
+    public const int BucketDurationMs = 500;
+
+    private struct Bucket
+    {
+        public long BucketIndex;
+        public bool HasGap;
+        public double MinGapMs;
+        public double MaxGapMs;
+        public bool HasPush;
+        public double MaxPushMs;
+    }
+
+    private readonly Lock _gate = new();
+    private readonly long _ticksPerSecond;
+    private readonly long _bucketTicks;
+    private readonly Bucket[] _buckets = new Bucket[BucketCount];
+    private long _lastSendEndTicks;
+    private bool _hasLastSend;
+
+    public MiPlaySendTimingTracker(long? ticksPerSecondOverride = null)
+    {
+        _ticksPerSecond = Math.Max(1, ticksPerSecondOverride ?? Stopwatch.Frequency);
+        _bucketTicks = Math.Max(1, _ticksPerSecond * BucketDurationMs / 1000);
+        for (var i = 0; i < _buckets.Length; i++)
+        {
+            _buckets[i].BucketIndex = long.MinValue;
+        }
+    }
+
+    public void RecordPush(long startTicks, long endTicks)
+    {
+        var pushMs = Math.Max(0, (endTicks - startTicks) * 1000.0 / _ticksPerSecond);
+        var bucketIndex = endTicks / _bucketTicks;
+        var slot = (int)(((bucketIndex % BucketCount) + BucketCount) % BucketCount);
+
+        lock (_gate)
+        {
+            ref var bucket = ref _buckets[slot];
+            if (bucket.BucketIndex != bucketIndex)
+            {
+                bucket = new Bucket { BucketIndex = bucketIndex };
+            }
+
+            if (!bucket.HasPush || pushMs > bucket.MaxPushMs)
+            {
+                bucket.HasPush = true;
+                bucket.MaxPushMs = pushMs;
+            }
+
+            if (_hasLastSend)
+            {
+                var gapMs = Math.Max(0, (endTicks - _lastSendEndTicks) * 1000.0 / _ticksPerSecond);
+                if (!bucket.HasGap)
+                {
+                    bucket.HasGap = true;
+                    bucket.MinGapMs = gapMs;
+                    bucket.MaxGapMs = gapMs;
+                }
+                else
+                {
+                    if (gapMs < bucket.MinGapMs) bucket.MinGapMs = gapMs;
+                    if (gapMs > bucket.MaxGapMs) bucket.MaxGapMs = gapMs;
+                }
+            }
+
+            _lastSendEndTicks = endTicks;
+            _hasLastSend = true;
+        }
+    }
+
+    public void ResetGapAnchor()
+    {
+        lock (_gate)
+        {
+            _hasLastSend = false;
+        }
+    }
+
+    public (double MinGapMs, double MaxGapMs, double MaxPushMs) GetWindowSnapshot(long? nowTicksOverride = null)
+    {
+        var nowTicks = nowTicksOverride ?? Stopwatch.GetTimestamp();
+        var currentBucket = nowTicks / _bucketTicks;
+        var minValidBucket = currentBucket - (BucketCount - 1);
+
+        var hasGap = false;
+        var minGapMs = 0.0;
+        var maxGapMs = 0.0;
+        var maxPushMs = 0.0;
+
+        lock (_gate)
+        {
+            for (var i = 0; i < _buckets.Length; i++)
+            {
+                var bucket = _buckets[i];
+                if (bucket.BucketIndex < minValidBucket || bucket.BucketIndex > currentBucket)
+                {
+                    continue;
+                }
+
+                if (bucket.HasPush && bucket.MaxPushMs > maxPushMs)
+                {
+                    maxPushMs = bucket.MaxPushMs;
+                }
+
+                if (bucket.HasGap)
+                {
+                    if (!hasGap)
+                    {
+                        hasGap = true;
+                        minGapMs = bucket.MinGapMs;
+                        maxGapMs = bucket.MaxGapMs;
+                    }
+                    else
+                    {
+                        if (bucket.MinGapMs < minGapMs) minGapMs = bucket.MinGapMs;
+                        if (bucket.MaxGapMs > maxGapMs) maxGapMs = bucket.MaxGapMs;
+                    }
+                }
+            }
+        }
+
+        return (hasGap ? minGapMs : 0.0, maxGapMs, maxPushMs);
     }
 }

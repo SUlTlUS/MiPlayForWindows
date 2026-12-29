@@ -53,7 +53,8 @@ public sealed record MiPlayCastDiagnostics(
     string? NegotiatedCodecLabel = null,
     bool? NegotiatedUseV2 = null,
     bool? MediaEncrypted = null,
-    int? RecommendedBufferMilliseconds = null);
+    int? RecommendedBufferMilliseconds = null,
+    double MaximumMediaPushDurationMilliseconds = 0);
 
 public sealed record MiPlaySystemAudioRequest(
     RendererDevice Renderer,
