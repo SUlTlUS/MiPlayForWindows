@@ -1,0 +1,93 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-and-test:
+    runs-on: windows-latest
+
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Install .NET 10 SDK
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 10.0.x
+
+      - name: Test Rust MiPlay core
+        shell: pwsh
+        run: cargo test -p miplay-core --manifest-path rust/Cargo.toml
+
+      - name: Build Rust MiPlay core (miplay_core.dll)
+        shell: pwsh
+        run: cargo build --release --manifest-path rust/Cargo.toml
+
+      - name: Build Fraunhofer FDK-AAC (fdk-aac.dll)
+        shell: pwsh
+        run: |
+          git clone --depth 1 --branch v2.0.3 https://github.com/mstorsjo/fdk-aac.git artifacts/fdk-aac-src
+          cmake -S artifacts/fdk-aac-src -B artifacts/fdk-aac-build -A x64 -DBUILD_SHARED_LIBS=ON
+          cmake --build artifacts/fdk-aac-build --config Release --parallel
+          $dll = Get-ChildItem artifacts/fdk-aac-build -Recurse -Filter "fdk-aac.dll" | Select-Object -First 1
+          if ($null -eq $dll) {
+              throw "fdk-aac.dll was not produced by CMake build."
+          }
+          New-Item -ItemType Directory -Path artifacts/native -Force | Out-Null
+          Copy-Item -LiteralPath $dll.FullName -Destination artifacts/native/fdk-aac.dll -Force
+          Write-Host "Built: $($dll.FullName) ($($dll.Length) bytes)"
+
+      - name: Run C# tests
+        shell: pwsh
+        run: |
+          $env:PATH = "$((Resolve-Path artifacts\native).Path);$env:PATH"
+          dotnet restore DLNACast.slnx
+          # Skip hardware-dependent, real-time timing, and loopback socket tests on shared VMs.
+          dotnet test tests\DLNACast.Tests\DLNACast.Tests.csproj `
+              -c Release `
+              -p:Platform=x64 `
+              --no-restore `
+              --filter "Category!=LocalOnly"
+
+      - name: Publish WinUI app (verify build)
+        shell: pwsh
+        run: |
+          dotnet publish src\DLNACast.App\DLNACast.App.csproj `
+              -c Release `
+              -r win-x64 `
+              --self-contained true `
+              -p:WindowsAppSDKSelfContained=true `
+              -p:PublishSingleFile=false `
+              -p:DebugType=None `
+              -p:DebugSymbols=false `
+              -o artifacts\velopack-publish
+          Copy-Item -LiteralPath artifacts\native\fdk-aac.dll -Destination artifacts\velopack-publish\fdk-aac.dll -Force
+          foreach ($required in @('DLNACast.App.pri', 'MainWindow.xbf')) {
+              $requiredPath = Join-Path 'artifacts\velopack-publish' $required
+              if (-not (Test-Path -LiteralPath $requiredPath)) {
+                  throw "Published WinUI payload is missing required resource file: $requiredPath"
+              }
+          }
+
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: MiPlayCast-win-x64
+          path: artifacts/velopack-publish
+          retention-days: 14

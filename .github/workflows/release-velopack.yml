@@ -1,12 +1,6 @@
 name: Release Velopack
 
 on:
-  push:
-    branches:
-      - main
-  pull_request:
-    branches:
-      - main
   workflow_dispatch:
 
 permissions:
@@ -78,12 +72,10 @@ jobs:
           }
 
       - name: Install Velopack CLI (vpk)
-        if: github.event_name == 'workflow_dispatch'
         shell: pwsh
         run: dotnet tool install -g vpk
 
       - name: Resolve release version
-        if: github.event_name == 'workflow_dispatch'
         shell: pwsh
         run: |
           [xml]$csproj = Get-Content -LiteralPath src\DLNACast.App\DLNACast.App.csproj -Raw
@@ -99,7 +91,6 @@ jobs:
           "RELEASE_TAG=v$semver" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
 
       - name: Download previous Velopack release (for delta updates)
-        if: github.event_name == 'workflow_dispatch'
         continue-on-error: true
         shell: pwsh
         run: |
@@ -110,7 +101,6 @@ jobs:
               --outputDir artifacts\velopack-releases
 
       - name: Pack Velopack installer and delta packages
-        if: github.event_name == 'workflow_dispatch'
         shell: pwsh
         run: |
           vpk pack `
@@ -125,7 +115,6 @@ jobs:
               --outputDir artifacts\velopack-releases
 
       - name: Upload Velopack release to GitHub
-        if: github.event_name == 'workflow_dispatch'
         shell: pwsh
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
