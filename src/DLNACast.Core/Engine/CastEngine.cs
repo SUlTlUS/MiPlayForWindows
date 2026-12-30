@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Net;
 using DLNACast.Core.Abstractions;
 using DLNACast.Core.Audio;
@@ -28,6 +29,7 @@ public sealed class CastEngine : ICastEngine
 
     private readonly Lock _sessionGate = new();
     private readonly SemaphoreSlim _groupGate = new(1, 1);
+    private readonly ConcurrentDictionary<string, SemaphoreSlim> _targetStartGates = new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<string, DlnaSessionHandle> _dlnaSessions = new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<string, MiPlaySessionHandle> _miPlaySessions = new(StringComparer.OrdinalIgnoreCase);
     private readonly HashSet<string> _recoveringMiPlayMembers = new(StringComparer.OrdinalIgnoreCase);
@@ -43,6 +45,7 @@ public sealed class CastEngine : ICastEngine
     private MiPlayAudioCodecPreference _activeCodecPreference = MiPlayAudioCodecPreference.AutoPreferLowLatency;
     private IReadOnlyList<RendererDevice> _renderers = [];
     private IReadOnlyList<AudioSourceItem> _audioSources = [];
+    private long _lifecycleGeneration;
     private int _disposed;
 
     public CastEngine(
@@ -549,6 +552,7 @@ public sealed class CastEngine : ICastEngine
         MiPlaySharedAudioSession? sharedSession;
         lock (_sessionGate)
         {
+            Interlocked.Increment(ref _lifecycleGeneration);
             dlnaSessions = [.. _dlnaSessions.Values];
             miPlaySessions = [.. _miPlaySessions.Values];
             sharedSession = _activeMiPlaySharedSession;
@@ -1259,29 +1263,97 @@ public sealed class CastEngine : ICastEngine
         AudioChannelRoute channelRoute,
         CancellationToken cancellationToken)
     {
-        var coordinator = _coordinatorFactory();
-        void Handler(object? _, CastDiagnostics diagnostics) =>
-            DlnaDiagnosticsChanged?.Invoke(this, new DlnaDiagnosticsEventArgs(device, diagnostics));
-        coordinator.DiagnosticsChanged += Handler;
-        var handle = new DlnaSessionHandle(device, coordinator, Handler, channelRoute);
-        lock (_sessionGate) _dlnaSessions[device.Udn] = handle;
+        var startGen = Volatile.Read(ref _lifecycleGeneration);
+        var targetGate = _targetStartGates.GetOrAdd(device.Udn, static _ => new SemaphoreSlim(1, 1));
+        await targetGate.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
-            await coordinator.StartAsync(
-                device,
-                selection,
-                allowMp3Fallback,
-                speakerOnly,
-                channelRoute,
-                cancellationToken).ConfigureAwait(false);
-            return new CastTargetResult(device.Udn, device.FriendlyName, null);
+            if (Volatile.Read(ref _disposed) != 0 || Volatile.Read(ref _lifecycleGeneration) != startGen)
+            {
+                return new CastTargetResult(device.Udn, device.FriendlyName, null);
+            }
+
+            var coordinator = _coordinatorFactory();
+            void Handler(object? _, CastDiagnostics diagnostics) =>
+                DlnaDiagnosticsChanged?.Invoke(this, new DlnaDiagnosticsEventArgs(device, diagnostics));
+            coordinator.DiagnosticsChanged += Handler;
+            var handle = new DlnaSessionHandle(device, coordinator, Handler, channelRoute);
+            DlnaSessionHandle? replacedHandle = null;
+            var committed = false;
+            lock (_sessionGate)
+            {
+                if (Volatile.Read(ref _disposed) == 0 && Volatile.Read(ref _lifecycleGeneration) == startGen)
+                {
+                    _dlnaSessions.TryGetValue(device.Udn, out replacedHandle);
+                    _dlnaSessions[device.Udn] = handle;
+                    committed = true;
+                }
+            }
+            if (!committed)
+            {
+                coordinator.DiagnosticsChanged -= Handler;
+                await coordinator.DisposeAsync().ConfigureAwait(false);
+                return new CastTargetResult(device.Udn, device.FriendlyName, null);
+            }
+            if (replacedHandle is not null)
+            {
+                try { await StopAndDisposeAsync(replacedHandle).ConfigureAwait(false); } catch { }
+            }
+
+            try
+            {
+                await coordinator.StartAsync(
+                    device,
+                    selection,
+                    allowMp3Fallback,
+                    speakerOnly,
+                    channelRoute,
+                    cancellationToken).ConfigureAwait(false);
+
+                if (Volatile.Read(ref _lifecycleGeneration) != startGen || Volatile.Read(ref _disposed) != 0)
+                {
+                    DlnaSessionHandle? staleHandle = null;
+                    lock (_sessionGate)
+                    {
+                        if (_dlnaSessions.TryGetValue(device.Udn, out var current) && ReferenceEquals(current, handle))
+                        {
+                            _dlnaSessions.Remove(device.Udn);
+                            staleHandle = current;
+                        }
+                    }
+                    if (staleHandle is not null)
+                    {
+                        await StopAndDisposeAsync(staleHandle).ConfigureAwait(false);
+                    }
+                }
+                return new CastTargetResult(device.Udn, device.FriendlyName, null);
+            }
+            catch (Exception ex)
+            {
+                DlnaSessionHandle? removedHandle = null;
+                lock (_sessionGate)
+                {
+                    if (_dlnaSessions.TryGetValue(device.Udn, out var current) && ReferenceEquals(current, handle))
+                    {
+                        _dlnaSessions.Remove(device.Udn);
+                        removedHandle = current;
+                    }
+                }
+                if (removedHandle is not null)
+                {
+                    await StopAndDisposeAsync(removedHandle).ConfigureAwait(false);
+                }
+                else
+                {
+                    coordinator.DiagnosticsChanged -= Handler;
+                    await coordinator.DisposeAsync().ConfigureAwait(false);
+                }
+                return new CastTargetResult(device.Udn, device.FriendlyName, ex);
+            }
         }
-        catch (Exception ex)
+        finally
         {
-            lock (_sessionGate) _dlnaSessions.Remove(device.Udn);
-            coordinator.DiagnosticsChanged -= Handler;
-            await coordinator.DisposeAsync().ConfigureAwait(false);
-            return new CastTargetResult(device.Udn, device.FriendlyName, ex);
+            targetGate.Release();
         }
     }
 
@@ -1299,76 +1371,236 @@ public sealed class CastEngine : ICastEngine
         CancellationToken cancellationToken,
         MiPlayPairSynchronization? pairSynchronization = null)
     {
-        var transmitter = _miPlayTransmitterFactory();
-        void Handler(object? _, MiPlayCastDiagnostics diagnostics)
-        {
-            lock (_sessionGate)
-            {
-                if (_miPlaySessions.TryGetValue(device.Udn, out var session))
-                {
-                    session.Diagnostics = diagnostics;
-                }
-            }
-            MiPlayDiagnosticsChanged?.Invoke(this, new MiPlayDiagnosticsEventArgs(device, diagnostics));
-        }
-
-        transmitter.DiagnosticsChanged += Handler;
-        var sessionOriginalSelection = originalSelection ?? selection;
+        var startGen = Volatile.Read(ref _lifecycleGeneration);
         var localOutputLease = preAcquiredLocalOutputLease;
+        var targetGate = _targetStartGates.GetOrAdd(device.Udn, static _ => new SemaphoreSlim(1, 1));
+        var gateAcquired = false;
         try
         {
-            if (speakerOnly && localOutputLease is null)
+            await targetGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+            gateAcquired = true;
+
+            if (Volatile.Read(ref _disposed) != 0 || Volatile.Read(ref _lifecycleGeneration) != startGen)
             {
-                localOutputLease = await _localOutputs.RouteForCastAsync(selection, cancellationToken)
-                    .ConfigureAwait(false);
-                selection = localOutputLease.CaptureSelection;
+                if (localOutputLease is not null)
+                {
+                    await localOutputLease.DisposeAsync().ConfigureAwait(false);
+                    localOutputLease = null;
+                }
+                return new CastTargetResult(device.Udn, device.FriendlyName, null);
             }
 
-            var handle = new MiPlaySessionHandle(
-                device,
-                transmitter,
-                Handler,
-                sessionOriginalSelection,
-                localOutputLease,
-                channelRoute,
-                sharedAudioSession);
-            lock (_sessionGate) _miPlaySessions[device.Udn] = handle;
+            var transmitter = _miPlayTransmitterFactory();
+            void Handler(object? _, MiPlayCastDiagnostics diagnostics)
+            {
+                var previousState = MiPlayCastState.Idle;
+                var startupInProgress = false;
+                lock (_sessionGate)
+                {
+                    if (_miPlaySessions.TryGetValue(device.Udn, out var session))
+                    {
+                        previousState = session.Diagnostics.State;
+                        startupInProgress = session.StartupInProgress;
+                        session.Diagnostics = diagnostics;
+                    }
+                }
+                MiPlayDiagnosticsChanged?.Invoke(this, new MiPlayDiagnosticsEventArgs(device, diagnostics));
 
-            var request = new MiPlaySystemAudioRequest(
-                device,
-                selection,
-                encoderPath ?? MiPlayMediaFoundationAacEncoder.ResolvePreferredEncoderPath(),
-                channelRoute,
-                PairSynchronization: pairSynchronization,
-                sharedAudioSession,
-                PlaybackDelayMicroseconds: checked((int)timeOffset.TotalMilliseconds * 1_000));
-            if (waitUntilReady)
-            {
-                await transmitter.StartAsync(request, cancellationToken).ConfigureAwait(false);
-            }
-            else
-            {
-                await transmitter.BeginStartAsync(request, cancellationToken).ConfigureAwait(false);
+                if (diagnostics.State == MiPlayCastState.Error &&
+                    previousState != MiPlayCastState.Error &&
+                    !startupInProgress &&
+                    diagnostics.FailureKind == MiPlayCastFailureKind.None)
+                {
+                    _ = CleanupFailedMiPlaySessionAsync(device.Udn, transmitter);
+                }
             }
 
-            return new CastTargetResult(device.Udn, device.FriendlyName, null);
+            transmitter.DiagnosticsChanged += Handler;
+            var sessionOriginalSelection = originalSelection ?? selection;
+            try
+            {
+                if (speakerOnly && localOutputLease is null)
+                {
+                    localOutputLease = await _localOutputs.RouteForCastAsync(selection, cancellationToken)
+                        .ConfigureAwait(false);
+                    selection = localOutputLease.CaptureSelection;
+                }
+
+                var handle = new MiPlaySessionHandle(
+                    device,
+                    transmitter,
+                    Handler,
+                    sessionOriginalSelection,
+                    localOutputLease,
+                    channelRoute,
+                    sharedAudioSession)
+                {
+                    StartupInProgress = waitUntilReady,
+                };
+                MiPlaySessionHandle? replacedHandle = null;
+                var committed = false;
+                lock (_sessionGate)
+                {
+                    if (Volatile.Read(ref _disposed) == 0 && Volatile.Read(ref _lifecycleGeneration) == startGen)
+                    {
+                        _miPlaySessions.TryGetValue(device.Udn, out replacedHandle);
+                        _miPlaySessions[device.Udn] = handle;
+                        committed = true;
+                    }
+                }
+                if (!committed)
+                {
+                    transmitter.DiagnosticsChanged -= Handler;
+                    try { await transmitter.DisposeAsync().ConfigureAwait(false); }
+                    finally
+                    {
+                        if (localOutputLease is not null)
+                        {
+                            await localOutputLease.DisposeAsync().ConfigureAwait(false);
+                            localOutputLease = null;
+                        }
+                    }
+                    return new CastTargetResult(device.Udn, device.FriendlyName, null);
+                }
+                localOutputLease = null;
+                if (replacedHandle is not null)
+                {
+                    try { await StopAndDisposeAsync(replacedHandle).ConfigureAwait(false); } catch { }
+                }
+
+                var request = new MiPlaySystemAudioRequest(
+                    device,
+                    selection,
+                    encoderPath ?? MiPlayMediaFoundationAacEncoder.ResolvePreferredEncoderPath(),
+                    channelRoute,
+                    PairSynchronization: pairSynchronization,
+                    sharedAudioSession,
+                    PlaybackDelayMicroseconds: checked((int)timeOffset.TotalMilliseconds * 1_000));
+                if (waitUntilReady)
+                {
+                    await transmitter.StartAsync(request, cancellationToken).ConfigureAwait(false);
+                    lock (_sessionGate) handle.StartupInProgress = false;
+                }
+                else
+                {
+                    await transmitter.BeginStartAsync(request, cancellationToken).ConfigureAwait(false);
+                }
+
+                if (Volatile.Read(ref _lifecycleGeneration) != startGen || Volatile.Read(ref _disposed) != 0)
+                {
+                    MiPlaySessionHandle? staleHandle = null;
+                    lock (_sessionGate)
+                    {
+                        if (_miPlaySessions.TryGetValue(device.Udn, out var current) &&
+                            ReferenceEquals(current, handle))
+                        {
+                            _miPlaySessions.Remove(device.Udn);
+                            staleHandle = current;
+                        }
+                    }
+                    if (staleHandle is not null)
+                    {
+                        await StopAndDisposeAsync(staleHandle).ConfigureAwait(false);
+                    }
+                }
+
+                return new CastTargetResult(device.Udn, device.FriendlyName, null);
+            }
+            catch (Exception ex)
+            {
+                MiPlaySessionHandle? removedHandle = null;
+                lock (_sessionGate)
+                {
+                    if (_miPlaySessions.TryGetValue(device.Udn, out var current) &&
+                        ReferenceEquals(current.Transmitter, transmitter))
+                    {
+                        _miPlaySessions.Remove(device.Udn);
+                        removedHandle = current;
+                    }
+                }
+                if (removedHandle is not null)
+                {
+                    await StopAndDisposeAsync(removedHandle).ConfigureAwait(false);
+                }
+                else
+                {
+                    transmitter.DiagnosticsChanged -= Handler;
+                    try { await transmitter.DisposeAsync().ConfigureAwait(false); }
+                    finally
+                    {
+                        if (localOutputLease is not null)
+                        {
+                            await localOutputLease.DisposeAsync().ConfigureAwait(false);
+                            localOutputLease = null;
+                        }
+                    }
+                }
+                var surfaced = transmitter.Diagnostics.FailureKind == MiPlayCastFailureKind.ReceiverBusy
+                    ? new InvalidOperationException(
+                        transmitter.Diagnostics.LastError ??
+                        SystemLanguage.Select("音箱被其他设备占用", "The speaker is in use by another device."),
+                        ex)
+                    : ex;
+                return new CastTargetResult(device.Udn, device.FriendlyName, surfaced);
+            }
+        }
+        catch (OperationCanceledException) when (!gateAcquired)
+        {
+            if (localOutputLease is not null)
+            {
+                await localOutputLease.DisposeAsync().ConfigureAwait(false);
+            }
+            throw;
+        }
+        finally
+        {
+            if (gateAcquired) targetGate.Release();
+        }
+    }
+
+    private async Task CleanupFailedMiPlaySessionAsync(
+        string udn,
+        MiPlaySystemAudioTransmitter failedTransmitter)
+    {
+        if (Volatile.Read(ref _disposed) != 0) return;
+        try
+        {
+            MiPlaySessionHandle? toDispose = null;
+            MiPlaySharedAudioSession? orphanedSharedSession = null;
+            lock (_sessionGate)
+            {
+                if (_miPlaySessions.TryGetValue(udn, out var current) &&
+                    ReferenceEquals(current.Transmitter, failedTransmitter))
+                {
+                    _miPlaySessions.Remove(udn);
+                    toDispose = current;
+                    if (_activeMiPlaySharedSession is not null &&
+                        !_miPlaySessions.Values.Any(s => ReferenceEquals(s.SharedAudioSession, _activeMiPlaySharedSession)))
+                    {
+                        orphanedSharedSession = _activeMiPlaySharedSession;
+                        _activeMiPlaySharedSession = null;
+                        _activeMiPlayGroupSelection = null;
+                        _activeMiPlayGroupEncoderPath = null;
+                    }
+                    if (_miPlaySessions.Count == 0 && _activeMiPlaySharedSession is null)
+                    {
+                        _isRustMiPlayGroupActive = false;
+                    }
+                }
+            }
+            if (toDispose is not null)
+            {
+                await StopAndDisposeAsync(toDispose).ConfigureAwait(false);
+            }
+            if (orphanedSharedSession is not null)
+            {
+                await orphanedSharedSession.DisposeAsync().ConfigureAwait(false);
+            }
+            RaiseStateChanged();
         }
         catch (Exception ex)
         {
-            lock (_sessionGate) _miPlaySessions.Remove(device.Udn);
-            transmitter.DiagnosticsChanged -= Handler;
-            try { await transmitter.DisposeAsync().ConfigureAwait(false); }
-            finally
-            {
-                if (localOutputLease is not null) await localOutputLease.DisposeAsync().ConfigureAwait(false);
-            }
-            var surfaced = transmitter.Diagnostics.FailureKind == MiPlayCastFailureKind.ReceiverBusy
-                ? new InvalidOperationException(
-                    transmitter.Diagnostics.LastError ??
-                    SystemLanguage.Select("音箱被其他设备占用", "The speaker is in use by another device."),
-                    ex)
-                : ex;
-            return new CastTargetResult(device.Udn, device.FriendlyName, surfaced);
+            Logger.Error("Failed to clean up failed MiPlay session", ex);
         }
     }
 
@@ -1450,6 +1682,7 @@ public sealed class CastEngine : ICastEngine
     {
         if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
         await StopAllAsync().ConfigureAwait(false);
+        _targetStartGates.Clear();
         if (_ownsDiscovery) await _discovery.DisposeAsync().ConfigureAwait(false);
         if (_ownsController && _controller is IDisposable disposable) disposable.Dispose();
         _groupGate.Dispose();
@@ -1477,6 +1710,7 @@ public sealed class CastEngine : ICastEngine
         public ILocalOutputLease? LocalMuteLease { get; set; } = localMuteLease;
         public AudioChannelRoute ChannelRoute { get; } = channelRoute;
         public MiPlaySharedAudioSession? SharedAudioSession { get; } = sharedAudioSession;
+        public bool StartupInProgress { get; set; }
         public MiPlayCastDiagnostics Diagnostics { get; set; } = transmitter.Diagnostics;
     }
 
