@@ -1,4 +1,5 @@
 using System.Buffers.Binary;
+using System.Diagnostics;
 using System.Net;
 using System.Runtime.InteropServices;
 using System.Text;
@@ -1542,18 +1543,80 @@ public sealed class MiPlayRustStreamEngine : IDisposable
         }
     }
 
+    private const int RuntimeTimeOffsetAckRetryBudgetMs = 1_000;
+    private const int RuntimeTimeOffsetAckRetryPollMs = 20;
+
     public void UpdateTimeOffsetUs(ulong offsetUs)
     {
         ThrowIfDisposed();
-        var rc = MiPlayRustCore.miplay_engine_update_time_offset(_handle, offsetUs);
-        if (rc != 0) throw new InvalidOperationException($"Rust miplay_engine_update_time_offset failed with code {rc}.");
+        var rc = ExecuteRuntimeTimeOffsetWithAckRetry(
+            () =>
+            {
+                ThrowIfDisposed();
+                return MiPlayRustCore.miplay_engine_update_time_offset(_handle, offsetUs);
+            },
+            IsPendingRuntimeTimeOffsetAckRetryable,
+            RuntimeTimeOffsetAckRetryBudgetMs,
+            RuntimeTimeOffsetAckRetryPollMs);
+        if (rc != 0)
+        {
+            var detail = GetLastError();
+            throw new InvalidOperationException(string.IsNullOrEmpty(detail)
+                ? $"Rust miplay_engine_update_time_offset failed with code {rc}."
+                : $"Rust miplay_engine_update_time_offset failed with code {rc}: {detail}");
+        }
     }
 
     public void SetPlaybackDelayUs(ulong delayUs)
     {
         ThrowIfDisposed();
-        var rc = MiPlayRustCore.miplay_engine_set_playback_delay(_handle, delayUs);
-        if (rc != 0) throw new InvalidOperationException($"Rust miplay_engine_set_playback_delay failed with code {rc}.");
+        var rc = ExecuteRuntimeTimeOffsetWithAckRetry(
+            () =>
+            {
+                ThrowIfDisposed();
+                return MiPlayRustCore.miplay_engine_set_playback_delay(_handle, delayUs);
+            },
+            IsPendingRuntimeTimeOffsetAckRetryable,
+            RuntimeTimeOffsetAckRetryBudgetMs,
+            RuntimeTimeOffsetAckRetryPollMs);
+        if (rc != 0)
+        {
+            var detail = GetLastError();
+            throw new InvalidOperationException(string.IsNullOrEmpty(detail)
+                ? $"Rust miplay_engine_set_playback_delay failed with code {rc}."
+                : $"Rust miplay_engine_set_playback_delay failed with code {rc}: {detail}");
+        }
+    }
+
+    private bool IsPendingRuntimeTimeOffsetAckRetryable()
+    {
+        if (_handle == IntPtr.Zero) return false;
+        var stats = GetStats();
+        return stats.State == (uint)MiPlayRustEngineState.Streaming &&
+               string.IsNullOrEmpty(GetLastError());
+    }
+
+    internal static int ExecuteRuntimeTimeOffsetWithAckRetry(
+        Func<int> invoke,
+        Func<bool> isPendingAckRetryable,
+        int maxWaitMs = RuntimeTimeOffsetAckRetryBudgetMs,
+        int pollMs = RuntimeTimeOffsetAckRetryPollMs)
+    {
+        var started = Stopwatch.StartNew();
+        while (true)
+        {
+            var rc = invoke();
+            if (rc == 0) return 0;
+            // Rust miplay-core returns -2 immediately (without setting last_error or leaving
+            // Streaming state) when a prior runtime TIME_OFFSET is still awaiting its RTSP
+            // 200 OK acknowledgement over Wi-Fi. Wait briefly for the ack instead of faulting.
+            if (rc != -2 || started.ElapsedMilliseconds >= maxWaitMs || !isPendingAckRetryable())
+            {
+                return rc;
+            }
+            var remainingMs = Math.Max(1, maxWaitMs - (int)started.ElapsedMilliseconds);
+            Thread.Sleep(Math.Min(Math.Max(1, pollMs), remainingMs));
+        }
     }
 
     public (ulong TimeOffsetUs, ulong LastPtsUs, ulong ClockNowUs) GetClockAnchor()
