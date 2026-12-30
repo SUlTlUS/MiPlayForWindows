@@ -1692,6 +1692,10 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
                 {
                     _ = _engine.RecoverStalledMiPlayMemberAsync(e.Renderer, IsRendererAssignedToRoute, _lifetime.Token);
                 }
+                else if (vm is not null)
+                {
+                    ClearRendererAssignment(vm);
+                }
             }
             NotifyCastStateChanged();
         });
