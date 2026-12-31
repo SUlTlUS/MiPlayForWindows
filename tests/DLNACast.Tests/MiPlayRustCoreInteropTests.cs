@@ -513,8 +513,10 @@ public sealed class MiPlayRustCoreInteropTests
         Assert.Throws<ObjectDisposedException>(() => a.Send(pcm, 104_000, 2, false));
         Assert.Equal(1, b.Send(pcm, 52_000, 2, false));
         await rx2.WaitAsync(timeout.Token);
-        Assert.Equal(2UL, second.GetStats().AccessUnits);
+        // The peer can read RTP before the native writer records the completed send.
+        // Detach and join that writer before checking the final engine counters.
         b.Dispose();
+        Assert.Equal(2UL, second.GetStats().AccessUnits);
         Assert.True(second.GetClockAnchor().LastPtsUs > 32_000);
     }
 
