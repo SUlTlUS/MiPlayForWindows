@@ -272,6 +272,10 @@ public sealed class MiPlayRustSessionRunner :
         PcmFrameBuffer? pcmBuffer = null;
         SwitchableAudioCaptureSource? standaloneCapture = null;
         IMiPlayPcmCaptureLease? sharedLease = null;
+        MiPlaySharedPcmCaptureHub.LiveOutput? output = null;
+        // Match each host-encoded access unit to its PCM input, including codec delay.
+        var probeFlags = new ConcurrentQueue<bool>();
+        bool IsProbeUnit() => probeFlags.TryDequeue(out var probe) && probe;
 
         _userPaused = false;
         Interlocked.Exchange(ref _streamClockStartTicks, 0);
@@ -308,7 +312,8 @@ public sealed class MiPlayRustSessionRunner :
                 var ptsUs = ComputeAacPtsUs(aacFrameIndex, MiPlayProtocolConstants.SampleRate);
                 aacFrameIndex++;
                 var pushStartTicks = Stopwatch.GetTimestamp();
-                engine.PushAdts(au, ptsUs);
+                if (output is null) engine.PushAdts(au, ptsUs);
+                else output.Send(au, ptsUs, 1024, IsProbeUnit());
                 if (Interlocked.Read(ref _streamClockStartTicks) != 0)
                 {
                     sendTiming.RecordPush(pushStartTicks, Stopwatch.GetTimestamp());
@@ -440,7 +445,8 @@ public sealed class MiPlayRustSessionRunner :
                         var ptsUs = eldFrameIndex * eldFrameSamples * 1_000_000UL / (ulong)Math.Max(1, sampleRate);
                         eldFrameIndex++;
                         var pushStartTicks = Stopwatch.GetTimestamp();
-                        engine.PushAacEld(au, sampleRate, ptsUs);
+                        if (output is null) engine.PushAacEld(au, sampleRate, ptsUs);
+                        else output.Send(au, ptsUs, (uint)eldFrameSamples, IsProbeUnit());
                         if (Interlocked.Read(ref _streamClockStartTicks) != 0)
                         {
                             sendTiming.RecordPush(pushStartTicks, Stopwatch.GetTimestamp());
@@ -572,7 +578,6 @@ public sealed class MiPlayRustSessionRunner :
 
             pcmBuffer.TrimToLatest(1);
             Interlocked.Exchange(ref _streamClockStartTicks, Stopwatch.GetTimestamp());
-            reachedStreaming = true;
             int? flushVolume;
             lock (_engineGate)
             {
@@ -599,6 +604,20 @@ public sealed class MiPlayRustSessionRunner :
                     // Best-effort startup re-anchor after capture activation.
                 }
             }
+            // Pre-warm and initial TIME_OFFSET belong to the individual receiver.
+            // Only live frames enter the shared hub, including late joins and route changes.
+            if (_sharedCaptureHub is not null)
+            {
+                var firstPts = isLpcm
+                    ? lpcmSampleIndex * 1_000_000UL / (ulong)Math.Max(1, sampleRate)
+                    : isAacEld ? 0UL : ComputeAacPtsUs(aacFrameIndex, MiPlayProtocolConstants.SampleRate);
+                lock (_engineGate)
+                {
+                    sessionCts.Token.ThrowIfCancellationRequested();
+                    output = _sharedCaptureHub.AttachOutput(engine, request.ChannelRoute, firstPts);
+                }
+            }
+            reachedStreaming = true;
             receiverReady();
 
             var maxQueuedFrames = (isAacEld || isLpcm) ? 2 : 1;
@@ -630,7 +649,8 @@ public sealed class MiPlayRustSessionRunner :
                         var lpcmPtsUs = lpcmSampleIndex * 1_000_000UL / (ulong)Math.Max(1, sampleRate);
                         lpcmSampleIndex += (ulong)(frame.Bytes.Length / 4);
                         var pushStartTicks = Stopwatch.GetTimestamp();
-                        engine.PushPcm16(frame.Bytes, sampleRate, lpcmPtsUs);
+                        if (output is null) engine.PushPcm16(frame.Bytes, sampleRate, lpcmPtsUs);
+                        else output.Send(frame.Bytes, lpcmPtsUs, (uint)(frame.Bytes.Length / 4), frame.IsLatencyProbe);
                         sendTiming.RecordPush(pushStartTicks, Stopwatch.GetTimestamp());
                     }
                     else
@@ -639,6 +659,7 @@ public sealed class MiPlayRustSessionRunner :
                         {
                             await aacReaderTask.ConfigureAwait(false);
                         }
+                        if (output is not null) probeFlags.Enqueue(frame.IsLatencyProbe);
                         await aacEncoder!.WritePcmAsync(frame.Bytes, sessionCts.Token).ConfigureAwait(false);
                     }
                 }
@@ -722,6 +743,7 @@ public sealed class MiPlayRustSessionRunner :
             {
                 try { await aacReaderTask.ConfigureAwait(false); } catch { }
             }
+            output?.Dispose();
             if (sharedLease is not null)
             {
                 try { await sharedLease.DisposeAsync().ConfigureAwait(false); } catch { }

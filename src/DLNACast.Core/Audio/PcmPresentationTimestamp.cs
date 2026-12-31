@@ -63,4 +63,7 @@ public readonly record struct PcmFrameRead(
     ulong PresentationTimeMicroseconds,
     bool IsBufferUnderrunSilence = false,
     bool CaptureDiscontinuity = false,
-    bool ReanchorPresentationTimeline = false);
+    bool ReanchorPresentationTimeline = false)
+{
+    internal bool IsLatencyProbe { get; init; }
+}

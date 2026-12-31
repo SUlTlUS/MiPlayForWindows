@@ -915,10 +915,23 @@ public static class MiPlayRustCore
     internal static extern void miplay_dlna_server_destroy(IntPtr handle);
 
     [DllImport(LibraryName, CallingConvention = CallingConvention.Cdecl)]
-    internal static extern IntPtr miplay_hub_create(ulong lateJoinBackfillUs);
+    internal static extern IntPtr miplay_group_session_create(ulong lateJoinBackfillUs);
 
     [DllImport(LibraryName, CallingConvention = CallingConvention.Cdecl)]
-    internal static extern int miplay_hub_add_member(
+    internal static extern int miplay_group_session_attach_live(IntPtr hub, ulong id, uint channel, IntPtr engine, ulong firstPtsUs);
+
+    [DllImport(LibraryName, CallingConvention = CallingConvention.Cdecl)]
+    internal static extern int miplay_group_session_broadcast_live(
+        IntPtr hub, ulong id, byte[] bytes, nuint length, ulong ptsUs, uint samples, uint privateInput);
+
+    [DllImport(LibraryName, CallingConvention = CallingConvention.Cdecl)]
+    internal static extern IntPtr miplay_group_session_detach_live(IntPtr hub, ulong id);
+
+    [DllImport(LibraryName, CallingConvention = CallingConvention.Cdecl)]
+    internal static extern void miplay_group_session_join_writer(IntPtr writer);
+
+    [DllImport(LibraryName, CallingConvention = CallingConvention.Cdecl)]
+    internal static extern int miplay_group_session_add_member(
         IntPtr hub,
         ulong memberId,
         uint bindIpv4Be,
@@ -930,30 +943,30 @@ public static class MiPlayRustCore
         out ushort outTimerPort);
 
     [DllImport(LibraryName, CallingConvention = CallingConvention.Cdecl)]
-    internal static extern int miplay_hub_connect_member_control(
+    internal static extern int miplay_group_session_connect_member_control(
         IntPtr hub,
         ulong memberId,
         uint receiverIpv4Be,
         ushort controlPort);
 
     [DllImport(LibraryName, CallingConvention = CallingConvention.Cdecl)]
-    internal static extern int miplay_hub_remove_member(IntPtr hub, ulong memberId);
+    internal static extern int miplay_group_session_remove_member(IntPtr hub, ulong memberId);
 
     [DllImport(LibraryName, CallingConvention = CallingConvention.Cdecl)]
-    internal static extern nuint miplay_hub_member_count(IntPtr hub);
+    internal static extern nuint miplay_group_session_member_count(IntPtr hub);
 
     [DllImport(LibraryName, CallingConvention = CallingConvention.Cdecl)]
-    internal static extern uint miplay_hub_member_state(IntPtr hub, ulong memberId);
+    internal static extern uint miplay_group_session_member_state(IntPtr hub, ulong memberId);
 
     [DllImport(LibraryName, CallingConvention = CallingConvention.Cdecl)]
-    internal static extern int miplay_hub_broadcast_adts(
+    internal static extern int miplay_group_session_broadcast_adts(
         IntPtr hub,
         byte[] adts,
         nuint adtsLen,
         ulong ptsUs);
 
     [DllImport(LibraryName, CallingConvention = CallingConvention.Cdecl)]
-    internal static extern int miplay_hub_broadcast_pcm16(
+    internal static extern int miplay_group_session_broadcast_pcm16(
         IntPtr hub,
         byte[] pcm,
         nuint pcmLen,
@@ -961,16 +974,16 @@ public static class MiPlayRustCore
         ulong ptsUs);
 
     [DllImport(LibraryName, CallingConvention = CallingConvention.Cdecl)]
-    internal static extern void miplay_hub_pause_all(IntPtr hub);
+    internal static extern void miplay_group_session_pause_all(IntPtr hub);
 
     [DllImport(LibraryName, CallingConvention = CallingConvention.Cdecl)]
-    internal static extern void miplay_hub_resume_all(IntPtr hub);
+    internal static extern void miplay_group_session_resume_all(IntPtr hub);
 
     [DllImport(LibraryName, CallingConvention = CallingConvention.Cdecl)]
-    internal static extern void miplay_hub_stop_all(IntPtr hub);
+    internal static extern void miplay_group_session_stop_all(IntPtr hub);
 
     [DllImport(LibraryName, CallingConvention = CallingConvention.Cdecl)]
-    internal static extern void miplay_hub_destroy(IntPtr hub);
+    internal static extern void miplay_group_session_destroy(IntPtr hub);
 
     [DllImport(LibraryName, CallingConvention = CallingConvention.Cdecl)]
     internal static extern int miplay_safety_derive_type1(
@@ -1140,13 +1153,13 @@ public static class MiPlayRustCore
     internal static extern void miplay_audio_cipher_destroy(IntPtr handle);
 
     [DllImport(LibraryName, CallingConvention = CallingConvention.Cdecl)]
-    internal static extern int miplay_hub_update_time_offset_all(IntPtr hub, ulong offsetUs);
+    internal static extern int miplay_group_session_update_time_offset_all(IntPtr hub, ulong offsetUs);
 
     [DllImport(LibraryName, CallingConvention = CallingConvention.Cdecl)]
-    internal static extern int miplay_hub_set_member_volume(IntPtr hub, ulong memberId, uint volume);
+    internal static extern int miplay_group_session_set_member_volume(IntPtr hub, ulong memberId, uint volume);
 
     [DllImport(LibraryName, CallingConvention = CallingConvention.Cdecl)]
-    internal static extern int miplay_hub_get_member_stats(
+    internal static extern int miplay_group_session_get_member_stats(
         IntPtr hub,
         ulong memberId,
         out MiPlayRustEngineStats outStats);
@@ -1359,6 +1372,13 @@ public sealed class MiPlayRustStreamEngine : IDisposable
 
     public ushort ControlPort { get; private set; }
     public ushort TimerPort { get; private set; }
+
+    internal void AttachLive(IntPtr hub, ulong id, uint channel, ulong firstPtsUs)
+    {
+        ThrowIfDisposed();
+        if (MiPlayRustCore.miplay_group_session_attach_live(hub, id, channel, _handle, firstPtsUs) != 0)
+            throw new InvalidOperationException("Could not attach negotiated stream to MiPlayGroupSession.");
+    }
 
     public void Start(ushort requestedControlPort = 0)
     {
@@ -1756,17 +1776,17 @@ public sealed class MiPlayRustDlnaServer : IDisposable
     }
 }
 
-public sealed class MiPlayRustMultiRoomHub : IDisposable
+public sealed class MiPlayRustGroupSession : IDisposable
 {
     private IntPtr _handle;
 
-    public MiPlayRustMultiRoomHub(ulong lateJoinBackfillUs = 250_000)
+    public MiPlayRustGroupSession(ulong lateJoinBackfillUs = 250_000)
     {
         _ = MiPlayRustCore.IsAvailable;
-        _handle = MiPlayRustCore.miplay_hub_create(lateJoinBackfillUs);
+        _handle = MiPlayRustCore.miplay_group_session_create(lateJoinBackfillUs);
         if (_handle == IntPtr.Zero)
         {
-            throw new InvalidOperationException("Failed to create Rust MiPlayMultiRoomHub.");
+            throw new InvalidOperationException("Failed to create Rust MiPlayGroupSession.");
         }
     }
 
@@ -1775,7 +1795,7 @@ public sealed class MiPlayRustMultiRoomHub : IDisposable
         get
         {
             if (_handle == IntPtr.Zero) return 0;
-            return (int)MiPlayRustCore.miplay_hub_member_count(_handle);
+            return (int)MiPlayRustCore.miplay_group_session_member_count(_handle);
         }
     }
 
@@ -1792,7 +1812,7 @@ public sealed class MiPlayRustMultiRoomHub : IDisposable
         var bytes = bindAddress.GetAddressBytes();
         if (bytes.Length != 4) throw new NotSupportedException("IPv4 only.");
         var ipBe = BinaryPrimitives.ReadUInt32BigEndian(bytes);
-        var rc = MiPlayRustCore.miplay_hub_add_member(
+        var rc = MiPlayRustCore.miplay_group_session_add_member(
             _handle,
             memberId,
             ipBe,
@@ -1802,7 +1822,7 @@ public sealed class MiPlayRustMultiRoomHub : IDisposable
             requestedControlPort,
             out var ctrlPort,
             out var timerPort);
-        if (rc != 0) throw new InvalidOperationException($"Rust miplay_hub_add_member failed with code {rc}.");
+        if (rc != 0) throw new InvalidOperationException($"Rust miplay_group_session_add_member failed with code {rc}.");
         return (ctrlPort, timerPort);
     }
 
@@ -1813,81 +1833,102 @@ public sealed class MiPlayRustMultiRoomHub : IDisposable
         var bytes = receiverAddress.GetAddressBytes();
         if (bytes.Length != 4) throw new NotSupportedException("IPv4 only.");
         var ipBe = BinaryPrimitives.ReadUInt32BigEndian(bytes);
-        var rc = MiPlayRustCore.miplay_hub_connect_member_control(_handle, memberId, ipBe, checked((ushort)controlPort));
-        if (rc != 0) throw new InvalidOperationException($"Rust miplay_hub_connect_member_control failed with code {rc}.");
+        var rc = MiPlayRustCore.miplay_group_session_connect_member_control(_handle, memberId, ipBe, checked((ushort)controlPort));
+        if (rc != 0) throw new InvalidOperationException($"Rust miplay_group_session_connect_member_control failed with code {rc}.");
     }
 
     public void RemoveMember(ulong memberId)
     {
-        if (_handle != IntPtr.Zero) MiPlayRustCore.miplay_hub_remove_member(_handle, memberId);
+        if (_handle != IntPtr.Zero) MiPlayRustCore.miplay_group_session_remove_member(_handle, memberId);
     }
 
     public MiPlayRustEngineState GetMemberState(ulong memberId)
     {
         ThrowIfDisposed();
-        return (MiPlayRustEngineState)MiPlayRustCore.miplay_hub_member_state(_handle, memberId);
+        return (MiPlayRustEngineState)MiPlayRustCore.miplay_group_session_member_state(_handle, memberId);
+    }
+
+    internal void AttachLive(ulong id, uint channel, MiPlayRustStreamEngine engine, ulong firstPtsUs)
+    {
+        ThrowIfDisposed();
+        engine.AttachLive(_handle, id, channel, firstPtsUs);
+    }
+
+    internal IntPtr DetachLive(ulong id)
+    {
+        ThrowIfDisposed();
+        return MiPlayRustCore.miplay_group_session_detach_live(_handle, id);
+    }
+
+    internal int BroadcastLive(ulong id, byte[] bytes, ulong ptsUs, uint samples, bool privateInput)
+    {
+        ThrowIfDisposed();
+        var rc = MiPlayRustCore.miplay_group_session_broadcast_live(
+            _handle, id, bytes, (nuint)bytes.Length, ptsUs, samples, privateInput ? 1u : 0u);
+        if (rc < 0) throw new InvalidOperationException($"MiPlay live broadcast failed ({rc}).");
+        return rc;
     }
 
     public int BroadcastAdts(byte[] adts, ulong ptsUs)
     {
         ArgumentNullException.ThrowIfNull(adts);
         ThrowIfDisposed();
-        return MiPlayRustCore.miplay_hub_broadcast_adts(_handle, adts, (nuint)adts.Length, ptsUs);
+        return MiPlayRustCore.miplay_group_session_broadcast_adts(_handle, adts, (nuint)adts.Length, ptsUs);
     }
 
     public int BroadcastPcm16(byte[] pcm16Le, int sampleRate, ulong ptsUs)
     {
         ArgumentNullException.ThrowIfNull(pcm16Le);
         ThrowIfDisposed();
-        return MiPlayRustCore.miplay_hub_broadcast_pcm16(_handle, pcm16Le, (nuint)pcm16Le.Length, (uint)sampleRate, ptsUs);
+        return MiPlayRustCore.miplay_group_session_broadcast_pcm16(_handle, pcm16Le, (nuint)pcm16Le.Length, (uint)sampleRate, ptsUs);
     }
 
     public void PauseAll()
     {
-        if (_handle != IntPtr.Zero) MiPlayRustCore.miplay_hub_pause_all(_handle);
+        if (_handle != IntPtr.Zero) MiPlayRustCore.miplay_group_session_pause_all(_handle);
     }
 
     public void ResumeAll()
     {
-        if (_handle != IntPtr.Zero) MiPlayRustCore.miplay_hub_resume_all(_handle);
+        if (_handle != IntPtr.Zero) MiPlayRustCore.miplay_group_session_resume_all(_handle);
     }
 
     public void StopAll()
     {
-        if (_handle != IntPtr.Zero) MiPlayRustCore.miplay_hub_stop_all(_handle);
+        if (_handle != IntPtr.Zero) MiPlayRustCore.miplay_group_session_stop_all(_handle);
     }
 
     public int UpdateTimeOffsetAll(ulong offsetUs)
     {
         ThrowIfDisposed();
-        return MiPlayRustCore.miplay_hub_update_time_offset_all(_handle, offsetUs);
+        return MiPlayRustCore.miplay_group_session_update_time_offset_all(_handle, offsetUs);
     }
 
     public void SetMemberVolume(ulong memberId, int volume)
     {
         if (volume is < 0 or > 100) throw new ArgumentOutOfRangeException(nameof(volume));
         ThrowIfDisposed();
-        var rc = MiPlayRustCore.miplay_hub_set_member_volume(_handle, memberId, (uint)volume);
-        if (rc != 0) throw new InvalidOperationException($"Rust miplay_hub_set_member_volume failed with code {rc}.");
+        var rc = MiPlayRustCore.miplay_group_session_set_member_volume(_handle, memberId, (uint)volume);
+        if (rc != 0) throw new InvalidOperationException($"Rust miplay_group_session_set_member_volume failed with code {rc}.");
     }
 
     public MiPlayRustEngineStats GetMemberStats(ulong memberId)
     {
         ThrowIfDisposed();
-        var rc = MiPlayRustCore.miplay_hub_get_member_stats(_handle, memberId, out var stats);
-        if (rc != 0) throw new InvalidOperationException($"Rust miplay_hub_get_member_stats failed with code {rc}.");
+        var rc = MiPlayRustCore.miplay_group_session_get_member_stats(_handle, memberId, out var stats);
+        if (rc != 0) throw new InvalidOperationException($"Rust miplay_group_session_get_member_stats failed with code {rc}.");
         return stats;
     }
 
     private void ThrowIfDisposed()
     {
-        if (_handle == IntPtr.Zero) throw new ObjectDisposedException(nameof(MiPlayRustMultiRoomHub));
+        if (_handle == IntPtr.Zero) throw new ObjectDisposedException(nameof(MiPlayRustGroupSession));
     }
 
     public void Dispose()
     {
         var h = Interlocked.Exchange(ref _handle, IntPtr.Zero);
-        if (h != IntPtr.Zero) MiPlayRustCore.miplay_hub_destroy(h);
+        if (h != IntPtr.Zero) MiPlayRustCore.miplay_group_session_destroy(h);
     }
 }
 

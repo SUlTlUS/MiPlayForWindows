@@ -17,7 +17,7 @@ public sealed class MiPlayRustCoreInteropTests
     public void RustCore_LoadsAndReportsAbiVersion()
     {
         Assert.True(MiPlayRustCore.IsAvailable);
-        Assert.Equal(0x0001_0000u, MiPlayRustCore.GetAbiVersion());
+        Assert.Equal(0x0002_0000u, MiPlayRustCore.GetAbiVersion());
     }
 
     [Fact]
@@ -194,9 +194,11 @@ public sealed class MiPlayRustCoreInteropTests
         engine.Stop();
     }
 
-    [Fact]
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
     [Trait("Category", "LocalOnly")]
-    public async Task RustSessionRunner_EndToEnd_ControlAndV2LpcmStreamingWithPauseResumeVolume()
+    public async Task RustSessionRunner_EndToEnd_ControlAndV2LpcmStreamingWithPauseResumeVolume(bool useHub)
     {
         using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(15));
         using var ctrlListener = new TcpListener(IPAddress.Parse("127.0.0.2"), 0);
@@ -320,7 +322,8 @@ public sealed class MiPlayRustCoreInteropTests
             advertiseV2: true,
             preference: MiPlayAudioCodecPreference.AutoPreferLowLatency,
             bindAddressOverride: IPAddress.Loopback,
-            enableSmtcSync: false);
+            enableSmtcSync: false,
+            sharedCaptureHub: useHub ? new MiPlaySharedPcmCaptureHub(new SyntheticToneCatalog()) : null);
         await using var transmitter = new MiPlaySystemAudioTransmitter(runner);
 
         var uri = new Uri($"http://127.0.0.2:{ctrlPort}/control");
@@ -400,17 +403,11 @@ public sealed class MiPlayRustCoreInteropTests
         server.Stop();
     }
 
-    [Fact]
-    [Trait("Category", "LocalOnly")]
-    public async Task RustCore_MultiRoomHub_BroadcastsAndReplaysHistoryOverFfi()
+    private static Task CompleteHandshakeAndReadTwoRtp(int port)
     {
-        using var hub = new MiPlayRustMultiRoomHub(250_000);
-        var (p1, _) = hub.AddMember(1, IPAddress.Loopback, advertiseV2: true, MiPlayAudioCodecPreference.AutoPreferLowLatency);
-        Assert.Equal(1, hub.MemberCount);
-
         const string m3Body = "wfd_audio_codecs_v2: 3 3 0\r\nwfd_video_formats: none\r\nwfd_client_rtp_ports: RTP/AVP/TCP;interleaved mode=play\r\n";
 
-        static Task CompleteHandshakeAndReadTwoRtp(int port) => Task.Run(() =>
+        return Task.Run(() =>
         {
             using var client = new TcpClient();
             client.Connect(IPAddress.Loopback, port);
@@ -486,6 +483,48 @@ public sealed class MiPlayRustCoreInteropTests
             Assert.Equal(33, ReadRtp()[1] & 0x7F);
             Assert.Equal(33, ReadRtp()[1] & 0x7F);
         });
+    }
+
+    [Theory]
+    [InlineData(AudioChannelRoute.Stereo, 2)]
+    [InlineData(AudioChannelRoute.LeftAsMono, 1)]
+    public async Task LiveGroupSessionSharesOnlyMatchingRoutesAndSurvivesProducerExit(AudioChannelRoute secondRoute, int fanout)
+    {
+        var capture = new MiPlaySharedPcmCaptureHub(new SyntheticToneCatalog());
+        using var first = new MiPlayRustStreamEngine(IPAddress.Loopback);
+        using var second = new MiPlayRustStreamEngine(IPAddress.Loopback);
+        first.Start();
+        second.Start();
+        var rx1 = CompleteHandshakeAndReadTwoRtp(first.ControlPort);
+        var rx2 = CompleteHandshakeAndReadTwoRtp(second.ControlPort);
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        while (first.GetStats().State != (uint)MiPlayRustEngineState.Streaming ||
+               second.GetStats().State != (uint)MiPlayRustEngineState.Streaming)
+            await Task.Delay(5, timeout.Token);
+
+        using var a = capture.AttachOutput(first, AudioChannelRoute.Stereo, 64_000);
+        var pcm = new byte[] { 0x34, 0x12, 0, 0, 0x78, 0x56, 0, 0 };
+        Assert.Equal(1, a.Send(pcm, 64_000, 2, false));
+        using var b = capture.AttachOutput(second, secondRoute, 32_000);
+        Assert.Equal(fanout, a.Send(pcm, 84_000, 2, false));
+        if (fanout == 1) Assert.Equal(1, b.Send(pcm, 32_000, 2, false));
+        await rx1.WaitAsync(timeout.Token);
+        a.Dispose();
+        Assert.Throws<ObjectDisposedException>(() => a.Send(pcm, 104_000, 2, false));
+        Assert.Equal(1, b.Send(pcm, 52_000, 2, false));
+        await rx2.WaitAsync(timeout.Token);
+        Assert.Equal(2UL, second.GetStats().AccessUnits);
+        b.Dispose();
+        Assert.True(second.GetClockAnchor().LastPtsUs > 32_000);
+    }
+
+    [Fact]
+    [Trait("Category", "LocalOnly")]
+    public async Task RustCore_GroupSession_BroadcastsAndReplaysHistoryOverFfi()
+    {
+        using var hub = new MiPlayRustGroupSession(250_000);
+        var (p1, _) = hub.AddMember(1, IPAddress.Loopback, advertiseV2: true, MiPlayAudioCodecPreference.AutoPreferLowLatency);
+        Assert.Equal(1, hub.MemberCount);
 
         var rx1 = CompleteHandshakeAndReadTwoRtp(p1);
         var deadline = DateTime.UtcNow.AddSeconds(5);
@@ -580,9 +619,11 @@ public sealed class MiPlayRustCoreInteropTests
         }
     }
 
-    [Fact]
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
     [Trait("Category", "LocalOnly")]
-    public async Task RustSessionRunner_EndToEnd_LegacyLx06AacPreWarmHotSwitchAndLatencyProbe()
+    public async Task RustSessionRunner_EndToEnd_LegacyLx06AacPreWarmHotSwitchAndLatencyProbe(bool useHub)
     {
         if (!OperatingSystem.IsWindows()) return;
 
@@ -692,7 +733,8 @@ public sealed class MiPlayRustCoreInteropTests
             controlPort: ctrlPort,
             advertiseV2: false,
             preference: MiPlayAudioCodecPreference.AacOnly,
-            bindAddressOverride: IPAddress.Loopback);
+            bindAddressOverride: IPAddress.Loopback,
+            sharedCaptureHub: useHub ? new MiPlaySharedPcmCaptureHub(new SyntheticToneCatalog()) : null);
         await using var transmitter = new MiPlaySystemAudioTransmitter(runner);
 
         var uri = new Uri($"http://127.0.0.2:{ctrlPort}/control");

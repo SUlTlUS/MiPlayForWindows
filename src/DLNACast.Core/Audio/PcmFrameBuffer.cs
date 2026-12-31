@@ -470,7 +470,7 @@ public sealed class PcmFrameBuffer : IAsyncDisposable
                     {
                         _latencyProbe = null;
                     }
-                    return CreateLiveFrame(probeFrame);
+                    return CreateLiveFrame(probeFrame) with { IsLatencyProbe = true };
                 }
                 if (capturedFrame is PcmFrameRead captured)
                 {
@@ -702,7 +702,7 @@ public sealed class PcmFrameBuffer : IAsyncDisposable
             {
                 _latencyProbe = null;
             }
-            frame = CreateLiveFrame(probeFrame);
+            frame = CreateLiveFrame(probeFrame) with { IsLatencyProbe = true };
             return true;
         }
         if (capturedFrame is PcmFrameRead captured)

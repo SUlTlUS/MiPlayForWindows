@@ -24,6 +24,65 @@ public sealed class MiPlaySharedPcmCaptureHub(IAudioSourceCatalog audioSources)
     private readonly List<Subscriber> _subscribers = [];
     private volatile Subscriber[] _subscriberSnapshot = [];
 
+    // One native hub per capture domain. All access to its mutable Rust handle
+    // is serialized here; network writes run on the native member workers.
+    private readonly Lock _mediaGate = new();
+    private MiPlayRustGroupSession? _media;
+    private ulong _nextMember;
+
+    internal LiveOutput AttachOutput(MiPlayRustStreamEngine engine, AudioChannelRoute route, ulong firstPtsUs)
+    {
+        lock (_mediaGate)
+        {
+            _media ??= new MiPlayRustGroupSession();
+            var id = ++_nextMember;
+            try
+            {
+                _media.AttachLive(id, (uint)route, engine, firstPtsUs);
+                return new LiveOutput(this, id);
+            }
+            catch
+            {
+                ReleaseEmptyHub();
+                throw;
+            }
+        }
+    }
+
+    private void ReleaseEmptyHub()
+    {
+        if (_media is not { MemberCount: 0 }) return;
+        _media.Dispose();
+        _media = null;
+    }
+
+    internal sealed class LiveOutput(MiPlaySharedPcmCaptureHub owner, ulong id) : IDisposable
+    {
+        private bool _disposed;
+
+        public int Send(byte[] bytes, ulong ptsUs, uint samples, bool privateInput)
+        {
+            lock (owner._mediaGate)
+            {
+                ObjectDisposedException.ThrowIf(_disposed, this);
+                return owner._media!.BroadcastLive(id, bytes, ptsUs, samples, privateInput);
+            }
+        }
+
+        public void Dispose()
+        {
+            IntPtr writer;
+            lock (owner._mediaGate)
+            {
+                if (_disposed) return;
+                _disposed = true;
+                writer = owner._media!.DetachLive(id);
+                owner.ReleaseEmptyHub();
+            }
+            if (writer != IntPtr.Zero) MiPlayRustCore.miplay_group_session_join_writer(writer);
+        }
+    }
+
     private SwitchableAudioCaptureSource? _capture;
     private PcmFrameBuffer? _ingestBuffer;
     private CaptureSelection? _activeSelection;
