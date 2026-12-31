@@ -77,6 +77,7 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
     private bool _updatingStereoMasterVolume;
     private double _stereoMasterVolume = 30;
     private int _stereoSelectionRevision;
+    private long _stopGeneration;
     private bool _isInitialized;
     private bool _isMiPlayPlaybackControlBusy;
     private bool _isCheckingForUpdates;
@@ -890,6 +891,7 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
 
     public async Task StopCastingAsync()
     {
+        Interlocked.Increment(ref _stopGeneration);
         IsBusy = true;
         try
         {
@@ -924,6 +926,16 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
 
     private async Task SetSpeakerOnlyPlaybackWhileCastingAsync(bool value)
     {
+        if (_engine.State.Protocol == CastProtocol.LocalSpeaker)
+        {
+            SetSpeakerOnlyPlayback(value);
+            StatusText = SystemLanguage.Select(
+                "已保存“仅音箱播放”设置（将在下次无线投送时生效）",
+                "Saved \"Speakers only\" preference (applies to the next wireless cast)");
+            NotifyCastStateChanged();
+            return;
+        }
+
         IsBusy = true;
         ErrorText = string.Empty;
         try
@@ -1058,6 +1070,15 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
 
     private void BeginProcessModeSwitch(bool processMode)
     {
+        if (IsCasting && _engine.State.Protocol == CastProtocol.LocalSpeaker)
+        {
+            ErrorText = SystemLanguage.Select(
+                "本机零延迟直出仅支持系统全部声音；请先停止本机直出后再切换音频来源模式。",
+                "0 ms PC direct pass-through only supports all system audio. Stop local pass-through before switching capture mode.");
+            ReconcileCaptureModeSelection();
+            return;
+        }
+
         if (processMode && _isSpeakerOnlyPlayback && !_engine.IsVirtualSpeakerAvailable)
         {
             ErrorText = WindowsLocalOutputManager.GetSingleAppDriverRequiredMessage();
@@ -1226,21 +1247,22 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
         }
         try
         {
-            var selectedUdns = Renderers.Where(r => r.IsSelected).Select(r => r.Udn).ToHashSet(StringComparer.OrdinalIgnoreCase);
             var leftUdns = Renderers.Where(r => r.IsLeftChannel).Select(r => r.Udn).ToHashSet(StringComparer.OrdinalIgnoreCase);
             var rightUdns = Renderers.Where(r => r.IsRightChannel).Select(r => r.Udn).ToHashSet(StringComparer.OrdinalIgnoreCase);
+            var stopGen = Volatile.Read(ref _stopGeneration);
             var devices = await _engine.DiscoverRenderersAsync(_lifetime.Token);
             RendererItemViewModel[] items = [];
             await RunOnUiAsync(() =>
             {
+                var stoppedDuringDiscovery = stopGen != Volatile.Read(ref _stopGeneration);
                 var replacement = new List<RendererItemViewModel>(devices.Count);
                 foreach (var device in devices)
                 {
                     var item = new RendererItemViewModel(device, _rendererVolumeAdapter, _engine.Logger, _lifetime.Token)
                     {
-                        IsSelected = !IsStereoSplitMode && selectedUdns.Contains(device.Udn),
-                        IsLeftChannel = IsStereoSplitMode && leftUdns.Contains(device.Udn),
-                        IsRightChannel = IsStereoSplitMode && rightUdns.Contains(device.Udn),
+                        IsSelected = !IsStereoSplitMode && !stoppedDuringDiscovery && _engine.HasActiveSession(device.Udn),
+                        IsLeftChannel = IsStereoSplitMode && !stoppedDuringDiscovery && leftUdns.Contains(device.Udn),
+                        IsRightChannel = IsStereoSplitMode && !stoppedDuringDiscovery && rightUdns.Contains(device.Udn),
                         IsStereoMode = IsStereoSplitMode,
                         IsSelectionEnabled = !IsBusy,
                     };
@@ -1260,7 +1282,8 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
                 _renderers.ReplaceAll(replacement);
                 items = [.. replacement];
                 NotifyRendererSelectionChanged();
-                if (updateDiscoveryStatus)
+                NotifyCastStateChanged();
+                if (!IsCasting)
                 {
                     StatusText = Renderers.Count == 0
                         ? SystemLanguage.Select("未找到 DLNA MediaRenderer", "No DLNA MediaRenderer found")
@@ -1338,6 +1361,22 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
         try
         {
             if (revision != Volatile.Read(ref _stereoSelectionRevision) || !IsStereoSplitMode) return;
+            var stopGen = Volatile.Read(ref _stopGeneration);
+            var invalidLocalStereo = Renderers
+                .Where(r => IsLocalSpeaker(r.Device) && (r.IsLeftChannel || r.IsRightChannel))
+                .ToArray();
+            if (invalidLocalStereo.Length > 0)
+            {
+                foreach (var localVm in invalidLocalStereo)
+                {
+                    ClearRendererAssignment(localVm);
+                }
+                ErrorText = SystemLanguage.Select(
+                    "立体声拆分模式暂不支持混入本机扬声器。",
+                    "Stereo split mode does not support local PC speakers.");
+                return;
+            }
+
             var leftRenderers = Renderers.Where(r => r.IsLeftChannel).ToArray();
             var rightRenderers = Renderers.Where(r => r.IsRightChannel).ToArray();
             if (leftRenderers.Length == 0 || rightRenderers.Length == 0)
@@ -1379,6 +1418,12 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
             }
             var selection = CreateCaptureSelection(IsProcessMode, SelectedSource);
             var miPlayFlags = await Task.WhenAll(targets.Select(t => ProbeMiPlaySupportAsync(t.Renderer, _lifetime.Token)));
+            if (revision != Volatile.Read(ref _stereoSelectionRevision) ||
+                stopGen != Volatile.Read(ref _stopGeneration) ||
+                !IsStereoSplitMode)
+            {
+                return;
+            }
             var useMiPlayGroup = miPlayFlags.Length > 0 && miPlayFlags.All(supported => supported);
             var offset = TimeSpan.FromMilliseconds(_miPlayTimeOffsetMilliseconds);
             CastTargetResult[] results;
@@ -1391,6 +1436,12 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
             else if (useMiPlayGroup)
             {
                 if (_engine.GetActiveSessionCount() > 0) await _engine.StopAllAsync();
+                if (revision != Volatile.Read(ref _stereoSelectionRevision) ||
+                    stopGen != Volatile.Read(ref _stopGeneration) ||
+                    !IsStereoSplitMode)
+                {
+                    return;
+                }
                 results = await _engine.StartMiPlayGroupAsync(
                     targets,
                     selection,
@@ -1402,7 +1453,18 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
             else
             {
                 if (_engine.GetActiveSessionCount() > 0) await _engine.StopAllAsync();
+                if (revision != Volatile.Read(ref _stereoSelectionRevision) ||
+                    stopGen != Volatile.Read(ref _stopGeneration) ||
+                    !IsStereoSplitMode)
+                {
+                    return;
+                }
                 results = await _engine.StartDlnaTargetsAsync(targets, selection, _settings.AllowMp3Fallback, IsSpeakerOnlyPlayback, _lifetime.Token);
+            }
+
+            if (stopGen != Volatile.Read(ref _stopGeneration))
+            {
+                return;
             }
 
             var failures = results.Where(r => r.Error is not null).ToArray();
@@ -1447,8 +1509,9 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
     private async Task StartRendererAsync(RendererItemViewModel renderer)
     {
         if (_engine.HasActiveSession(renderer.Udn)) return;
+        var isLocal = IsLocalSpeaker(renderer.Device);
         RefreshNetworkStatus();
-        if (!IsPrivateNetwork)
+        if (!isLocal && !IsPrivateNetwork)
         {
             ErrorText = SystemLanguage.Select("请先把家庭 Wi-Fi 设为“专用网络”，再开始投送。", "Set your home Wi-Fi to a Private network before casting.");
             SetRendererSelected(renderer, false);
@@ -1461,6 +1524,7 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
             return;
         }
 
+        var stopGen = Volatile.Read(ref _stopGeneration);
         IsBusy = true;
         ErrorText = string.Empty;
         try
@@ -1471,8 +1535,14 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
                 if (liveDefault is not null) SetSelectedSource(liveDefault);
             }
             var selection = CreateCaptureSelection(IsProcessMode, SelectedSource);
-            var useMiPlay = await ProbeMiPlaySupportAsync(renderer.Device, _lifetime.Token);
-            var protocol = useMiPlay ? CastProtocol.MiPlay : CastProtocol.Dlna;
+            var useMiPlay = !isLocal && await ProbeMiPlaySupportAsync(renderer.Device, _lifetime.Token);
+            if (stopGen != Volatile.Read(ref _stopGeneration) || !renderer.IsSelected)
+            {
+                return;
+            }
+            var protocol = isLocal
+                ? CastProtocol.LocalSpeaker
+                : (useMiPlay ? CastProtocol.MiPlay : CastProtocol.Dlna);
             var result = await _engine.StartSingleTargetAsync(
                 protocol,
                 new CastTargetRequest(renderer.Device),
@@ -1483,15 +1553,34 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
                 MiPlayAudioCodecPreference.AutoPreferLowLatency,
                 _lifetime.Token);
             if (result.Error is not null) throw result.Error;
-
-            _settings = _settings with
+            if (stopGen != Volatile.Read(ref _stopGeneration) || !_engine.HasActiveSession(renderer.Udn))
             {
-                LastRendererUdn = renderer.Udn,
-                CaptureMode = IsProcessMode ? "Process" : "SystemMix",
-                LastSourceId = SelectedSource.Id,
-                TransportMode = useMiPlay ? "MiPlay" : "DLNA"
-            };
-            await _engine.SettingsStore.SaveAsync(_settings, _lifetime.Token);
+                return;
+            }
+
+            if (!isLocal)
+            {
+                foreach (var localVm in Renderers.Where(r => IsLocalSpeaker(r.Device) && r.IsSelected).ToArray())
+                {
+                    SetRendererSelected(localVm, false);
+                }
+
+                _settings = _settings with
+                {
+                    LastRendererUdn = renderer.Udn,
+                    CaptureMode = IsProcessMode ? "Process" : "SystemMix",
+                    LastSourceId = SelectedSource.Id,
+                    TransportMode = useMiPlay ? "MiPlay" : "DLNA"
+                };
+                try
+                {
+                    await _engine.SettingsStore.SaveAsync(_settings, _lifetime.Token);
+                }
+                catch (Exception saveEx)
+                {
+                    _engine.Logger.Error("Failed to persist last cast settings after successful start", saveEx);
+                }
+            }
             var count = _engine.GetActiveSessionCount();
             StatusText = count == 1
                 ? GetSingleRendererStatusText(renderer)
@@ -1543,8 +1632,16 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
         }
     }
 
+    private static bool IsLocalSpeaker(RendererDevice device) =>
+        device.Udn.StartsWith("local:", StringComparison.OrdinalIgnoreCase);
+
     private async Task<bool> ProbeMiPlaySupportAsync(RendererDevice device, CancellationToken cancellationToken)
     {
+        if (IsLocalSpeaker(device))
+        {
+            return false;
+        }
+
         if (device.Udn.StartsWith("miplay:", StringComparison.OrdinalIgnoreCase))
         {
             return true;
@@ -1804,6 +1901,10 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
 
         OnPropertyChanged(nameof(ActiveCastSpeakersVisibility));
         UpdateCastSummaryMetrics(snapshots);
+        if (snapshots.Count > 0 && snapshots.All(s => s.Protocol == CastProtocol.LocalSpeaker))
+        {
+            ProfileText = SystemLanguage.Select("本机原生直出", "Native direct");
+        }
     }
 
     private void UpdateCastSummaryMetrics(IReadOnlyList<ActiveCastSpeakerStatus> snapshots)
@@ -1821,9 +1922,11 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
         var sourceName = _isProcessMode
             ? (_selectedSource?.DisplayName ?? SystemLanguage.Select("应用音频", "App audio"))
             : SystemLanguage.Select("系统全部声音", "All system audio");
-        var outputMode = _isSpeakerOnlyPlayback
-            ? SystemLanguage.Select("仅音箱播放", "Speakers only")
-            : SystemLanguage.Select("电脑同步发声", "PC audio on");
+        var outputMode = snapshots.All(s => s.Protocol == CastProtocol.LocalSpeaker)
+            ? SystemLanguage.Select("本机原生直出", "Native PC direct")
+            : (_isSpeakerOnlyPlayback
+                ? SystemLanguage.Select("仅音箱播放", "Speakers only")
+                : SystemLanguage.Select("电脑同步发声", "PC audio on"));
         CastSummarySubtitleText = SystemLanguage.Select(
             $"来源：{sourceName} · {outputMode}",
             $"Source: {sourceName} · {outputMode}");
@@ -2172,7 +2275,7 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
                     nextDiscoveryRetryAt = DateTimeOffset.UtcNow + discoveryRetry;
                     continue;
                 }
-                if (IsCasting || Renderers.Count > 0)
+                if (IsCasting || Renderers.Any(r => !IsLocalSpeaker(r.Device)))
                 {
                     discoveryRetry = initialDiscoveryRetry;
                     nextDiscoveryRetryAt = DateTimeOffset.UtcNow + discoveryRetry;

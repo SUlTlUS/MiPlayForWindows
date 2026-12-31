@@ -126,6 +126,11 @@ public sealed class ActiveCastSpeakerItemViewModel : INotifyPropertyChanged
 
     public static string FormatMetricsText(ActiveCastSpeakerStatus status)
     {
+        if (status.Protocol == CastProtocol.LocalSpeaker)
+        {
+            return SystemLanguage.Select("原生直出 · 0 毫秒额外延迟", "Native direct · 0 ms extra latency");
+        }
+
         if (status.Protocol == CastProtocol.MiPlay)
         {
             var latencyPart = status.ReceiverLatencyMilliseconds is int lat

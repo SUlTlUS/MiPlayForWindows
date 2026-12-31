@@ -64,6 +64,7 @@ public sealed class RendererItemViewModel(
         set
         {
             if (!SetField(ref _isSelected, value)) return;
+            if (!IsAssigned) CancelPendingVolumeUpdate();
             OnPropertyChanged(nameof(IsAssigned));
             OnPropertyChanged(nameof(CanAdjustVolume));
             SelectionChanged?.Invoke(this, EventArgs.Empty);
@@ -82,6 +83,7 @@ public sealed class RendererItemViewModel(
                 OnPropertyChanged(nameof(CanAdjustRightChannelVolume));
             }
             if (!SetField(ref _isLeftChannel, value)) return;
+            if (!IsAssigned) CancelPendingVolumeUpdate();
             OnPropertyChanged(nameof(IsAssigned));
             OnPropertyChanged(nameof(CanAdjustVolume));
             OnPropertyChanged(nameof(CanAdjustLeftChannelVolume));
@@ -101,6 +103,7 @@ public sealed class RendererItemViewModel(
                 OnPropertyChanged(nameof(CanAdjustLeftChannelVolume));
             }
             if (!SetField(ref _isRightChannel, value)) return;
+            if (!IsAssigned) CancelPendingVolumeUpdate();
             OnPropertyChanged(nameof(IsAssigned));
             OnPropertyChanged(nameof(CanAdjustVolume));
             OnPropertyChanged(nameof(CanAdjustRightChannelVolume));
@@ -177,6 +180,13 @@ public sealed class RendererItemViewModel(
         {
             _updatingVolume = false;
         }
+    }
+
+    private void CancelPendingVolumeUpdate()
+    {
+        _volumeDebounce?.Cancel();
+        _volumeDebounce?.Dispose();
+        _volumeDebounce = null;
     }
 
     private void DebounceVolumeUpdate()

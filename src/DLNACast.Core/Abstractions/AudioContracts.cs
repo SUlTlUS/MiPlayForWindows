@@ -32,6 +32,8 @@ public interface ILocalOutputCapabilities
     bool IsVirtualSpeakerAvailable { get; }
     string? PreferredSilentOutputEndpointId { get; set; }
     string? ResolvedVirtualSpeakerName { get; }
+    bool IsEndpointMutedByLease(string endpointId) => false;
+    string? SavedPhysicalDefaultEndpointId => null;
 }
 
 public interface ISwitchableLocalOutputManager : ILocalOutputManager
