@@ -26,12 +26,14 @@ public sealed class CastEngine : ICastEngine
     private readonly bool _ownsDiscovery;
     private readonly bool _ownsController;
     private readonly bool _usesLegacySharedMiPlaySession;
+    private readonly Func<string?> _defaultPhysicalOutputEndpointIdProvider;
 
     private readonly Lock _sessionGate = new();
     private readonly SemaphoreSlim _groupGate = new(1, 1);
     private readonly ConcurrentDictionary<string, SemaphoreSlim> _targetStartGates = new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<string, DlnaSessionHandle> _dlnaSessions = new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<string, MiPlaySessionHandle> _miPlaySessions = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<string, LocalSpeakerSessionHandle> _localSpeakerSessions = new(StringComparer.OrdinalIgnoreCase);
     private readonly HashSet<string> _recoveringMiPlayMembers = new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<string, PendingMiPlayRejoin> _pendingMiPlayRejoins = new(StringComparer.OrdinalIgnoreCase);
 
@@ -46,6 +48,7 @@ public sealed class CastEngine : ICastEngine
     private IReadOnlyList<RendererDevice> _renderers = [];
     private IReadOnlyList<AudioSourceItem> _audioSources = [];
     private long _lifecycleGeneration;
+    private int _wirelessMuteGuardCount;
     private int _disposed;
 
     public CastEngine(
@@ -59,7 +62,8 @@ public sealed class CastEngine : ICastEngine
         AppLogger logger,
         bool ownsDiscovery = false,
         bool ownsController = false,
-        bool usesLegacySharedMiPlaySession = true)
+        bool usesLegacySharedMiPlaySession = true,
+        Func<string?>? defaultPhysicalOutputEndpointIdProvider = null)
     {
         _audioCatalog = audioCatalog ?? throw new ArgumentNullException(nameof(audioCatalog));
         _discovery = discovery ?? throw new ArgumentNullException(nameof(discovery));
@@ -72,15 +76,20 @@ public sealed class CastEngine : ICastEngine
         _ownsDiscovery = ownsDiscovery;
         _ownsController = ownsController;
         _usesLegacySharedMiPlaySession = usesLegacySharedMiPlaySession;
+        _defaultPhysicalOutputEndpointIdProvider = defaultPhysicalOutputEndpointIdProvider
+            ?? WindowsLocalOutputManager.TryGetDefaultPhysicalOutputEndpointId;
 
         if (_discovery is RendererDiscoveryService concreteDiscovery)
         {
             concreteDiscovery.SetActiveMiPlayAddressPredicate(IsActiveMiPlayAddress);
+            concreteDiscovery.SetSavedPhysicalDefaultEndpointIdProvider(() =>
+                _localOutputs is ILocalOutputCapabilities caps ? caps.SavedPhysicalDefaultEndpointId : null);
         }
 
         if (_controller is RendererController concreteController)
         {
             concreteController.SetActiveMiPlayVolumeLookup(GetActiveMiPlayVolumeBridge);
+            concreteController.SetLocalEndpointMutedByCastPredicate(IsLocalEndpointMutedByCast);
         }
     }
 
@@ -128,17 +137,25 @@ public sealed class CastEngine : ICastEngine
                 var activeMiPlay = _miPlaySessions.Values
                     .Where(s => s.Transmitter.IsActive)
                     .Select(s => s.Device.Udn);
-                var activeUdns = activeDlna.Concat(activeMiPlay).Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
+                var activeLocal = _localSpeakerSessions.Values
+                    .Select(s => s.Device.Udn);
+                var activeUdns = activeDlna.Concat(activeMiPlay).Concat(activeLocal).Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
                 var controls = SelectMiPlayPlaybackControls(_miPlaySessions.Values);
                 var allPaused = controls.Count > 0 && controls.All(s => s.Transmitter.ReceiverPaused);
+                var transportLabel = _activeProtocol switch
+                {
+                    CastProtocol.MiPlay => $"MiPlay ({_activeCodecPreference})",
+                    CastProtocol.LocalSpeaker => "Local Direct",
+                    _ => "DLNA",
+                };
                 return new CastEngineStateSnapshot(
                     _activeProtocol,
                     activeUdns.Length > 0,
-                    _isSpeakerOnlyPlayback,
+                    _activeProtocol == CastProtocol.LocalSpeaker ? false : _isSpeakerOnlyPlayback,
                     _miPlayTimeOffsetMilliseconds,
                     allPaused,
                     activeUdns,
-                    _activeProtocol == CastProtocol.MiPlay ? $"MiPlay ({_activeCodecPreference})" : "DLNA");
+                    transportLabel);
             }
         }
     }
@@ -159,6 +176,28 @@ public sealed class CastEngine : ICastEngine
     {
         var found = await _discovery.SearchAsync(cancellationToken).ConfigureAwait(false);
         _renderers = found;
+        var currentDefaultPhysicalId = _defaultPhysicalOutputEndpointIdProvider();
+        var removedStaleLocal = false;
+        lock (_sessionGate)
+        {
+            if (_localSpeakerSessions.Count > 0)
+            {
+                var staleUdns = _localSpeakerSessions.Keys
+                    .Where(udn =>
+                        string.IsNullOrWhiteSpace(currentDefaultPhysicalId) ||
+                        !string.Equals(udn["local:".Length..], currentDefaultPhysicalId, StringComparison.OrdinalIgnoreCase))
+                    .ToArray();
+                foreach (var udn in staleUdns)
+                {
+                    _localSpeakerSessions.Remove(udn);
+                    removedStaleLocal = true;
+                }
+            }
+        }
+        if (removedStaleLocal)
+        {
+            RaiseStateChanged();
+        }
         return found;
     }
 
@@ -171,17 +210,36 @@ public sealed class CastEngine : ICastEngine
     {
         ArgumentNullException.ThrowIfNull(targets);
         ArgumentNullException.ThrowIfNull(selection);
+        long startGen;
         lock (_sessionGate)
         {
+            startGen = Volatile.Read(ref _lifecycleGeneration);
             _activeProtocol = CastProtocol.Dlna;
             _isSpeakerOnlyPlayback = speakerOnly;
         }
 
-        var tasks = targets.Select(target =>
-            StartDlnaTargetInternalAsync(target.Renderer, selection, allowMp3Fallback, speakerOnly, target.ChannelRoute, cancellationToken));
-        var results = await Task.WhenAll(tasks).ConfigureAwait(false);
-        RaiseStateChanged();
-        return results;
+        var trackMuteGuard = false;
+        try
+        {
+            trackMuteGuard = speakerOnly && !IsVirtualSpeakerAvailable;
+            if (trackMuteGuard) Interlocked.Increment(ref _wirelessMuteGuardCount);
+            var tasks = targets.Select(target =>
+                StartDlnaTargetInternalAsync(target.Renderer, selection, allowMp3Fallback, speakerOnly, target.ChannelRoute, cancellationToken));
+            var results = await Task.WhenAll(tasks).ConfigureAwait(false);
+            ReconcileLocalDirectPassThroughAfterNetworkStart(results.Any(r => r.Error is null), startGen);
+            RaiseStateChanged();
+            return results;
+        }
+        catch
+        {
+            ReconcileLocalDirectPassThroughAfterNetworkStart(false, startGen);
+            RaiseStateChanged();
+            throw;
+        }
+        finally
+        {
+            if (trackMuteGuard) Interlocked.Decrement(ref _wirelessMuteGuardCount);
+        }
     }
 
     public async Task<CastTargetResult> StartSingleTargetAsync(
@@ -197,37 +255,66 @@ public sealed class CastEngine : ICastEngine
         ArgumentNullException.ThrowIfNull(target);
         ArgumentNullException.ThrowIfNull(selection);
 
+        if (protocol == CastProtocol.LocalSpeaker || IsLocalSpeakerDevice(target.Renderer))
+        {
+            var localResult = StartLocalDirectPassThrough(target.Renderer, selection, target.ChannelRoute, cancellationToken);
+            RaiseStateChanged();
+            return localResult;
+        }
+
+        long startGen;
+        bool hadLocalDirect;
         lock (_sessionGate)
         {
+            startGen = Volatile.Read(ref _lifecycleGeneration);
+            hadLocalDirect = _localSpeakerSessions.Count > 0;
             _activeProtocol = protocol;
             _isSpeakerOnlyPlayback = speakerOnly;
             _miPlayTimeOffsetMilliseconds = miPlayTimeOffset.TotalMilliseconds;
             _activeCodecPreference = codecPreference;
         }
 
-        var result = protocol == CastProtocol.MiPlay
-            ? await StartMiPlayTargetInternalAsync(
-                target.Renderer,
-                selection,
-                speakerOnly,
-                miPlayTimeOffset,
-                target.ChannelRoute,
-                sharedAudioSession: null,
-                preAcquiredLocalOutputLease: null,
-                originalSelection: selection,
-                encoderPath: null,
-                waitUntilReady: false,
-                cancellationToken).ConfigureAwait(false)
-            : await StartDlnaTargetInternalAsync(
-                target.Renderer,
-                selection,
-                allowMp3Fallback,
-                speakerOnly,
-                target.ChannelRoute,
-                cancellationToken).ConfigureAwait(false);
+        var trackMuteGuard = false;
+        try
+        {
+            trackMuteGuard = speakerOnly && !IsVirtualSpeakerAvailable;
+            if (trackMuteGuard) Interlocked.Increment(ref _wirelessMuteGuardCount);
+            var result = protocol == CastProtocol.MiPlay
+                ? await StartMiPlayTargetInternalAsync(
+                    target.Renderer,
+                    selection,
+                    speakerOnly,
+                    miPlayTimeOffset,
+                    target.ChannelRoute,
+                    sharedAudioSession: null,
+                    preAcquiredLocalOutputLease: null,
+                    originalSelection: selection,
+                    encoderPath: null,
+                    waitUntilReady: hadLocalDirect,
+                    cancellationToken,
+                    expectedGeneration: startGen).ConfigureAwait(false)
+                : await StartDlnaTargetInternalAsync(
+                    target.Renderer,
+                    selection,
+                    allowMp3Fallback,
+                    speakerOnly,
+                    target.ChannelRoute,
+                    cancellationToken).ConfigureAwait(false);
 
-        RaiseStateChanged();
-        return result;
+            ReconcileLocalDirectPassThroughAfterNetworkStart(result.Error is null, startGen);
+            RaiseStateChanged();
+            return result;
+        }
+        catch
+        {
+            ReconcileLocalDirectPassThroughAfterNetworkStart(false, startGen);
+            RaiseStateChanged();
+            throw;
+        }
+        finally
+        {
+            if (trackMuteGuard) Interlocked.Decrement(ref _wirelessMuteGuardCount);
+        }
     }
 
     public async Task<CastTargetResult[]> StartMiPlayGroupAsync(
@@ -242,151 +329,216 @@ public sealed class CastEngine : ICastEngine
         ArgumentNullException.ThrowIfNull(selection);
         if (targets.Count == 0) return [];
 
+        long startGen;
         lock (_sessionGate)
         {
+            startGen = Volatile.Read(ref _lifecycleGeneration);
             _activeProtocol = CastProtocol.MiPlay;
             _isSpeakerOnlyPlayback = speakerOnly;
             _miPlayTimeOffsetMilliseconds = timeOffset.TotalMilliseconds;
             _activeCodecPreference = codecPreference;
         }
 
-        if (targets.Count == 1)
-        {
-            var single = await StartMiPlayTargetInternalAsync(
-                targets[0].Renderer,
-                selection,
-                speakerOnly,
-                timeOffset,
-                targets[0].ChannelRoute,
-                sharedAudioSession: null,
-                preAcquiredLocalOutputLease: null,
-                originalSelection: selection,
-                encoderPath: null,
-                waitUntilReady: true,
-                cancellationToken).ConfigureAwait(false);
-            RaiseStateChanged();
-            return [single];
-        }
-
-        var localOutputLeases = new ILocalOutputLease?[targets.Count];
-        MiPlaySharedAudioSession? sharedCapture = null;
+        var trackMuteGuard = false;
         try
         {
-            var captureSelection = selection;
-            if (speakerOnly)
+            trackMuteGuard = speakerOnly && !IsVirtualSpeakerAvailable;
+            if (trackMuteGuard) Interlocked.Increment(ref _wirelessMuteGuardCount);
+            if (targets.Count == 1)
             {
-                for (var index = 0; index < targets.Count; index++)
-                {
-                    localOutputLeases[index] = await _localOutputs.RouteForCastAsync(selection, cancellationToken)
-                        .ConfigureAwait(false);
-                }
-                captureSelection = localOutputLeases[0]!.CaptureSelection;
-                if (localOutputLeases.Any(lease =>
-                        lease is null || !Equals(lease.CaptureSelection, captureSelection)))
-                {
-                    throw new InvalidOperationException(
-                        "A MiPlay stereo group must capture one common routed output.");
-                }
+                var single = await StartMiPlayTargetInternalAsync(
+                    targets[0].Renderer,
+                    selection,
+                    speakerOnly,
+                    timeOffset,
+                    targets[0].ChannelRoute,
+                    sharedAudioSession: null,
+                    preAcquiredLocalOutputLease: null,
+                    originalSelection: selection,
+                    encoderPath: null,
+                    waitUntilReady: true,
+                    cancellationToken,
+                    expectedGeneration: startGen).ConfigureAwait(false);
+                ReconcileLocalDirectPassThroughAfterNetworkStart(single.Error is null, startGen);
+                RaiseStateChanged();
+                return [single];
             }
 
-            var encoderPath = MiPlayMediaFoundationAacEncoder.ResolvePreferredEncoderPath();
-            if (!_usesLegacySharedMiPlaySession)
+            var localOutputLeases = new ILocalOutputLease?[targets.Count];
+            MiPlaySharedAudioSession? sharedCapture = null;
+            try
             {
-                var groupSync = new MiPlayPairSynchronization(targets.Count);
-                var rustStartTasks = new Task<CastTargetResult>[targets.Count];
+                var captureSelection = selection;
+                if (speakerOnly)
+                {
+                    for (var index = 0; index < targets.Count; index++)
+                    {
+                        localOutputLeases[index] = await _localOutputs.RouteForCastAsync(selection, cancellationToken)
+                            .ConfigureAwait(false);
+                    }
+                    if (Volatile.Read(ref _lifecycleGeneration) != startGen || Volatile.Read(ref _disposed) != 0)
+                    {
+                        foreach (var lease in localOutputLeases)
+                        {
+                            if (lease is not null) await lease.DisposeAsync().ConfigureAwait(false);
+                        }
+                        return targets.Select(t => new CastTargetResult(t.Renderer.Udn, t.Renderer.FriendlyName, null)).ToArray();
+                    }
+                    captureSelection = localOutputLeases[0]!.CaptureSelection;
+                    if (localOutputLeases.Any(lease =>
+                            lease is null || !Equals(lease.CaptureSelection, captureSelection)))
+                    {
+                        throw new InvalidOperationException(
+                            "A MiPlay stereo group must capture one common routed output.");
+                    }
+                }
+
+                var encoderPath = MiPlayMediaFoundationAacEncoder.ResolvePreferredEncoderPath();
+                if (!_usesLegacySharedMiPlaySession)
+                {
+                    var groupSync = new MiPlayPairSynchronization(targets.Count);
+                    var rustStartTasks = new Task<CastTargetResult>[targets.Count];
+                    for (var index = 0; index < targets.Count; index++)
+                    {
+                        rustStartTasks[index] = StartMiPlayTargetInternalAsync(
+                            targets[index].Renderer,
+                            captureSelection,
+                            speakerOnly,
+                            timeOffset,
+                            targets[index].ChannelRoute,
+                            sharedAudioSession: null,
+                            preAcquiredLocalOutputLease: localOutputLeases[index],
+                            originalSelection: selection,
+                            encoderPath: encoderPath,
+                            waitUntilReady: true,
+                            cancellationToken,
+                            pairSynchronization: groupSync,
+                            expectedGeneration: startGen);
+                        localOutputLeases[index] = null;
+                    }
+
+                    var rustResults = await Task.WhenAll(rustStartTasks).ConfigureAwait(false);
+                    var isStale = Volatile.Read(ref _lifecycleGeneration) != startGen || Volatile.Read(ref _disposed) != 0;
+                    var firstFailure = rustResults.FirstOrDefault(r => r.Error is not null)?.Error;
+                    if (isStale)
+                    {
+                        groupSync.Break(new OperationCanceledException("Group start superseded by StopAll."));
+                        return rustResults;
+                    }
+                    if (firstFailure is not null)
+                    {
+                        groupSync.Break(firstFailure);
+                        await Task.WhenAll(targets.Select(t => StopTargetAsync(t.Renderer.Udn))).ConfigureAwait(false);
+                    }
+                    else
+                    {
+                        lock (_sessionGate)
+                        {
+                            if (Volatile.Read(ref _lifecycleGeneration) == startGen && Volatile.Read(ref _disposed) == 0)
+                            {
+                                _isRustMiPlayGroupActive = true;
+                                _activeMiPlayGroupSelection = selection;
+                                _activeMiPlayGroupEncoderPath = encoderPath;
+                            }
+                        }
+                    }
+
+                    ReconcileLocalDirectPassThroughAfterNetworkStart(firstFailure is null, startGen);
+                    RaiseStateChanged();
+                    return rustResults;
+                }
+
+                sharedCapture = await MiPlaySharedAudioSession.StartAsync(
+                    _audioCatalog,
+                    captureSelection,
+                    targets.Select(t => t.ChannelRoute).ToArray(),
+                    encoderPath,
+                    cancellationToken).ConfigureAwait(false);
+                if (Volatile.Read(ref _lifecycleGeneration) != startGen || Volatile.Read(ref _disposed) != 0)
+                {
+                    await sharedCapture.DisposeAsync().ConfigureAwait(false);
+                    foreach (var lease in localOutputLeases)
+                    {
+                        if (lease is not null) await lease.DisposeAsync().ConfigureAwait(false);
+                    }
+                    return targets.Select(t => new CastTargetResult(t.Renderer.Udn, t.Renderer.FriendlyName, null)).ToArray();
+                }
+
+                var startTasks = new Task<CastTargetResult>[targets.Count];
                 for (var index = 0; index < targets.Count; index++)
                 {
-                    rustStartTasks[index] = StartMiPlayTargetInternalAsync(
+                    startTasks[index] = StartMiPlayTargetInternalAsync(
                         targets[index].Renderer,
                         captureSelection,
                         speakerOnly,
                         timeOffset,
                         targets[index].ChannelRoute,
-                        sharedAudioSession: null,
+                        sharedAudioSession: sharedCapture,
                         preAcquiredLocalOutputLease: localOutputLeases[index],
                         originalSelection: selection,
                         encoderPath: encoderPath,
                         waitUntilReady: true,
                         cancellationToken,
-                        pairSynchronization: groupSync);
+                        expectedGeneration: startGen);
                     localOutputLeases[index] = null;
                 }
 
-                var rustResults = await Task.WhenAll(rustStartTasks).ConfigureAwait(false);
-                var firstFailure = rustResults.FirstOrDefault(r => r.Error is not null)?.Error;
-                if (firstFailure is not null)
+                var results = await Task.WhenAll(startTasks).ConfigureAwait(false);
+                var legacyStale = Volatile.Read(ref _lifecycleGeneration) != startGen || Volatile.Read(ref _disposed) != 0;
+                var legacySuccess = !legacyStale && results.All(r => r.Error is null);
+                if (legacyStale)
                 {
-                    groupSync.Break(firstFailure);
+                    await sharedCapture.DisposeAsync().ConfigureAwait(false);
+                    return results;
+                }
+                if (!legacySuccess)
+                {
                     await Task.WhenAll(targets.Select(t => StopTargetAsync(t.Renderer.Udn))).ConfigureAwait(false);
+                    await sharedCapture.DisposeAsync().ConfigureAwait(false);
                 }
                 else
                 {
                     lock (_sessionGate)
                     {
-                        _isRustMiPlayGroupActive = true;
-                        _activeMiPlayGroupSelection = selection;
-                        _activeMiPlayGroupEncoderPath = encoderPath;
+                        if (Volatile.Read(ref _lifecycleGeneration) == startGen && Volatile.Read(ref _disposed) == 0)
+                        {
+                            _activeMiPlaySharedSession = sharedCapture;
+                            _activeMiPlayGroupSelection = selection;
+                            _activeMiPlayGroupEncoderPath = encoderPath;
+                        }
                     }
                 }
 
+                ReconcileLocalDirectPassThroughAfterNetworkStart(legacySuccess, startGen);
                 RaiseStateChanged();
-                return rustResults;
+                return results;
             }
-
-            sharedCapture = await MiPlaySharedAudioSession.StartAsync(
-                _audioCatalog,
-                captureSelection,
-                targets.Select(t => t.ChannelRoute).ToArray(),
-                encoderPath,
-                cancellationToken).ConfigureAwait(false);
-
-            var startTasks = new Task<CastTargetResult>[targets.Count];
-            for (var index = 0; index < targets.Count; index++)
+            catch
             {
-                startTasks[index] = StartMiPlayTargetInternalAsync(
-                    targets[index].Renderer,
-                    captureSelection,
-                    speakerOnly,
-                    timeOffset,
-                    targets[index].ChannelRoute,
-                    sharedAudioSession: sharedCapture,
-                    preAcquiredLocalOutputLease: localOutputLeases[index],
-                    originalSelection: selection,
-                    encoderPath: encoderPath,
-                    waitUntilReady: true,
-                    cancellationToken);
-                localOutputLeases[index] = null;
-            }
-
-            var results = await Task.WhenAll(startTasks).ConfigureAwait(false);
-            if (results.Any(r => r.Error is not null))
-            {
-                await sharedCapture.DisposeAsync().ConfigureAwait(false);
-            }
-            else
-            {
-                lock (_sessionGate)
+                if (Volatile.Read(ref _lifecycleGeneration) == startGen)
                 {
-                    _activeMiPlaySharedSession = sharedCapture;
-                    _activeMiPlayGroupSelection = selection;
-                    _activeMiPlayGroupEncoderPath = encoderPath;
+                    await Task.WhenAll(targets.Select(t => StopTargetAsync(t.Renderer.Udn))).ConfigureAwait(false);
                 }
+                if (sharedCapture is not null)
+                {
+                    await sharedCapture.DisposeAsync().ConfigureAwait(false);
+                }
+                foreach (var lease in localOutputLeases)
+                {
+                    if (lease is not null) await lease.DisposeAsync().ConfigureAwait(false);
+                }
+                throw;
             }
-
-            RaiseStateChanged();
-            return results;
         }
         catch
         {
-            if (sharedCapture is not null)
-            {
-                await sharedCapture.DisposeAsync().ConfigureAwait(false);
-            }
-            foreach (var lease in localOutputLeases)
-            {
-                if (lease is not null) await lease.DisposeAsync().ConfigureAwait(false);
-            }
+            ReconcileLocalDirectPassThroughAfterNetworkStart(false, startGen);
+            RaiseStateChanged();
             throw;
+        }
+        finally
+        {
+            if (trackMuteGuard) Interlocked.Decrement(ref _wirelessMuteGuardCount);
         }
     }
 
@@ -404,8 +556,10 @@ public sealed class CastEngine : ICastEngine
         bool isRustGroup;
         MiPlaySessionHandle[] current;
         string? encoderPath;
+        long startGen;
         lock (_sessionGate)
         {
+            startGen = Volatile.Read(ref _lifecycleGeneration);
             sharedSession = _activeMiPlaySharedSession;
             isRustGroup = _isRustMiPlayGroupActive;
             if (sharedSession is null && !isRustGroup)
@@ -431,6 +585,9 @@ public sealed class CastEngine : ICastEngine
         var pureDepartures = current.Where(s => !targetsByUdn.ContainsKey(s.Device.Udn)).ToList();
         var results = new List<CastTargetResult>();
 
+        bool IsSuperseded() =>
+            Volatile.Read(ref _lifecycleGeneration) != startGen || Volatile.Read(ref _disposed) != 0;
+
         async Task RemoveMemberAsync(MiPlaySessionHandle session)
         {
             lock (_sessionGate)
@@ -448,6 +605,7 @@ public sealed class CastEngine : ICastEngine
 
         async Task<bool> AddMemberAsync(CastTargetRequest target)
         {
+            if (IsSuperseded()) return false;
             var result = await StartMiPlayTargetInternalAsync(
                 target.Renderer,
                 selection,
@@ -459,12 +617,17 @@ public sealed class CastEngine : ICastEngine
                 originalSelection: selection,
                 encoderPath: encoderPath,
                 waitUntilReady: true,
-                cancellationToken).ConfigureAwait(false);
+                cancellationToken,
+                expectedGeneration: startGen).ConfigureAwait(false);
             results.Add(result);
-            if (result.Error is not null) return false;
+            if (result.Error is not null || IsSuperseded()) return false;
             lock (_sessionGate)
             {
-                currentByUdn[target.Renderer.Udn] = _miPlaySessions[target.Renderer.Udn];
+                if (IsSuperseded() || !_miPlaySessions.TryGetValue(target.Renderer.Udn, out var added))
+                {
+                    return false;
+                }
+                currentByUdn[target.Renderer.Udn] = added;
                 _pendingMiPlayRejoins.Remove(target.Renderer.Udn);
             }
             return true;
@@ -482,41 +645,46 @@ public sealed class CastEngine : ICastEngine
 
         foreach (var target in targets.Where(t => !currentByUdn.ContainsKey(t.Renderer.Udn)))
         {
+            if (IsSuperseded()) return [.. results];
             if (currentByUdn.Count >= 63)
             {
                 var slot = pureDepartures.FirstOrDefault() ??
                     throw new InvalidOperationException(
                         "The active MiPlay group has no membership slot for a new receiver.");
                 await RemoveMemberAsync(slot).ConfigureAwait(false);
+                if (IsSuperseded()) return [.. results];
             }
             if (!await AddMemberAsync(target).ConfigureAwait(false))
             {
-                RaiseStateChanged();
+                if (!IsSuperseded()) RaiseStateChanged();
                 return [.. results];
             }
         }
 
         foreach (var target in targets)
         {
+            if (IsSuperseded()) return [.. results];
             if (!currentByUdn.TryGetValue(target.Renderer.Udn, out var existing) ||
                 existing.ChannelRoute == target.ChannelRoute)
             {
                 continue;
             }
             await RemoveMemberAsync(existing).ConfigureAwait(false);
+            if (IsSuperseded()) return [.. results];
             if (!await AddMemberAsync(target).ConfigureAwait(false))
             {
-                RaiseStateChanged();
+                if (!IsSuperseded()) RaiseStateChanged();
                 return [.. results];
             }
         }
 
         foreach (var departed in pureDepartures.ToArray())
         {
+            if (IsSuperseded()) return [.. results];
             await RemoveMemberAsync(departed).ConfigureAwait(false);
         }
 
-        RaiseStateChanged();
+        if (!IsSuperseded()) RaiseStateChanged();
         return results.Count == 0
             ? targets.Select(t => new CastTargetResult(t.Renderer.Udn, t.Renderer.FriendlyName, null)).ToArray()
             : [.. results];
@@ -531,6 +699,7 @@ public sealed class CastEngine : ICastEngine
         {
             _dlnaSessions.Remove(udn, out dlnaSession);
             _miPlaySessions.Remove(udn, out miPlaySession);
+            _localSpeakerSessions.Remove(udn);
             _pendingMiPlayRejoins.Remove(udn);
             if (_miPlaySessions.Count == 0 && _activeMiPlaySharedSession is null)
             {
@@ -558,6 +727,7 @@ public sealed class CastEngine : ICastEngine
             sharedSession = _activeMiPlaySharedSession;
             _dlnaSessions.Clear();
             _miPlaySessions.Clear();
+            _localSpeakerSessions.Clear();
             _recoveringMiPlayMembers.Clear();
             _pendingMiPlayRejoins.Clear();
             _activeMiPlaySharedSession = null;
@@ -594,14 +764,33 @@ public sealed class CastEngine : ICastEngine
         {
             DlnaSessionHandle[] dlnaSessions;
             MiPlaySessionHandle[] miPlaySessions;
+            LocalSpeakerSessionHandle[] localSessions;
             lock (_sessionGate)
             {
-                dlnaSessions = [.. _dlnaSessions.Values];
-                miPlaySessions = [.. _miPlaySessions.Values];
+                dlnaSessions = [.. _dlnaSessions.Values.Where(s => s.Coordinator.IsCasting)];
+                miPlaySessions = [.. _miPlaySessions.Values.Where(s => s.Transmitter.IsActive)];
+                localSessions = [.. _localSpeakerSessions.Values];
+            }
+
+            if (localSessions.Length > 0 && dlnaSessions.Length == 0 && miPlaySessions.Length == 0)
+            {
+                var currentDefaultPhysicalId = _defaultPhysicalOutputEndpointIdProvider();
+                var matchesAllLocal = !string.IsNullOrWhiteSpace(currentDefaultPhysicalId) &&
+                    localSessions.All(s =>
+                        nextSelection is CaptureSelection.SystemMix sm &&
+                        string.Equals(sm.EndpointId, s.Device.Udn["local:".Length..], StringComparison.OrdinalIgnoreCase) &&
+                        string.Equals(currentDefaultPhysicalId, sm.EndpointId, StringComparison.OrdinalIgnoreCase));
+                if (!matchesAllLocal)
+                {
+                    throw new InvalidOperationException(SystemLanguage.Select(
+                        "本机零延迟直出仅支持当前系统默认物理扬声器的系统全部声音；请先停止本机直出后再切换音频来源。",
+                        "0 ms PC direct pass-through only applies to full system audio on the default physical PC speaker. Stop local pass-through before switching audio sources."));
+                }
+                return;
             }
 
             var captureSelection = nextSelection;
-            if (speakerOnly)
+            if (speakerOnly && (dlnaSessions.Length > 0 || miPlaySessions.Length > 0))
             {
                 routeController = _localOutputs as ISwitchableLocalOutputManager ??
                     throw new NotSupportedException(SystemLanguage.Select(
@@ -887,7 +1076,8 @@ public sealed class CastEngine : ICastEngine
         lock (_sessionGate)
         {
             return (_dlnaSessions.TryGetValue(udn, out var dlna) && dlna.Coordinator.IsCasting) ||
-                   (_miPlaySessions.TryGetValue(udn, out var miPlay) && miPlay.Transmitter.IsActive);
+                   (_miPlaySessions.TryGetValue(udn, out var miPlay) && miPlay.Transmitter.IsActive) ||
+                   _localSpeakerSessions.ContainsKey(udn);
         }
     }
 
@@ -927,7 +1117,8 @@ public sealed class CastEngine : ICastEngine
         lock (_sessionGate)
         {
             return _dlnaSessions.Values.Count(s => s.Coordinator.IsCasting) +
-                   _miPlaySessions.Values.Count(s => s.Transmitter.IsActive);
+                   _miPlaySessions.Values.Count(s => s.Transmitter.IsActive) +
+                   _localSpeakerSessions.Count;
         }
     }
 
@@ -1036,6 +1227,25 @@ public sealed class CastEngine : ICastEngine
                     diag.Overruns,
                     diag.Underruns,
                     diag.LastError));
+            }
+
+            foreach (var local in _localSpeakerSessions.Values)
+            {
+                items.Add(new ActiveCastSpeakerStatus(
+                    local.Device.Udn,
+                    local.Device.FriendlyName,
+                    CastProtocol.LocalSpeaker,
+                    local.ChannelRoute,
+                    CastSpeakerDisplayState.Streaming,
+                    SystemLanguage.Select("本机原生直出", "Native PC direct"),
+                    BufferedMilliseconds: 0,
+                    ReceiverLatencyMilliseconds: 0,
+                    BitrateKbps: null,
+                    AccessUnits: 0,
+                    RtpFrames: 0,
+                    Overruns: 0,
+                    Underruns: 0,
+                    LastError: null));
             }
         }
 
@@ -1369,9 +1579,10 @@ public sealed class CastEngine : ICastEngine
         string? encoderPath,
         bool waitUntilReady,
         CancellationToken cancellationToken,
-        MiPlayPairSynchronization? pairSynchronization = null)
+        MiPlayPairSynchronization? pairSynchronization = null,
+        long? expectedGeneration = null)
     {
-        var startGen = Volatile.Read(ref _lifecycleGeneration);
+        var startGen = expectedGeneration ?? Volatile.Read(ref _lifecycleGeneration);
         var localOutputLease = preAcquiredLocalOutputLease;
         var targetGate = _targetStartGates.GetOrAdd(device.Udn, static _ => new SemaphoreSlim(1, 1));
         var gateAcquired = false;
@@ -1479,7 +1690,28 @@ public sealed class CastEngine : ICastEngine
                 if (waitUntilReady)
                 {
                     await transmitter.StartAsync(request, cancellationToken).ConfigureAwait(false);
-                    lock (_sessionGate) handle.StartupInProgress = false;
+                    var failedAfterReady = false;
+                    string? postReadyError = null;
+                    lock (_sessionGate)
+                    {
+                        handle.StartupInProgress = false;
+                        if (Volatile.Read(ref _lifecycleGeneration) == startGen &&
+                            Volatile.Read(ref _disposed) == 0 &&
+                            (!transmitter.IsActive ||
+                             handle.Diagnostics.State == MiPlayCastState.Error ||
+                             !_miPlaySessions.TryGetValue(device.Udn, out var current) ||
+                             !ReferenceEquals(current, handle)))
+                        {
+                            failedAfterReady = true;
+                            postReadyError = handle.Diagnostics.LastError ?? transmitter.Diagnostics.LastError;
+                        }
+                    }
+                    if (failedAfterReady)
+                    {
+                        throw new InvalidOperationException(
+                            postReadyError ??
+                            SystemLanguage.Select("音箱在连接就绪后立即断开。", "The speaker disconnected immediately after becoming ready."));
+                    }
                 }
                 else
                 {
@@ -1549,11 +1781,17 @@ public sealed class CastEngine : ICastEngine
             if (localOutputLease is not null)
             {
                 await localOutputLease.DisposeAsync().ConfigureAwait(false);
+                localOutputLease = null;
             }
             throw;
         }
         finally
         {
+            if (localOutputLease is not null)
+            {
+                try { await localOutputLease.DisposeAsync().ConfigureAwait(false); } catch { }
+                localOutputLease = null;
+            }
             if (gateAcquired) targetGate.Release();
         }
     }
@@ -1713,6 +1951,145 @@ public sealed class CastEngine : ICastEngine
         public bool StartupInProgress { get; set; }
         public MiPlayCastDiagnostics Diagnostics { get; set; } = transmitter.Diagnostics;
     }
+
+    internal bool IsLocalEndpointMutedByCast(string endpointId)
+    {
+        if (_localOutputs is ILocalOutputCapabilities capabilities &&
+            capabilities.IsEndpointMutedByLease(endpointId))
+        {
+            return true;
+        }
+        if (IsVirtualSpeakerAvailable)
+        {
+            return false;
+        }
+        if (Volatile.Read(ref _wirelessMuteGuardCount) > 0)
+        {
+            return true;
+        }
+        lock (_sessionGate)
+        {
+            if (!_isSpeakerOnlyPlayback) return false;
+            return _dlnaSessions.Values.Any(s => s.Coordinator.IsCasting) ||
+                   _miPlaySessions.Values.Any(s => s.Transmitter.IsActive);
+        }
+    }
+
+    private void ReconcileLocalDirectPassThroughAfterNetworkStart(bool networkStarted, long startGen)
+    {
+        lock (_sessionGate)
+        {
+            if (Volatile.Read(ref _lifecycleGeneration) != startGen)
+            {
+                return;
+            }
+
+            var hasActiveNetwork =
+                _dlnaSessions.Values.Any(s => s.Coordinator.IsCasting) ||
+                _miPlaySessions.Values.Any(s => s.Transmitter.IsActive);
+            if (networkStarted && hasActiveNetwork)
+            {
+                _localSpeakerSessions.Clear();
+            }
+            else if (_localSpeakerSessions.Count > 0 && !hasActiveNetwork)
+            {
+                _activeProtocol = CastProtocol.LocalSpeaker;
+            }
+        }
+    }
+
+    private static bool IsLocalSpeakerDevice(RendererDevice device) =>
+        device.Udn.StartsWith("local:", StringComparison.OrdinalIgnoreCase);
+
+    private CastTargetResult StartLocalDirectPassThrough(
+        RendererDevice device,
+        CaptureSelection selection,
+        AudioChannelRoute channelRoute,
+        CancellationToken cancellationToken)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        var startGen = Volatile.Read(ref _lifecycleGeneration);
+        if (Volatile.Read(ref _disposed) != 0)
+        {
+            return new CastTargetResult(device.Udn, device.FriendlyName, new ObjectDisposedException(nameof(CastEngine)));
+        }
+
+        if (!IsLocalSpeakerDevice(device))
+        {
+            return new CastTargetResult(device.Udn, device.FriendlyName, new ArgumentException("Renderer is not a local speaker.", nameof(device)));
+        }
+
+        var endpointId = device.Udn["local:".Length..];
+        var defaultPhysicalId = _defaultPhysicalOutputEndpointIdProvider();
+        var selectionMatches = selection is CaptureSelection.SystemMix sm &&
+            string.Equals(sm.EndpointId, endpointId, StringComparison.OrdinalIgnoreCase);
+        var isDefaultPhysical = !string.IsNullOrWhiteSpace(defaultPhysicalId) &&
+            string.Equals(defaultPhysicalId, endpointId, StringComparison.OrdinalIgnoreCase);
+
+        lock (_sessionGate)
+        {
+            if (Volatile.Read(ref _disposed) != 0)
+            {
+                return new CastTargetResult(device.Udn, device.FriendlyName, new ObjectDisposedException(nameof(CastEngine)));
+            }
+            if (Volatile.Read(ref _lifecycleGeneration) != startGen)
+            {
+                return new CastTargetResult(device.Udn, device.FriendlyName, null);
+            }
+
+            var hasNetwork = _dlnaSessions.Values.Any(s => s.Coordinator.IsCasting) ||
+                             _miPlaySessions.Values.Any(s => s.Transmitter.IsActive);
+            if (hasNetwork)
+            {
+                return new CastTargetResult(
+                    device.Udn,
+                    device.FriendlyName,
+                    new InvalidOperationException(SystemLanguage.Select(
+                        "当前版本本机扬声器仅支持单独选中时零延迟直出；如需切回本机直出，请先取消勾选无线音箱。",
+                        "Direct 0 ms PC speaker pass-through is only available when no wireless speaker is active. Uncheck wireless speakers first to switch back to PC output.")));
+            }
+
+            if (string.IsNullOrWhiteSpace(defaultPhysicalId))
+            {
+                _localSpeakerSessions.Remove(device.Udn);
+                return new CastTargetResult(
+                    device.Udn,
+                    device.FriendlyName,
+                    new InvalidOperationException(SystemLanguage.Select(
+                        "当前 Windows 默认输出不是物理扬声器（或无法读取），请先将系统默认输出切回物理扬声器并刷新设备列表。",
+                        "The current Windows default output is not a physical speaker (or could not be queried). Switch Windows default output back to a physical speaker and refresh.")));
+            }
+
+            var alreadyThisLocal = _localSpeakerSessions.ContainsKey(device.Udn);
+            if (channelRoute != AudioChannelRoute.Stereo || !isDefaultPhysical || !selectionMatches || (!alreadyThisLocal && _localSpeakerSessions.Count > 0))
+            {
+                if (alreadyThisLocal)
+                {
+                    _localSpeakerSessions.Remove(device.Udn);
+                }
+                return new CastTargetResult(
+                    device.Udn,
+                    device.FriendlyName,
+                    new InvalidOperationException(SystemLanguage.Select(
+                        "本机零延迟直出仅支持当前系统默认物理扬声器（立体声输出全部声音）。",
+                        "0 ms direct pass-through is only supported for the current default physical PC speaker in stereo system-audio mode.")));
+            }
+
+            if (alreadyThisLocal)
+            {
+                return new CastTargetResult(device.Udn, device.FriendlyName, null);
+            }
+
+            _activeProtocol = CastProtocol.LocalSpeaker;
+            _localSpeakerSessions[device.Udn] = new LocalSpeakerSessionHandle(device, channelRoute);
+        }
+
+        return new CastTargetResult(device.Udn, device.FriendlyName, null);
+    }
+
+    private sealed record LocalSpeakerSessionHandle(
+        RendererDevice Device,
+        AudioChannelRoute ChannelRoute);
 
     private sealed record PendingMiPlayRejoin(
         RendererDevice Device,

@@ -3,8 +3,11 @@ using System.Net.NetworkInformation;
 using System.Net.Sockets;
 using System.Text.Json;
 using DLNACast.Core.Abstractions;
+using DLNACast.Core.Audio;
+using DLNACast.Core.Localization;
 using DLNACast.Core.MiPlay;
 using DLNACast.Core.Models;
+using NAudio.CoreAudioApi;
 
 namespace DLNACast.Core.Dlna;
 
@@ -30,16 +33,20 @@ public sealed class RendererDiscoveryService : IRendererDiscovery
     private readonly RendererController _controller;
     private readonly Dictionary<IPAddress, RendererDevice> _miPlayMetadataCache = [];
     private Func<IPAddress, bool>? _isActiveMiPlayAddress;
+    private Func<string?>? _savedPhysicalDefaultEndpointIdProvider;
 
     public RendererDiscoveryService() => _controller = new RendererController(_soapClient, ownsClient: false);
 
     public void SetActiveMiPlayAddressPredicate(Func<IPAddress, bool>? predicate) =>
         _isActiveMiPlayAddress = predicate;
 
+    public void SetSavedPhysicalDefaultEndpointIdProvider(Func<string?>? provider) =>
+        _savedPhysicalDefaultEndpointIdProvider = provider;
+
     public async Task<IReadOnlyList<RendererDevice>> SearchAsync(CancellationToken cancellationToken)
     {
-        var ssdpTask = SearchSsdpAsync(cancellationToken);
-        var miPlayTask = SearchMiPlayAsync(cancellationToken);
+        var ssdpTask = SearchSsdpSafeAsync(cancellationToken);
+        var miPlayTask = SearchMiPlaySafeAsync(cancellationToken);
         await Task.WhenAll(ssdpTask, miPlayTask).ConfigureAwait(false);
 
         var devices = new Dictionary<string, RendererDevice>(StringComparer.OrdinalIgnoreCase);
@@ -57,7 +64,154 @@ public sealed class RendererDiscoveryService : IRendererDiscovery
             knownAddresses.Add(miPlay.Address);
         }
 
-        return [.. devices.Values.OrderBy(device => device.FriendlyName, StringComparer.CurrentCultureIgnoreCase)];
+        var orderedNetwork = devices.Values
+            .OrderBy(device => device.FriendlyName, StringComparer.CurrentCultureIgnoreCase)
+            .ToList();
+        orderedNetwork.AddRange(SearchLocalSpeakers());
+        return orderedNetwork;
+    }
+
+    private async Task<List<RendererDevice>> SearchSsdpSafeAsync(CancellationToken cancellationToken)
+    {
+        try
+        {
+            return await SearchSsdpAsync(cancellationToken).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch
+        {
+            return [];
+        }
+    }
+
+    private async Task<List<RendererDevice>> SearchMiPlaySafeAsync(CancellationToken cancellationToken)
+    {
+        try
+        {
+            return await SearchMiPlayAsync(cancellationToken).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch
+        {
+            return [];
+        }
+    }
+
+    private List<RendererDevice> SearchLocalSpeakers()
+    {
+        try
+        {
+            using var enumerator = new MMDeviceEnumerator();
+            string? targetId = null;
+            string? targetFriendlyName = null;
+            var isLivePhysicalDefault = false;
+
+            try
+            {
+                using var defaultDevice = enumerator.GetDefaultAudioEndpoint(DataFlow.Render, Role.Multimedia);
+                if (!WindowsLocalOutputManager.IsVirtualBusEndpoint(defaultDevice.FriendlyName))
+                {
+                    targetId = defaultDevice.ID;
+                    targetFriendlyName = defaultDevice.FriendlyName;
+                    isLivePhysicalDefault = true;
+                }
+            }
+            catch
+            {
+            }
+
+            // While wireless speaker-only casting temporarily routes Windows' default audio
+            // to a virtual bus (e.g. VB-Cable), prefer the exact pre-cast physical default
+            // saved by WindowsLocalOutputManager, falling back to the primary physical speaker.
+            if (targetId is null)
+            {
+                var savedId = _savedPhysicalDefaultEndpointIdProvider?.Invoke();
+                if (!string.IsNullOrWhiteSpace(savedId))
+                {
+                    try
+                    {
+                        using var savedDevice = enumerator.GetDevice(savedId);
+                        if (savedDevice.State == DeviceState.Active &&
+                            !WindowsLocalOutputManager.IsVirtualBusEndpoint(savedDevice.FriendlyName))
+                        {
+                            targetId = savedDevice.ID;
+                            targetFriendlyName = savedDevice.FriendlyName;
+                            isLivePhysicalDefault = true;
+                        }
+                    }
+                    catch
+                    {
+                    }
+                }
+            }
+
+            if (targetId is null)
+            {
+                string? fallbackSpdifId = null;
+                string? fallbackSpdifName = null;
+                foreach (var device in enumerator.EnumerateAudioEndPoints(DataFlow.Render, DeviceState.Active))
+                {
+                    using (device)
+                    {
+                        if (WindowsLocalOutputManager.IsVirtualBusEndpoint(device.FriendlyName))
+                        {
+                            continue;
+                        }
+                        if (WindowsLocalOutputManager.IsDigitalSpdifEndpoint(device.FriendlyName))
+                        {
+                            fallbackSpdifId ??= device.ID;
+                            fallbackSpdifName ??= device.FriendlyName;
+                            continue;
+                        }
+                        targetId = device.ID;
+                        targetFriendlyName = device.FriendlyName;
+                        break;
+                    }
+                }
+                if (targetId is null && fallbackSpdifId is not null)
+                {
+                    targetId = fallbackSpdifId;
+                    targetFriendlyName = fallbackSpdifName;
+                }
+            }
+
+            if (targetId is null || string.IsNullOrWhiteSpace(targetFriendlyName))
+            {
+                return [];
+            }
+
+            var localUri = new Uri("http://127.0.0.1/local-speaker");
+            var audioEndpoint = new UpnpServiceEndpoint("urn:windows:local:audio:1", localUri, localUri, localUri);
+            var volumeEndpoint = new UpnpServiceEndpoint("urn:windows:local:volume:1", localUri, localUri, localUri);
+            var friendly = SystemLanguage.Select(
+                $"本机 · {targetFriendlyName}",
+                $"PC · {targetFriendlyName}");
+            var model = isLivePhysicalDefault
+                ? SystemLanguage.Select("本机默认音箱 · 零延迟直出", "Default PC speaker · 0 ms direct")
+                : SystemLanguage.Select("本机音频输出", "PC audio output");
+            var renderer = new RendererDevice(
+                Udn: $"local:{targetId}",
+                FriendlyName: friendly,
+                Manufacturer: SystemLanguage.Select("本机音箱", "PC Speaker"),
+                ModelName: model,
+                Address: IPAddress.Loopback,
+                DescriptionUrl: localUri,
+                AvTransport: audioEndpoint,
+                ConnectionManager: audioEndpoint,
+                RenderingControl: volumeEndpoint,
+                SinkProtocolInfo: "local-pcm");
+            return [renderer];
+        }
+        catch
+        {
+            return [];
+        }
     }
 
     private async Task<List<RendererDevice>> SearchSsdpAsync(CancellationToken cancellationToken)

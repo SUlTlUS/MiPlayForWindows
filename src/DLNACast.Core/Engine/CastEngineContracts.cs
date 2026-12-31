@@ -10,6 +10,7 @@ public enum CastProtocol
 {
     Dlna,
     MiPlay,
+    LocalSpeaker,
 }
 
 public enum CastSpeakerDisplayState

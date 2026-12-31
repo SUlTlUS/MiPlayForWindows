@@ -30,6 +30,12 @@ public sealed class SharedLocalOutputManager(ILocalOutputManager inner)
     public string? ResolvedVirtualSpeakerName =>
         inner is ILocalOutputCapabilities capabilities ? capabilities.ResolvedVirtualSpeakerName : null;
 
+    public bool IsEndpointMutedByLease(string endpointId) =>
+        inner is ILocalOutputCapabilities capabilities && capabilities.IsEndpointMutedByLease(endpointId);
+
+    public string? SavedPhysicalDefaultEndpointId =>
+        inner is ILocalOutputCapabilities capabilities ? capabilities.SavedPhysicalDefaultEndpointId : null;
+
     public async ValueTask<ILocalOutputLease> RouteForCastAsync(
         CaptureSelection selection,
         CancellationToken cancellationToken)

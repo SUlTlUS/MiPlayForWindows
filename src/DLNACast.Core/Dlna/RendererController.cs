@@ -1,7 +1,9 @@
 using System.Xml.Linq;
 using DLNACast.Core.Abstractions;
+using DLNACast.Core.Audio;
 using DLNACast.Core.MiPlay;
 using DLNACast.Core.Models;
+using NAudio.CoreAudioApi;
 
 namespace DLNACast.Core.Dlna;
 
@@ -10,6 +12,7 @@ public sealed class RendererController : IRendererController, IDisposable
     private readonly UpnpSoapClient _soapClient;
     private readonly bool _ownsClient;
     private Func<string, MiPlayActiveVolumeBridge?>? _activeMiPlayVolumeLookup;
+    private Func<string, bool>? _isLocalEndpointMutedByCast;
 
     public RendererController() : this(new UpnpSoapClient(), ownsClient: true) { }
 
@@ -21,6 +24,9 @@ public sealed class RendererController : IRendererController, IDisposable
 
     public void SetActiveMiPlayVolumeLookup(Func<string, MiPlayActiveVolumeBridge?>? lookup) =>
         _activeMiPlayVolumeLookup = lookup;
+
+    public void SetLocalEndpointMutedByCastPredicate(Func<string, bool>? predicate) =>
+        _isLocalEndpointMutedByCast = predicate;
 
     public async Task<string> GetSinkProtocolInfoAsync(RendererDevice device, CancellationToken cancellationToken)
     {
@@ -77,6 +83,14 @@ public sealed class RendererController : IRendererController, IDisposable
             return null;
         }
 
+        if (device.Udn.StartsWith("local:", StringComparison.OrdinalIgnoreCase))
+        {
+            var endpointId = device.Udn["local:".Length..];
+            using var enumerator = new MMDeviceEnumerator();
+            using var endpoint = enumerator.GetDevice(endpointId);
+            return Math.Clamp((int)Math.Round(endpoint.AudioEndpointVolume.MasterVolumeLevelScalar * 100f), 0, 100);
+        }
+
         if (device.Udn.StartsWith("miplay:", StringComparison.OrdinalIgnoreCase))
         {
             var active = _activeMiPlayVolumeLookup?.Invoke(device.Udn);
@@ -107,6 +121,26 @@ public sealed class RendererController : IRendererController, IDisposable
         }
 
         var clamped = Math.Clamp(volume, 0, 100);
+        if (device.Udn.StartsWith("local:", StringComparison.OrdinalIgnoreCase))
+        {
+            var endpointId = device.Udn["local:".Length..];
+            lock (WindowsLocalOutputManager.EndpointVolumeSyncGate)
+            {
+                if (_isLocalEndpointMutedByCast?.Invoke(endpointId) == true)
+                {
+                    return Task.CompletedTask;
+                }
+                using var enumerator = new MMDeviceEnumerator();
+                using var endpoint = enumerator.GetDevice(endpointId);
+                endpoint.AudioEndpointVolume.MasterVolumeLevelScalar = clamped / 100f;
+                if (clamped > 0 && endpoint.AudioEndpointVolume.Mute)
+                {
+                    endpoint.AudioEndpointVolume.Mute = false;
+                }
+            }
+            return Task.CompletedTask;
+        }
+
         if (device.Udn.StartsWith("miplay:", StringComparison.OrdinalIgnoreCase))
         {
             var active = _activeMiPlayVolumeLookup?.Invoke(device.Udn);

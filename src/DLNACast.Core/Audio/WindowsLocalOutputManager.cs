@@ -27,8 +27,12 @@ public sealed class WindowsLocalOutputManager : ILocalOutputManager, ILocalOutpu
     ];
 
     private static readonly Role[] Roles = [Role.Console, Role.Multimedia, Role.Communications];
+    internal static readonly Lock EndpointVolumeSyncGate = new();
+
     private readonly IWindowsAudioOutputBackend _backend;
     private readonly string? _recoveryFilePath;
+    private readonly Dictionary<string, int> _mutedEndpointLeaseCounts = new(StringComparer.OrdinalIgnoreCase);
+    private string? _savedPhysicalDefaultEndpointId;
     private readonly Action<string>? _log;
     private string? _preferredSilentOutputEndpointId;
 
@@ -58,6 +62,50 @@ public sealed class WindowsLocalOutputManager : ILocalOutputManager, ILocalOutpu
     public bool IsVirtualSpeakerAvailable => TryResolveSilentEndpoint() is not null;
 
     public string? ResolvedVirtualSpeakerName => TryResolveSilentEndpoint()?.FriendlyName;
+
+    public bool IsEndpointMutedByLease(string endpointId)
+    {
+        if (string.IsNullOrWhiteSpace(endpointId)) return false;
+        lock (EndpointVolumeSyncGate)
+        {
+            return _mutedEndpointLeaseCounts.TryGetValue(endpointId, out var count) && count > 0;
+        }
+    }
+
+    public string? SavedPhysicalDefaultEndpointId
+    {
+        get
+        {
+            lock (EndpointVolumeSyncGate) return _savedPhysicalDefaultEndpointId;
+        }
+    }
+
+    public static bool IsVirtualBusEndpoint(string? friendlyName) =>
+        !string.IsNullOrWhiteSpace(friendlyName) && GetVirtualSpeakerPriority(friendlyName) >= 0;
+
+    public static bool IsDigitalSpdifEndpoint(string? friendlyName)
+    {
+        if (string.IsNullOrWhiteSpace(friendlyName)) return false;
+        return friendlyName.Contains("Digital Output", StringComparison.OrdinalIgnoreCase)
+            || friendlyName.Contains("Digital Audio", StringComparison.OrdinalIgnoreCase)
+            || friendlyName.Contains("S/PDIF", StringComparison.OrdinalIgnoreCase)
+            || friendlyName.Contains("SPDIF", StringComparison.OrdinalIgnoreCase)
+            || friendlyName.Contains("光纤", StringComparison.OrdinalIgnoreCase);
+    }
+
+    public static string? TryGetDefaultPhysicalOutputEndpointId()
+    {
+        try
+        {
+            using var enumerator = new MMDeviceEnumerator();
+            using var defaultDevice = enumerator.GetDefaultAudioEndpoint(DataFlow.Render, Role.Multimedia);
+            return IsVirtualBusEndpoint(defaultDevice.FriendlyName) ? null : defaultDevice.ID;
+        }
+        catch
+        {
+            return null;
+        }
+    }
 
     public static int GetVirtualSpeakerPriority(string friendlyName)
     {
@@ -322,6 +370,13 @@ public sealed class WindowsLocalOutputManager : ILocalOutputManager, ILocalOutpu
             }
         }
 
+        var savedPhysicalId = previousEndpoints.TryGetValue(Role.Multimedia, out var mmPrev) &&
+                              !string.IsNullOrWhiteSpace(mmPrev) &&
+                              !string.Equals(mmPrev, virtualSpeaker.Id, StringComparison.OrdinalIgnoreCase) &&
+                              !_backend.IsVirtualSpeakerEndpoint(mmPrev)
+            ? mmPrev
+            : fallbackId;
+
         SaveRecoveryFile(previousEndpoints);
         try
         {
@@ -336,6 +391,11 @@ public sealed class WindowsLocalOutputManager : ILocalOutputManager, ILocalOutpu
             RestoreSystemDefaults(previousEndpoints);
             DeleteRecoveryFile();
             throw;
+        }
+
+        if (!string.IsNullOrWhiteSpace(savedPhysicalId))
+        {
+            lock (EndpointVolumeSyncGate) _savedPhysicalDefaultEndpointId = savedPhysicalId;
         }
 
         return new SystemRouteLease(
@@ -376,10 +436,18 @@ public sealed class WindowsLocalOutputManager : ILocalOutputManager, ILocalOutpu
 
     private ILocalOutputLease MuteSystemAudio(CaptureSelection.SystemMix systemMix)
     {
-        var wasMuted = _backend.GetEndpointMute(systemMix.EndpointId);
-        if (!wasMuted)
+        bool wasMuted;
+        lock (EndpointVolumeSyncGate)
         {
-            _backend.SetEndpointMute(systemMix.EndpointId, true);
+            wasMuted = _backend.GetEndpointMute(systemMix.EndpointId);
+            if (!wasMuted)
+            {
+                _backend.SetEndpointMute(systemMix.EndpointId, true);
+            }
+            _mutedEndpointLeaseCounts[systemMix.EndpointId] =
+                _mutedEndpointLeaseCounts.TryGetValue(systemMix.EndpointId, out var current)
+                    ? current + 1
+                    : 1;
         }
 
         return new EndpointMuteLease(this, systemMix, wasMuted);
@@ -471,6 +539,7 @@ public sealed class WindowsLocalOutputManager : ILocalOutputManager, ILocalOutpu
 
     private void RestoreSystemDefaults(IReadOnlyDictionary<Role, string> endpoints)
     {
+        lock (EndpointVolumeSyncGate) _savedPhysicalDefaultEndpointId = null;
         foreach (var (role, endpointId) in endpoints)
         {
             try { _backend.SetDefaultSystemEndpoint(endpointId, role); }
@@ -491,14 +560,25 @@ public sealed class WindowsLocalOutputManager : ILocalOutputManager, ILocalOutpu
 
     private void RestoreEndpointMute(string endpointId, bool wasMuted)
     {
-        try
+        lock (EndpointVolumeSyncGate)
         {
-            _backend.SetEndpointMute(endpointId, wasMuted);
-        }
-        catch
-        {
-            // The endpoint may have been unplugged or removed while casting.
-            // Cleanup must remain safe during app shutdown and device changes.
+            try
+            {
+                _backend.SetEndpointMute(endpointId, wasMuted);
+            }
+            catch
+            {
+                // The endpoint may have been unplugged or removed while casting.
+                // Cleanup must remain safe during app shutdown and device changes.
+            }
+            finally
+            {
+                if (_mutedEndpointLeaseCounts.TryGetValue(endpointId, out var count))
+                {
+                    if (count <= 1) _mutedEndpointLeaseCounts.Remove(endpointId);
+                    else _mutedEndpointLeaseCounts[endpointId] = count - 1;
+                }
+            }
         }
     }
 
