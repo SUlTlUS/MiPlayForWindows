@@ -82,8 +82,10 @@ internal sealed class MiPlayOrderedAccessUnitBuffer
 public readonly record struct MiPlayEncodedAccessUnit(
     byte[] Bytes,
     ulong PresentationTimeMicroseconds,
-    bool ReanchorPresentationTimeline = false);
+    bool ReanchorPresentationTimeline = false,
+    long SourceSampleIndex = -1);
 
 internal readonly record struct MiPlayEncoderInputTiming(
     ulong PresentationTimeMicroseconds,
-    bool ReanchorPresentationTimeline);
+    bool ReanchorPresentationTimeline,
+    long SourceSampleIndex = -1);

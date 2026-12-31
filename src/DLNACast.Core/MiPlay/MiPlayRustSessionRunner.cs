@@ -17,6 +17,11 @@ namespace DLNACast.Core.MiPlay;
 /// 3-frame AAC pre-warm before Open (critical for real LX06 TIME_OFFSET=0),
 /// hot audio source switching, and acoustic latency probes.
 /// </summary>
+internal interface IMiPlayRustGroupMemberIndicator
+{
+    MiPlayRustSharedGroupSession? AttachedRustGroupSession { get; }
+}
+
 public sealed class MiPlayRustSessionRunner :
     IMiPlaySystemAudioSessionRunner,
     IMiPlayPlaybackController,
@@ -24,7 +29,8 @@ public sealed class MiPlayRustSessionRunner :
     IMiPlayPendingVolumeController,
     IMiPlayAudioCaptureController,
     IMiPlayLatencyProbeController,
-    IMiPlayTimeOffsetController
+    IMiPlayTimeOffsetController,
+    IMiPlayRustGroupMemberIndicator
 {
     private const int AacPreWarmFrameCount = 3;
 
@@ -37,13 +43,23 @@ public sealed class MiPlayRustSessionRunner :
     private readonly MiPlaySharedPcmCaptureHub? _sharedCaptureHub;
     private readonly Lock _engineGate = new();
     private MiPlayRustStreamEngine? _activeEngine;
+    private MiPlayRustSharedGroupSession? _activeRustGroupSession;
     private Func<CaptureSelection, CancellationToken, Task>? _switchCapture;
     private PcmFrameBuffer? _activePcmBuffer;
     private bool _isStreaming;
     private int? _pendingVolume;
+    private ulong? _pendingPlaybackDelayUs;
     private volatile bool _userPaused;
     private long _streamClockStartTicks;
     private long _streamClockPausedAtTicks;
+
+    public MiPlayRustSharedGroupSession? AttachedRustGroupSession
+    {
+        get
+        {
+            lock (_engineGate) return _activeRustGroupSession;
+        }
+    }
 
     public MiPlayRustSessionRunner(
         IAudioSourceCatalog audioSources,
@@ -82,47 +98,61 @@ public sealed class MiPlayRustSessionRunner :
 
     public event EventHandler<MiPlayReceiverVolumeChangedEventArgs>? ReceiverVolumeChanged;
 
-    public Task PauseAsync(CancellationToken cancellationToken = default)
+    public async Task PauseAsync(CancellationToken cancellationToken = default)
     {
         cancellationToken.ThrowIfCancellationRequested();
+        MiPlayRustSharedGroupSession? groupSession;
         lock (_engineGate)
         {
-            var engine = _activeEngine ?? throw new InvalidOperationException("No active Rust MiPlay session.");
-            _userPaused = true;
-            if (_streamClockPausedAtTicks == 0)
+            groupSession = _activeRustGroupSession;
+            if (groupSession is null)
             {
-                _streamClockPausedAtTicks = Stopwatch.GetTimestamp();
+                var engine = _activeEngine ?? throw new InvalidOperationException("No active Rust MiPlay session.");
+                _userPaused = true;
+                if (_streamClockPausedAtTicks == 0)
+                {
+                    _streamClockPausedAtTicks = Stopwatch.GetTimestamp();
+                }
+                engine.Pause();
+                _activePcmBuffer?.TrimToLatest(0);
+                return;
             }
-            engine.Pause();
-            _activePcmBuffer?.TrimToLatest(0);
+            _userPaused = true;
         }
-        return Task.CompletedTask;
+        await groupSession.PauseAsync(cancellationToken).ConfigureAwait(false);
     }
 
-    public Task ResumeAsync(CancellationToken cancellationToken = default)
+    public async Task ResumeAsync(CancellationToken cancellationToken = default)
     {
         cancellationToken.ThrowIfCancellationRequested();
+        MiPlayRustSharedGroupSession? groupSession;
         lock (_engineGate)
         {
-            var engine = _activeEngine ?? throw new InvalidOperationException("No active Rust MiPlay session.");
-            _activePcmBuffer?.TrimToLatest(0);
-            if (_streamClockPausedAtTicks != 0)
+            groupSession = _activeRustGroupSession;
+            if (groupSession is null)
             {
-                var startTicks = Interlocked.Read(ref _streamClockStartTicks);
-                if (startTicks != 0)
+                var engine = _activeEngine ?? throw new InvalidOperationException("No active Rust MiPlay session.");
+                _activePcmBuffer?.TrimToLatest(0);
+                if (_streamClockPausedAtTicks != 0)
                 {
-                    var pausedDuration = Stopwatch.GetTimestamp() - _streamClockPausedAtTicks;
-                    if (pausedDuration > 0)
+                    var startTicks = Interlocked.Read(ref _streamClockStartTicks);
+                    if (startTicks != 0)
                     {
-                        Interlocked.Exchange(ref _streamClockStartTicks, startTicks + pausedDuration);
+                        var pausedDuration = Stopwatch.GetTimestamp() - _streamClockPausedAtTicks;
+                        if (pausedDuration > 0)
+                        {
+                            Interlocked.Exchange(ref _streamClockStartTicks, startTicks + pausedDuration);
+                        }
                     }
+                    _streamClockPausedAtTicks = 0;
                 }
-                _streamClockPausedAtTicks = 0;
+                _userPaused = false;
+                engine.Resume();
+                return;
             }
             _userPaused = false;
-            engine.Resume();
         }
-        return Task.CompletedTask;
+        await groupSession.ResumeAsync(cancellationToken).ConfigureAwait(false);
     }
 
     public Task CloseAsync(CancellationToken cancellationToken = default)
@@ -181,18 +211,31 @@ public sealed class MiPlayRustSessionRunner :
         return Task.CompletedTask;
     }
 
-    public Task SetPlaybackDelayAsync(TimeSpan delay, CancellationToken cancellationToken = default)
+    public async Task SetPlaybackDelayAsync(TimeSpan delay, CancellationToken cancellationToken = default)
     {
         cancellationToken.ThrowIfCancellationRequested();
+        var delayUs = (ulong)Math.Max(0, Math.Round(delay.TotalMilliseconds * 1_000.0));
+        MiPlayRustSharedGroupSession? groupSession;
         lock (_engineGate)
         {
-            if (_activeEngine is { } engine && _isStreaming)
+            groupSession = _activeRustGroupSession;
+            if (groupSession is null)
             {
-                var delayUs = (ulong)Math.Max(0, Math.Round(delay.TotalMilliseconds * 1_000.0));
-                engine.SetPlaybackDelayUs(delayUs);
+                if (_activeEngine is { } engine && _isStreaming)
+                {
+                    _pendingPlaybackDelayUs = null;
+                    engine.SetPlaybackDelayUs(delayUs);
+                }
+                else
+                {
+                    _pendingPlaybackDelayUs = delayUs;
+                }
             }
         }
-        return Task.CompletedTask;
+        if (groupSession is not null)
+        {
+            await groupSession.SetPlaybackDelayAsync(delay, cancellationToken).ConfigureAwait(false);
+        }
     }
 
     public async Task SetCaptureSelectionAsync(
@@ -213,7 +256,7 @@ public sealed class MiPlayRustSessionRunner :
         cancellationToken.ThrowIfCancellationRequested();
         lock (_engineGate)
         {
-            if (!_isStreaming || _activePcmBuffer is null)
+            if (!_isStreaming || (_activePcmBuffer is null && _activeRustGroupSession is null))
             {
                 throw new InvalidOperationException("Latency can be tested only while MiPlay is streaming.");
             }
@@ -223,16 +266,20 @@ public sealed class MiPlayRustSessionRunner :
 
     public async Task<long> StartLatencyProbeAsync(CancellationToken cancellationToken = default)
     {
-        PcmFrameBuffer buffer;
+        PcmFrameBuffer? buffer;
+        MiPlayRustSharedGroupSession? groupSession;
         lock (_engineGate)
         {
-            if (!_isStreaming || _activePcmBuffer is null)
+            if (!_isStreaming || (_activePcmBuffer is null && _activeRustGroupSession is null))
             {
                 throw new InvalidOperationException("Latency can be tested only while MiPlay is streaming.");
             }
             buffer = _activePcmBuffer;
+            groupSession = _activeRustGroupSession;
         }
-        var probe = buffer.ScheduleLatencyProbe();
+        var probe = groupSession is not null
+            ? groupSession.ScheduleLatencyProbe()
+            : buffer!.ScheduleLatencyProbe();
         return await probe.StartedAt.WaitAsync(cancellationToken).ConfigureAwait(false);
     }
 
@@ -272,12 +319,14 @@ public sealed class MiPlayRustSessionRunner :
         PcmFrameBuffer? pcmBuffer = null;
         SwitchableAudioCaptureSource? standaloneCapture = null;
         IMiPlayPcmCaptureLease? sharedLease = null;
+        MiPlayRustSharedGroupSession.IMiPlayRustGroupMemberLease? rustGroupLease = null;
 
         _userPaused = false;
         Interlocked.Exchange(ref _streamClockStartTicks, 0);
         lock (_engineGate)
         {
             _activeEngine = engine;
+            _activeRustGroupSession = null;
             _switchCapture = null;
             _activePcmBuffer = null;
             _isStreaming = false;
@@ -402,9 +451,14 @@ public sealed class MiPlayRustSessionRunner :
             {
                 // Immediately flush initial silent LPCM frames so the receiver's ATSParser
                 // receives AU 0 (0xFF 0x03 config+data) and AU 1 (PUSI=1 flushes AU 0)
-                // before live capture starts.
+                // before live capture starts. When joining a RustSharedGroupSession on V2,
+                // flush 6 x 512 = 3072 samples (64 ms) to match AAC-LC's exact 3 x 1024
+                // pre-warm baseline so mixed-codec groups share one playout deadline.
                 var silenceFrame = new byte[pcmFormat.BytesPerFrame];
-                for (var i = 0; i < AacPreWarmFrameCount; i++)
+                var lpcmPreWarmCount = request.RustSharedGroupSession is not null && isV2
+                    ? MiPlayRustSharedGroupSession.LpcmPreWarmChunkCount
+                    : AacPreWarmFrameCount;
+                for (var i = 0; i < lpcmPreWarmCount; i++)
                 {
                     var lpcmPtsUs = lpcmSampleIndex * 1_000_000UL / (ulong)Math.Max(1, sampleRate);
                     lpcmSampleIndex += (ulong)(silenceFrame.Length / 4);
@@ -450,7 +504,7 @@ public sealed class MiPlayRustSessionRunner :
             }
             else
             {
-                // Legacy V1 AAC-LC: immediately flush 3 pre-encoded silent ADTS frames
+                // Legacy V1 or V2 AAC-LC: immediately flush 3 pre-encoded silent ADTS frames
                 // without spinning up a pre-handshake MediaFoundation MFT encoder.
                 var silentAdts = MiPlayAacSilenceAccessUnit.Create();
                 for (var i = 0; i < AacPreWarmFrameCount; i++)
@@ -458,23 +512,170 @@ public sealed class MiPlayRustSessionRunner :
                     PushAacOrdered(silentAdts);
                 }
 
-                aacEncoder = MiPlayAacEncoderFactory.Start(request.FfmpegPath);
-                var enc = aacEncoder;
-                aacReaderTask = Task.Run(async () =>
+                if (request.RustSharedGroupSession is null)
                 {
-                    while (!sessionCts.Token.IsCancellationRequested)
+                    aacEncoder = MiPlayAacEncoderFactory.Start(request.FfmpegPath);
+                    var enc = aacEncoder;
+                    aacReaderTask = Task.Run(async () =>
                     {
-                        var au = await enc.ReadAccessUnitAsync(sessionCts.Token).ConfigureAwait(false);
-                        if (au is null) break;
-                        PushAacOrdered(au);
-                    }
-                }, sessionCts.Token);
+                        while (!sessionCts.Token.IsCancellationRequested)
+                        {
+                            var au = await enc.ReadAccessUnitAsync(sessionCts.Token).ConfigureAwait(false);
+                            if (au is null) break;
+                            PushAacOrdered(au);
+                        }
+                    }, sessionCts.Token);
+                }
             }
 
             if (request.PairSynchronization is not null)
             {
                 await request.PairSynchronization.SynchronizeMediaAsync(sessionCts.Token)
                     .ConfigureAwait(false);
+            }
+
+            if (request.RustSharedGroupSession is { } rustGroupSession &&
+                ((!isLpcm && !isAacEld) || (isLpcm && isV2)))
+            {
+                var groupCodec = isLpcm ? MiPlayRustGroupCodec.LpcmV2 : MiPlayRustGroupCodec.AacLc;
+                // Attach BEFORE reporting Streaming so route encoder creation and
+                // EncoderStartupSkipSamples (MFT 0 vs FFmpeg 3072) are finalized before
+                // timeline consumers lock onto the playout timeline.
+                rustGroupLease = await rustGroupSession
+                    .AttachMemberAsync(engine, request.ChannelRoute, sendTiming, groupCodec, sampleRate, sessionCts.Token)
+                    .ConfigureAwait(false);
+                lock (_engineGate)
+                {
+                    _activeRustGroupSession = rustGroupSession;
+                    _switchCapture = rustGroupSession.SwitchCaptureAsync;
+                    _isStreaming = true;
+                }
+                Interlocked.Exchange(ref _streamClockStartTicks, Stopwatch.GetTimestamp());
+                reachedStreaming = true;
+
+                if (!string.IsNullOrEmpty(negotiationSummary))
+                {
+                    var stAfterHandshake = engine.GetStats();
+                    report(new MiPlayCastDiagnostics(
+                        MiPlayCastState.Streaming,
+                        SystemLanguage.Select(
+                            $"Rust 内核 · {codecLabel} ({protoLabel}) 协商完成: {negotiationSummary}",
+                            $"Rust core · {codecLabel} ({protoLabel}) negotiated: {negotiationSummary}"),
+                        BufferedMilliseconds: rustGroupSession.BufferedMilliseconds,
+                        Overruns: rustGroupSession.Overruns,
+                        Underruns: rustGroupSession.Underruns,
+                        AccessUnits: (long)stAfterHandshake.AccessUnits,
+                        RtpFrames: (long)stAfterHandshake.RtpFrames,
+                        WireBytes: (long)stAfterHandshake.WireBytes,
+                        ProtocolEvidence: negotiationSummary,
+                        NegotiatedCodecLabel: codecLabel,
+                        NegotiatedUseV2: isV2,
+                        MediaEncrypted: stAfterHandshake.MediaEncrypted != 0,
+                        RecommendedBufferMilliseconds: (int)stAfterHandshake.RecommendedBufferMs));
+                }
+
+                int? groupFlushVolume;
+                lock (_engineGate)
+                {
+                    groupFlushVolume = _pendingVolume;
+                    _pendingVolume = null;
+                    if (groupFlushVolume is int vol)
+                    {
+                        engine.SetVolume(vol);
+                    }
+                }
+                if (groupFlushVolume is int appliedGroupVol)
+                {
+                    ReceiverVolumeChanged?.Invoke(this, new MiPlayReceiverVolumeChangedEventArgs(appliedGroupVol));
+                }
+
+                if (_enableSmtcSync)
+                {
+                    smtcStartTask = Task.Run(async () =>
+                    {
+                        var watcher = await WindowsSmtcMetadataWatcher.TryStartAsync(meta =>
+                        {
+                            if (sessionCts.IsCancellationRequested) return;
+                            try
+                            {
+                                var sourceName = string.IsNullOrWhiteSpace(meta.SourceAppId) ? "MiPlay Cast" : meta.SourceAppId;
+                                engine.SendMediaMetadata(
+                                    meta.Artist,
+                                    meta.Album,
+                                    meta.Title,
+                                    meta.DurationMilliseconds,
+                                    sourceName,
+                                    engine.LastVolume ?? 24);
+                            }
+                            catch
+                            {
+                            }
+                        }, sessionCts.Token).ConfigureAwait(false);
+
+                        if (watcher is null) return;
+                        var disposeImmediately = false;
+                        lock (smtcGate)
+                        {
+                            if (smtcStopped)
+                            {
+                                disposeImmediately = true;
+                            }
+                            else
+                            {
+                                smtcWatcher = watcher;
+                            }
+                        }
+                        if (disposeImmediately)
+                        {
+                            try { await watcher.DisposeAsync().ConfigureAwait(false); } catch { }
+                        }
+                    });
+                }
+
+                receiverReady();
+
+                while (!sessionCts.Token.IsCancellationRequested)
+                {
+                    var delayTask = Task.Delay(500, sessionCts.Token);
+                    var completed = await Task.WhenAny(delayTask, rustGroupLease.FaultTask).ConfigureAwait(false);
+                    if (ReferenceEquals(completed, rustGroupLease.FaultTask))
+                    {
+                        await rustGroupLease.FaultTask.ConfigureAwait(false);
+                    }
+                    await delayTask.ConfigureAwait(false);
+
+                    var st = engine.GetStats();
+                    if (st.State is (uint)MiPlayRustEngineState.Error or (uint)MiPlayRustEngineState.Stopped)
+                    {
+                        var err = engine.GetLastError();
+                        throw new InvalidOperationException(string.IsNullOrWhiteSpace(err)
+                            ? $"Rust MiPlay engine exited with state {st.State}."
+                            : err);
+                    }
+
+                    var (minGapMs, maxGapMs, maxPushMs) = sendTiming.GetWindowSnapshot();
+                    report(new MiPlayCastDiagnostics(
+                        MiPlayCastState.Streaming,
+                        BuildStreamingMessage(codecLabel, protoLabel, st),
+                        BufferedMilliseconds: rustGroupSession.BufferedMilliseconds,
+                        Overruns: rustGroupSession.Overruns,
+                        Underruns: rustGroupSession.Underruns,
+                        AccessUnits: (long)st.AccessUnits,
+                        RtpFrames: (long)st.RtpFrames,
+                        WireBytes: (long)st.WireBytes,
+                        MinimumMediaSendGapMilliseconds: minGapMs,
+                        MaximumMediaSendGapMilliseconds: maxGapMs,
+                        ReceiverReportedLatencyMilliseconds: st.VideoLatencyReports > 0 ? (int)st.ReceiverLatencyMs : null,
+                        ReceiverReportedBitrate: st.VideoLatencyReports > 0 ? (int)st.ReceiverBitrateBps : null,
+                        ReceiverReportedRtpPacketCount: st.VideoLatencyReports > 0 ? (long)st.ReceiverRtpPackets : null,
+                        NegotiatedCodecLabel: codecLabel,
+                        NegotiatedUseV2: isV2,
+                        MediaEncrypted: st.MediaEncrypted != 0,
+                        RecommendedBufferMilliseconds: (int)st.RecommendedBufferMs,
+                        MaximumMediaPushDurationMilliseconds: maxPushMs));
+                }
+
+                return;
             }
 
             if (!string.IsNullOrEmpty(negotiationSummary))
@@ -574,11 +775,14 @@ public sealed class MiPlayRustSessionRunner :
             Interlocked.Exchange(ref _streamClockStartTicks, Stopwatch.GetTimestamp());
             reachedStreaming = true;
             int? flushVolume;
+            ulong? pendingDelayOverride;
             lock (_engineGate)
             {
                 _isStreaming = true;
                 flushVolume = _pendingVolume;
                 _pendingVolume = null;
+                pendingDelayOverride = _pendingPlaybackDelayUs;
+                _pendingPlaybackDelayUs = null;
                 if (flushVolume is int vol)
                 {
                     engine.SetVolume(vol);
@@ -588,11 +792,12 @@ public sealed class MiPlayRustSessionRunner :
             {
                 ReceiverVolumeChanged?.Invoke(this, new MiPlayReceiverVolumeChangedEventArgs(appliedVol));
             }
-            if (delayUs > 0)
+            var finalStartupDelayUs = pendingDelayOverride ?? delayUs;
+            if (finalStartupDelayUs > 0 || pendingDelayOverride.HasValue)
             {
                 try
                 {
-                    engine.SetPlaybackDelayUs(delayUs);
+                    engine.SetPlaybackDelayUs(finalStartupDelayUs);
                 }
                 catch
                 {
@@ -683,8 +888,12 @@ public sealed class MiPlayRustSessionRunner :
                 }
             }
         }
-        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        catch (OperationCanceledException ex) when (cancellationToken.IsCancellationRequested)
         {
+            if (!reachedStreaming)
+            {
+                request.PairSynchronization?.Break(ex);
+            }
         }
         catch (Exception ex)
         {
@@ -722,6 +931,10 @@ public sealed class MiPlayRustSessionRunner :
             {
                 try { await aacReaderTask.ConfigureAwait(false); } catch { }
             }
+            if (rustGroupLease is not null)
+            {
+                try { await rustGroupLease.DisposeAsync().ConfigureAwait(false); } catch { }
+            }
             if (sharedLease is not null)
             {
                 try { await sharedLease.DisposeAsync().ConfigureAwait(false); } catch { }
@@ -739,8 +952,10 @@ public sealed class MiPlayRustSessionRunner :
             lock (_engineGate)
             {
                 if (ReferenceEquals(_activeEngine, engine)) _activeEngine = null;
+                _activeRustGroupSession = null;
                 _switchCapture = null;
                 _pendingVolume = null;
+                _pendingPlaybackDelayUs = null;
                 if (pcmBuffer is not null && ReferenceEquals(_activePcmBuffer, pcmBuffer)) _activePcmBuffer = null;
             }
         }

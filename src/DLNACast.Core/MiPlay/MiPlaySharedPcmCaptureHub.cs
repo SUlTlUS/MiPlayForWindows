@@ -27,6 +27,9 @@ public sealed class MiPlaySharedPcmCaptureHub(IAudioSourceCatalog audioSources)
     private SwitchableAudioCaptureSource? _capture;
     private PcmFrameBuffer? _ingestBuffer;
     private CaptureSelection? _activeSelection;
+    private long _publishedSampleIndex;
+
+    public SharedPcmTapHub PcmTap { get; } = new();
 
     public async Task<IMiPlayPcmCaptureLease> AcquireLeaseAsync(
         CaptureSelection selection,
@@ -150,10 +153,19 @@ public sealed class MiPlaySharedPcmCaptureHub(IAudioSourceCatalog audioSources)
         {
             await ingestToDispose.DisposeAsync().ConfigureAwait(false);
         }
+        if (captureToStop is not null)
+        {
+            Interlocked.Exchange(ref _publishedSampleIndex, 0);
+            PcmTap.PublishSourceReset();
+        }
     }
 
     private void OnFrameCaptured(PcmFrameRead frame)
     {
+        var frameSamples = frame.Bytes.Length / 4;
+        var sampleIndex = Interlocked.Add(ref _publishedSampleIndex, frameSamples) - frameSamples;
+        PcmTap.PublishFrame(sampleIndex, frame.Bytes, isSilence: false, frame.PresentationTimeMicroseconds);
+
         var snapshot = _subscriberSnapshot;
         for (var i = 0; i < snapshot.Length; i++)
         {

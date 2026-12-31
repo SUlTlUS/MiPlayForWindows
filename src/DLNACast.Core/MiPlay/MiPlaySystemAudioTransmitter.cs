@@ -9,6 +9,7 @@ public sealed class MiPlaySystemAudioTransmitter : IAsyncDisposable
     private readonly IMiPlaySystemAudioSessionRunner runner;
     private readonly SemaphoreSlim gate = new(1, 1);
     private readonly Lock stateGate = new();
+    private int disposed;
     private CancellationTokenSource? lifetime;
     private Task? sessionTask;
     private TaskCompletionSource? ready;
@@ -49,6 +50,9 @@ public sealed class MiPlaySystemAudioTransmitter : IAsyncDisposable
         (runner as IMiPlayReceiverVolumeController)?.ReceiverVolume;
     public bool ReceiverPaused =>
         (runner as IMiPlayPlaybackController)?.ReceiverPaused ?? false;
+    internal bool ReportsRustGroupMembership => runner is IMiPlayRustGroupMemberIndicator;
+    internal MiPlayRustSharedGroupSession? AttachedRustGroupSession =>
+        (runner as IMiPlayRustGroupMemberIndicator)?.AttachedRustGroupSession;
     public event EventHandler<MiPlayCastDiagnostics>? DiagnosticsChanged;
     public event EventHandler<MiPlayReceiverVolumeChangedEventArgs>? ReceiverVolumeChanged;
 
@@ -519,6 +523,10 @@ public sealed class MiPlaySystemAudioTransmitter : IAsyncDisposable
 
     public async ValueTask DisposeAsync()
     {
+        if (Interlocked.Exchange(ref disposed, 1) != 0)
+        {
+            return;
+        }
         await StopAsync().ConfigureAwait(false);
         if (runner is IMiPlayReceiverVolumeController volumeController)
         {

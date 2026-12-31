@@ -29,13 +29,16 @@ public sealed class CastEngine : ICastEngine
 
     private readonly Lock _sessionGate = new();
     private readonly SemaphoreSlim _groupGate = new(1, 1);
+    private readonly SemaphoreSlim _timeOffsetGate = new(1, 1);
     private readonly ConcurrentDictionary<string, SemaphoreSlim> _targetStartGates = new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<string, DlnaSessionHandle> _dlnaSessions = new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<string, MiPlaySessionHandle> _miPlaySessions = new(StringComparer.OrdinalIgnoreCase);
     private readonly HashSet<string> _recoveringMiPlayMembers = new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<string, PendingMiPlayRejoin> _pendingMiPlayRejoins = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<MiPlayRustSharedGroupSession, int> _pinnedRustGroups = new(ReferenceEqualityComparer.Instance);
 
     private MiPlaySharedAudioSession? _activeMiPlaySharedSession;
+    private MiPlayRustSharedGroupSession? _activeRustSharedGroupSession;
     private bool _isRustMiPlayGroupActive;
     private CaptureSelection? _activeMiPlayGroupSelection;
     private string? _activeMiPlayGroupEncoderPath;
@@ -113,7 +116,12 @@ public sealed class CastEngine : ICastEngine
 
     public bool HasActiveSharedMiPlaySession
     {
-        get { lock (_sessionGate) return _activeMiPlaySharedSession is not null || _isRustMiPlayGroupActive; }
+        get { lock (_sessionGate) return _activeMiPlaySharedSession is not null || _activeRustSharedGroupSession is not null || _isRustMiPlayGroupActive; }
+    }
+
+    internal MiPlayRustSharedGroupSession? ActiveRustSharedGroupSession
+    {
+        get { lock (_sessionGate) return _activeRustSharedGroupSession; }
     }
 
     public CastEngineStateSnapshot State
@@ -206,18 +214,25 @@ public sealed class CastEngine : ICastEngine
         }
 
         var result = protocol == CastProtocol.MiPlay
-            ? await StartMiPlayTargetInternalAsync(
-                target.Renderer,
-                selection,
-                speakerOnly,
-                miPlayTimeOffset,
-                target.ChannelRoute,
-                sharedAudioSession: null,
-                preAcquiredLocalOutputLease: null,
-                originalSelection: selection,
-                encoderPath: null,
-                waitUntilReady: false,
-                cancellationToken).ConfigureAwait(false)
+            ? (!_usesLegacySharedMiPlaySession
+                ? await StartRustSingleMiPlayTargetAsync(
+                    target,
+                    selection,
+                    speakerOnly,
+                    miPlayTimeOffset,
+                    cancellationToken).ConfigureAwait(false)
+                : await StartMiPlayTargetInternalAsync(
+                    target.Renderer,
+                    selection,
+                    speakerOnly,
+                    miPlayTimeOffset,
+                    target.ChannelRoute,
+                    sharedAudioSession: null,
+                    preAcquiredLocalOutputLease: null,
+                    originalSelection: selection,
+                    encoderPath: null,
+                    waitUntilReady: false,
+                    cancellationToken).ConfigureAwait(false))
             : await StartDlnaTargetInternalAsync(
                 target.Renderer,
                 selection,
@@ -228,6 +243,130 @@ public sealed class CastEngine : ICastEngine
 
         RaiseStateChanged();
         return result;
+    }
+
+    private async Task<CastTargetResult> StartRustSingleMiPlayTargetAsync(
+        CastTargetRequest target,
+        CaptureSelection selection,
+        bool speakerOnly,
+        TimeSpan miPlayTimeOffset,
+        CancellationToken cancellationToken)
+    {
+        var startGen = Volatile.Read(ref _lifecycleGeneration);
+        MiPlayRustSharedGroupSession? rustGroupSession = null;
+        ILocalOutputLease? preAcquiredLease = null;
+        var pinnedGroup = false;
+        var captureSelection = selection;
+        var encoderPath = MiPlayMediaFoundationAacEncoder.ResolvePreferredEncoderPath();
+        var clampedDelay = TimeSpan.FromMilliseconds(Math.Clamp(miPlayTimeOffset.TotalMilliseconds, 0, 2_000));
+        var delayUs = checked((int)Math.Round(clampedDelay.TotalMilliseconds) * 1_000);
+
+        await _groupGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            if (Volatile.Read(ref _disposed) != 0 || Volatile.Read(ref _lifecycleGeneration) != startGen)
+            {
+                return new CastTargetResult(target.Renderer.Udn, target.Renderer.FriendlyName, null);
+            }
+
+            lock (_sessionGate)
+            {
+                if (_activeRustSharedGroupSession is { IsDisposed: false } existing &&
+                    (Equals(_activeMiPlayGroupSelection, selection) ||
+                     _miPlaySessions.Values.Any(s => IsSessionRetainingRustGroup(s, existing))))
+                {
+                    rustGroupSession = existing;
+                    PinRustGroupLocked(existing);
+                    pinnedGroup = true;
+                }
+            }
+
+            if (rustGroupSession is null)
+            {
+                if (speakerOnly)
+                {
+                    preAcquiredLease = await _localOutputs.RouteForCastAsync(selection, cancellationToken)
+                        .ConfigureAwait(false);
+                    captureSelection = preAcquiredLease.CaptureSelection;
+                }
+
+                rustGroupSession = await MiPlayRustSharedGroupSession.StartAsync(
+                    _audioCatalog,
+                    captureSelection,
+                    encoderPath,
+                    delayUs,
+                    cancellationToken).ConfigureAwait(false);
+
+                var abortedByStopAll = false;
+                lock (_sessionGate)
+                {
+                    if (Volatile.Read(ref _disposed) != 0 || Volatile.Read(ref _lifecycleGeneration) != startGen)
+                    {
+                        abortedByStopAll = true;
+                    }
+                    else
+                    {
+                        _activeRustSharedGroupSession = rustGroupSession;
+                        _isRustMiPlayGroupActive = true;
+                        _activeMiPlayGroupSelection = selection;
+                        _activeMiPlayGroupEncoderPath = encoderPath;
+                        PinRustGroupLocked(rustGroupSession);
+                        pinnedGroup = true;
+                    }
+                }
+                if (abortedByStopAll)
+                {
+                    await rustGroupSession.DisposeAsync().ConfigureAwait(false);
+                    rustGroupSession = null;
+                    if (preAcquiredLease is not null) await preAcquiredLease.DisposeAsync().ConfigureAwait(false);
+                    return new CastTargetResult(target.Renderer.Udn, target.Renderer.FriendlyName, null);
+                }
+            }
+
+            var leaseForStart = preAcquiredLease;
+            preAcquiredLease = null;
+            await SyncRustGroupTimeOffsetAsync(rustGroupSession, cancellationToken).ConfigureAwait(false);
+            var result = await StartMiPlayTargetInternalAsync(
+                target.Renderer,
+                captureSelection,
+                speakerOnly,
+                clampedDelay,
+                target.ChannelRoute,
+                sharedAudioSession: null,
+                preAcquiredLocalOutputLease: leaseForStart,
+                originalSelection: selection,
+                encoderPath: encoderPath,
+                waitUntilReady: false,
+                cancellationToken,
+                rustSharedGroupSession: rustGroupSession,
+                expectedLifecycleGeneration: startGen).ConfigureAwait(false);
+
+            return result;
+        }
+        catch
+        {
+            if (preAcquiredLease is not null)
+            {
+                await preAcquiredLease.DisposeAsync().ConfigureAwait(false);
+            }
+            throw;
+        }
+        finally
+        {
+            MiPlayRustSharedGroupSession? orphanedGroup = null;
+            if (pinnedGroup && rustGroupSession is not null)
+            {
+                lock (_sessionGate)
+                {
+                    orphanedGroup = UnpinRustGroupAndCollectOrphanLocked(rustGroupSession);
+                }
+            }
+            if (orphanedGroup is not null)
+            {
+                try { await orphanedGroup.DisposeAsync().ConfigureAwait(false); } catch { }
+            }
+            _groupGate.Release();
+        }
     }
 
     public async Task<CastTargetResult[]> StartMiPlayGroupAsync(
@@ -250,7 +389,7 @@ public sealed class CastEngine : ICastEngine
             _activeCodecPreference = codecPreference;
         }
 
-        if (targets.Count == 1)
+        if (_usesLegacySharedMiPlaySession && targets.Count == 1)
         {
             var single = await StartMiPlayTargetInternalAsync(
                 targets[0].Renderer,
@@ -266,6 +405,16 @@ public sealed class CastEngine : ICastEngine
                 cancellationToken).ConfigureAwait(false);
             RaiseStateChanged();
             return [single];
+        }
+
+        if (!_usesLegacySharedMiPlaySession)
+        {
+            return await StartRustMiPlayGroupAsync(
+                targets,
+                selection,
+                speakerOnly,
+                timeOffset,
+                cancellationToken).ConfigureAwait(false);
         }
 
         var localOutputLeases = new ILocalOutputLease?[targets.Count];
@@ -290,49 +439,6 @@ public sealed class CastEngine : ICastEngine
             }
 
             var encoderPath = MiPlayMediaFoundationAacEncoder.ResolvePreferredEncoderPath();
-            if (!_usesLegacySharedMiPlaySession)
-            {
-                var groupSync = new MiPlayPairSynchronization(targets.Count);
-                var rustStartTasks = new Task<CastTargetResult>[targets.Count];
-                for (var index = 0; index < targets.Count; index++)
-                {
-                    rustStartTasks[index] = StartMiPlayTargetInternalAsync(
-                        targets[index].Renderer,
-                        captureSelection,
-                        speakerOnly,
-                        timeOffset,
-                        targets[index].ChannelRoute,
-                        sharedAudioSession: null,
-                        preAcquiredLocalOutputLease: localOutputLeases[index],
-                        originalSelection: selection,
-                        encoderPath: encoderPath,
-                        waitUntilReady: true,
-                        cancellationToken,
-                        pairSynchronization: groupSync);
-                    localOutputLeases[index] = null;
-                }
-
-                var rustResults = await Task.WhenAll(rustStartTasks).ConfigureAwait(false);
-                var firstFailure = rustResults.FirstOrDefault(r => r.Error is not null)?.Error;
-                if (firstFailure is not null)
-                {
-                    groupSync.Break(firstFailure);
-                    await Task.WhenAll(targets.Select(t => StopTargetAsync(t.Renderer.Udn))).ConfigureAwait(false);
-                }
-                else
-                {
-                    lock (_sessionGate)
-                    {
-                        _isRustMiPlayGroupActive = true;
-                        _activeMiPlayGroupSelection = selection;
-                        _activeMiPlayGroupEncoderPath = encoderPath;
-                    }
-                }
-
-                RaiseStateChanged();
-                return rustResults;
-            }
-
             sharedCapture = await MiPlaySharedAudioSession.StartAsync(
                 _audioCatalog,
                 captureSelection,
@@ -390,6 +496,198 @@ public sealed class CastEngine : ICastEngine
         }
     }
 
+    private async Task<CastTargetResult[]> StartRustMiPlayGroupAsync(
+        IReadOnlyList<CastTargetRequest> targets,
+        CaptureSelection selection,
+        bool speakerOnly,
+        TimeSpan timeOffset,
+        CancellationToken cancellationToken)
+    {
+        var startGen = Volatile.Read(ref _lifecycleGeneration);
+        var clampedDelay = TimeSpan.FromMilliseconds(Math.Clamp(timeOffset.TotalMilliseconds, 0, 2_000));
+        var delayUs = checked((int)Math.Round(clampedDelay.TotalMilliseconds) * 1_000);
+
+        await _groupGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        var localOutputLeases = new ILocalOutputLease?[targets.Count];
+        MiPlayRustSharedGroupSession? rustGroupCapture = null;
+        var pinnedGroup = false;
+        try
+        {
+            if (Volatile.Read(ref _disposed) != 0 || Volatile.Read(ref _lifecycleGeneration) != startGen)
+            {
+                return targets.Select(t => new CastTargetResult(t.Renderer.Udn, t.Renderer.FriendlyName, null)).ToArray();
+            }
+
+            var captureSelection = selection;
+            if (speakerOnly)
+            {
+                for (var index = 0; index < targets.Count; index++)
+                {
+                    localOutputLeases[index] = await _localOutputs.RouteForCastAsync(selection, cancellationToken)
+                        .ConfigureAwait(false);
+                }
+                captureSelection = localOutputLeases[0]!.CaptureSelection;
+                if (localOutputLeases.Any(lease =>
+                        lease is null || !Equals(lease.CaptureSelection, captureSelection)))
+                {
+                    throw new InvalidOperationException(
+                        "A MiPlay stereo group must capture one common routed output.");
+                }
+            }
+
+            var encoderPath = MiPlayMediaFoundationAacEncoder.ResolvePreferredEncoderPath();
+            lock (_sessionGate)
+            {
+                if (_activeRustSharedGroupSession is { IsDisposed: false } existing &&
+                    (Equals(_activeMiPlayGroupSelection, selection) ||
+                     _miPlaySessions.Values.Any(s => IsSessionRetainingRustGroup(s, existing))))
+                {
+                    rustGroupCapture = existing;
+                    encoderPath = _activeMiPlayGroupEncoderPath ?? encoderPath;
+                    PinRustGroupLocked(existing);
+                    pinnedGroup = true;
+                }
+            }
+
+            if (rustGroupCapture is null)
+            {
+                rustGroupCapture = await MiPlayRustSharedGroupSession.StartAsync(
+                    _audioCatalog,
+                    captureSelection,
+                    encoderPath,
+                    delayUs,
+                    cancellationToken).ConfigureAwait(false);
+                var abortedEarly = false;
+                lock (_sessionGate)
+                {
+                    if (Volatile.Read(ref _disposed) != 0 || Volatile.Read(ref _lifecycleGeneration) != startGen)
+                    {
+                        abortedEarly = true;
+                    }
+                    else
+                    {
+                        _activeRustSharedGroupSession = rustGroupCapture;
+                        _isRustMiPlayGroupActive = true;
+                        _activeMiPlayGroupSelection = selection;
+                        _activeMiPlayGroupEncoderPath = encoderPath;
+                        PinRustGroupLocked(rustGroupCapture);
+                        pinnedGroup = true;
+                    }
+                }
+                if (abortedEarly)
+                {
+                    await rustGroupCapture.DisposeAsync().ConfigureAwait(false);
+                    rustGroupCapture = null;
+                    foreach (var lease in localOutputLeases)
+                    {
+                        if (lease is not null) await lease.DisposeAsync().ConfigureAwait(false);
+                    }
+                    return targets.Select(t => new CastTargetResult(t.Renderer.Udn, t.Renderer.FriendlyName, null)).ToArray();
+                }
+            }
+            else
+            {
+                try
+                {
+                    await rustGroupCapture.SwitchCaptureAsync(captureSelection, cancellationToken).ConfigureAwait(false);
+                }
+                catch (ObjectDisposedException) when (Volatile.Read(ref _lifecycleGeneration) != startGen || Volatile.Read(ref _disposed) != 0)
+                {
+                    foreach (var lease in localOutputLeases)
+                    {
+                        if (lease is not null) await lease.DisposeAsync().ConfigureAwait(false);
+                    }
+                    return targets.Select(t => new CastTargetResult(t.Renderer.Udn, t.Renderer.FriendlyName, null)).ToArray();
+                }
+                await SyncRustGroupTimeOffsetAsync(rustGroupCapture, cancellationToken).ConfigureAwait(false);
+            }
+
+            var groupSync = targets.Count > 1 ? new MiPlayPairSynchronization(targets.Count) : null;
+            var rustStartTasks = new Task<CastTargetResult>[targets.Count];
+            for (var index = 0; index < targets.Count; index++)
+            {
+                rustStartTasks[index] = StartMiPlayTargetInternalAsync(
+                    targets[index].Renderer,
+                    captureSelection,
+                    speakerOnly,
+                    clampedDelay,
+                    targets[index].ChannelRoute,
+                    sharedAudioSession: null,
+                    preAcquiredLocalOutputLease: localOutputLeases[index],
+                    originalSelection: selection,
+                    encoderPath: encoderPath,
+                    waitUntilReady: true,
+                    cancellationToken,
+                    pairSynchronization: groupSync,
+                    rustSharedGroupSession: rustGroupCapture,
+                    expectedLifecycleGeneration: startGen);
+                localOutputLeases[index] = null;
+            }
+
+            var rustResults = await Task.WhenAll(rustStartTasks).ConfigureAwait(false);
+            var firstFailure = rustResults.FirstOrDefault(r => r.Error is not null)?.Error;
+            var aborted = Volatile.Read(ref _disposed) != 0 || Volatile.Read(ref _lifecycleGeneration) != startGen;
+            if (firstFailure is not null || aborted)
+            {
+                if (firstFailure is not null) groupSync?.Break(firstFailure);
+                await Task.WhenAll(targets.Select(t => StopTargetAsync(t.Renderer.Udn))).ConfigureAwait(false);
+            }
+            else
+            {
+                var commitAborted = false;
+                lock (_sessionGate)
+                {
+                    if (Volatile.Read(ref _disposed) != 0 || Volatile.Read(ref _lifecycleGeneration) != startGen)
+                    {
+                        commitAborted = true;
+                    }
+                    else
+                    {
+                        _activeRustSharedGroupSession = rustGroupCapture;
+                        _isRustMiPlayGroupActive = true;
+                        _activeMiPlayGroupSelection = selection;
+                        _activeMiPlayGroupEncoderPath = encoderPath;
+                    }
+                }
+                if (commitAborted)
+                {
+                    await Task.WhenAll(targets.Select(t => StopTargetAsync(t.Renderer.Udn))).ConfigureAwait(false);
+                }
+                else
+                {
+                    await SyncRustGroupTimeOffsetAsync(rustGroupCapture, cancellationToken).ConfigureAwait(false);
+                }
+            }
+
+            RaiseStateChanged();
+            return rustResults;
+        }
+        catch
+        {
+            foreach (var lease in localOutputLeases)
+            {
+                if (lease is not null) await lease.DisposeAsync().ConfigureAwait(false);
+            }
+            throw;
+        }
+        finally
+        {
+            MiPlayRustSharedGroupSession? orphanedGroup = null;
+            if (pinnedGroup && rustGroupCapture is not null)
+            {
+                lock (_sessionGate)
+                {
+                    orphanedGroup = UnpinRustGroupAndCollectOrphanLocked(rustGroupCapture);
+                }
+            }
+            if (orphanedGroup is not null)
+            {
+                try { await orphanedGroup.DisposeAsync().ConfigureAwait(false); } catch { }
+            }
+            _groupGate.Release();
+        }
+    }
+
     public async Task<CastTargetResult[]> UpdateMiPlayGroupAsync(
         IReadOnlyList<CastTargetRequest> targets,
         CaptureSelection selection,
@@ -400,15 +698,42 @@ public sealed class CastEngine : ICastEngine
         ArgumentNullException.ThrowIfNull(targets);
         ArgumentNullException.ThrowIfNull(selection);
 
+        await _groupGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            return await UpdateMiPlayGroupLockedAsync(
+                targets,
+                selection,
+                speakerOnly,
+                timeOffset,
+                cancellationToken).ConfigureAwait(false);
+        }
+        finally
+        {
+            _groupGate.Release();
+        }
+    }
+
+    private async Task<CastTargetResult[]> UpdateMiPlayGroupLockedAsync(
+        IReadOnlyList<CastTargetRequest> targets,
+        CaptureSelection selection,
+        bool speakerOnly,
+        TimeSpan timeOffset,
+        CancellationToken cancellationToken)
+    {
+        var startGen = Volatile.Read(ref _lifecycleGeneration);
         MiPlaySharedAudioSession? sharedSession;
+        MiPlayRustSharedGroupSession? rustGroupSession;
         bool isRustGroup;
         MiPlaySessionHandle[] current;
         string? encoderPath;
+        var pinnedGroup = false;
         lock (_sessionGate)
         {
             sharedSession = _activeMiPlaySharedSession;
+            rustGroupSession = _activeRustSharedGroupSession;
             isRustGroup = _isRustMiPlayGroupActive;
-            if (sharedSession is null && !isRustGroup)
+            if (sharedSession is null && rustGroupSession is null && !isRustGroup)
             {
                 throw new InvalidOperationException("No active shared MiPlay group exists.");
             }
@@ -419,11 +744,25 @@ public sealed class CastEngine : ICastEngine
             _isSpeakerOnlyPlayback = speakerOnly;
             _miPlayTimeOffsetMilliseconds = timeOffset.TotalMilliseconds;
             encoderPath = _activeMiPlayGroupEncoderPath;
+            if (rustGroupSession is { IsDisposed: false })
+            {
+                PinRustGroupLocked(rustGroupSession);
+                pinnedGroup = true;
+            }
         }
 
+        try
+        {
         if (encoderPath is null)
         {
             throw new InvalidOperationException("The active MiPlay group does not have an encoder path.");
+        }
+
+        if (rustGroupSession is { IsDisposed: false } &&
+            targets.Count > 0 &&
+            Volatile.Read(ref _lifecycleGeneration) == startGen)
+        {
+            await SyncRustGroupTimeOffsetAsync(rustGroupSession, cancellationToken).ConfigureAwait(false);
         }
 
         var targetsByUdn = targets.ToDictionary(t => t.Renderer.Udn, StringComparer.OrdinalIgnoreCase);
@@ -448,23 +787,34 @@ public sealed class CastEngine : ICastEngine
 
         async Task<bool> AddMemberAsync(CastTargetRequest target)
         {
+            if (Volatile.Read(ref _disposed) != 0 || Volatile.Read(ref _lifecycleGeneration) != startGen)
+            {
+                return false;
+            }
             var result = await StartMiPlayTargetInternalAsync(
                 target.Renderer,
                 selection,
                 speakerOnly,
-                timeOffset,
+                TimeSpan.FromMilliseconds(Math.Clamp(timeOffset.TotalMilliseconds, 0, 2_000)),
                 target.ChannelRoute,
                 sharedAudioSession: sharedSession,
                 preAcquiredLocalOutputLease: null,
                 originalSelection: selection,
                 encoderPath: encoderPath,
                 waitUntilReady: true,
-                cancellationToken).ConfigureAwait(false);
+                cancellationToken,
+                rustSharedGroupSession: rustGroupSession,
+                expectedLifecycleGeneration: startGen).ConfigureAwait(false);
             results.Add(result);
             if (result.Error is not null) return false;
             lock (_sessionGate)
             {
-                currentByUdn[target.Renderer.Udn] = _miPlaySessions[target.Renderer.Udn];
+                if (Volatile.Read(ref _lifecycleGeneration) != startGen ||
+                    !_miPlaySessions.TryGetValue(target.Renderer.Udn, out var added))
+                {
+                    return false;
+                }
+                currentByUdn[target.Renderer.Udn] = added;
                 _pendingMiPlayRejoins.Remove(target.Renderer.Udn);
             }
             return true;
@@ -520,6 +870,22 @@ public sealed class CastEngine : ICastEngine
         return results.Count == 0
             ? targets.Select(t => new CastTargetResult(t.Renderer.Udn, t.Renderer.FriendlyName, null)).ToArray()
             : [.. results];
+        }
+        finally
+        {
+            MiPlayRustSharedGroupSession? orphanedGroup = null;
+            if (pinnedGroup && rustGroupSession is not null)
+            {
+                lock (_sessionGate)
+                {
+                    orphanedGroup = UnpinRustGroupAndCollectOrphanLocked(rustGroupSession);
+                }
+            }
+            if (orphanedGroup is not null)
+            {
+                try { await orphanedGroup.DisposeAsync().ConfigureAwait(false); } catch { }
+            }
+        }
     }
 
     public async Task StopTargetAsync(string udn)
@@ -527,12 +893,30 @@ public sealed class CastEngine : ICastEngine
         ArgumentException.ThrowIfNullOrWhiteSpace(udn);
         DlnaSessionHandle? dlnaSession;
         MiPlaySessionHandle? miPlaySession;
+        MiPlaySharedAudioSession? orphanedSharedSession = null;
+        MiPlayRustSharedGroupSession? orphanedRustGroupSession = null;
         lock (_sessionGate)
         {
             _dlnaSessions.Remove(udn, out dlnaSession);
             _miPlaySessions.Remove(udn, out miPlaySession);
             _pendingMiPlayRejoins.Remove(udn);
-            if (_miPlaySessions.Count == 0 && _activeMiPlaySharedSession is null)
+            if (_activeMiPlaySharedSession is not null &&
+                !_miPlaySessions.Values.Any(s => ReferenceEquals(s.SharedAudioSession, _activeMiPlaySharedSession)))
+            {
+                orphanedSharedSession = _activeMiPlaySharedSession;
+                _activeMiPlaySharedSession = null;
+                _activeMiPlayGroupSelection = null;
+                _activeMiPlayGroupEncoderPath = null;
+            }
+            if (_activeRustSharedGroupSession is not null &&
+                !IsRustGroupRetainedLocked(_activeRustSharedGroupSession))
+            {
+                orphanedRustGroupSession = _activeRustSharedGroupSession;
+                _activeRustSharedGroupSession = null;
+                _activeMiPlayGroupSelection = null;
+                _activeMiPlayGroupEncoderPath = null;
+            }
+            if (_miPlaySessions.Count == 0 && _activeMiPlaySharedSession is null && _activeRustSharedGroupSession is null)
             {
                 _isRustMiPlayGroupActive = false;
             }
@@ -542,25 +926,36 @@ public sealed class CastEngine : ICastEngine
         if (dlnaSession is not null) tasks.Add(StopAndDisposeAsync(dlnaSession));
         if (miPlaySession is not null) tasks.Add(StopAndDisposeAsync(miPlaySession));
         await Task.WhenAll(tasks).ConfigureAwait(false);
+        if (orphanedSharedSession is not null)
+        {
+            await orphanedSharedSession.DisposeAsync().ConfigureAwait(false);
+        }
+        if (orphanedRustGroupSession is not null)
+        {
+            await orphanedRustGroupSession.DisposeAsync().ConfigureAwait(false);
+        }
         RaiseStateChanged();
     }
 
     public async Task StopAllAsync()
     {
+        Interlocked.Increment(ref _lifecycleGeneration);
         DlnaSessionHandle[] dlnaSessions;
         MiPlaySessionHandle[] miPlaySessions;
         MiPlaySharedAudioSession? sharedSession;
+        MiPlayRustSharedGroupSession? rustGroupSession;
         lock (_sessionGate)
         {
-            Interlocked.Increment(ref _lifecycleGeneration);
             dlnaSessions = [.. _dlnaSessions.Values];
             miPlaySessions = [.. _miPlaySessions.Values];
             sharedSession = _activeMiPlaySharedSession;
+            rustGroupSession = _activeRustSharedGroupSession;
             _dlnaSessions.Clear();
             _miPlaySessions.Clear();
             _recoveringMiPlayMembers.Clear();
             _pendingMiPlayRejoins.Clear();
             _activeMiPlaySharedSession = null;
+            _activeRustSharedGroupSession = null;
             _isRustMiPlayGroupActive = false;
             _activeMiPlayGroupSelection = null;
             _activeMiPlayGroupEncoderPath = null;
@@ -572,6 +967,10 @@ public sealed class CastEngine : ICastEngine
         if (sharedSession is not null)
         {
             await sharedSession.DisposeAsync().ConfigureAwait(false);
+        }
+        if (rustGroupSession is not null)
+        {
+            await rustGroupSession.DisposeAsync().ConfigureAwait(false);
         }
         AudioSpectrumMonitor.Default.Reset();
         RaiseStateChanged();
@@ -590,6 +989,8 @@ public sealed class CastEngine : ICastEngine
         var changedMiPlay = new List<MiPlaySessionHandle>();
         ISwitchableLocalOutputManager? routeController = null;
         var routeChanged = false;
+        CaptureSelection? previousGroupSelection = null;
+        var groupSelectionUpdated = false;
         try
         {
             DlnaSessionHandle[] dlnaSessions;
@@ -598,6 +999,7 @@ public sealed class CastEngine : ICastEngine
             {
                 dlnaSessions = [.. _dlnaSessions.Values];
                 miPlaySessions = [.. _miPlaySessions.Values];
+                previousGroupSelection = _activeMiPlayGroupSelection;
             }
 
             var captureSelection = nextSelection;
@@ -631,12 +1033,17 @@ public sealed class CastEngine : ICastEngine
                 if (_activeMiPlayGroupSelection is not null)
                 {
                     _activeMiPlayGroupSelection = nextSelection;
+                    groupSelectionUpdated = true;
                 }
             }
             RaiseStateChanged();
         }
         catch
         {
+            if (groupSelectionUpdated)
+            {
+                lock (_sessionGate) _activeMiPlayGroupSelection = previousGroupSelection;
+            }
             var rollbackCapture = previousSelection;
             if (speakerOnly && routeChanged && routeController is not null)
             {
@@ -777,37 +1184,122 @@ public sealed class CastEngine : ICastEngine
     {
         cancellationToken.ThrowIfCancellationRequested();
         var clampedMs = Math.Clamp(timeOffset.TotalMilliseconds, 0, 2_000);
-        var clamped = TimeSpan.FromMilliseconds(clampedMs);
-        MiPlaySessionHandle[] activeSessions;
         lock (_sessionGate)
         {
             _miPlayTimeOffsetMilliseconds = clampedMs;
-            activeSessions = _miPlaySessions.Values
-                .Where(s => s.Transmitter.IsActive)
-                .ToArray();
         }
-        if (activeSessions.Length > 0)
+
+        await _timeOffsetGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
         {
-            await Task.WhenAll(activeSessions.Select(async session =>
+            double effectiveMs;
+            MiPlaySessionHandle[] allSessions;
+            MiPlaySessionHandle[] activeSessions;
+            MiPlayRustSharedGroupSession? activeRustGroup;
+            lock (_sessionGate)
             {
+                effectiveMs = Math.Clamp(_miPlayTimeOffsetMilliseconds, 0, 2_000);
+                activeRustGroup = _activeRustSharedGroupSession is { IsDisposed: false } g ? g : null;
+                allSessions = [.. _miPlaySessions.Values];
+                activeSessions = allSessions
+                    .Where(s => s.Transmitter.IsActive)
+                    .ToArray();
+            }
+
+            var clamped = TimeSpan.FromMilliseconds(effectiveMs);
+            var updatedRustGroup = false;
+            if (activeRustGroup is not null &&
+                (allSessions.Length == 0 || allSessions.Any(s => IsSessionRetainingRustGroup(s, activeRustGroup))))
+            {
+                updatedRustGroup = true;
                 try
                 {
-                    await session.Transmitter.SetPlaybackDelayAsync(clamped, cancellationToken)
+                    await activeRustGroup.SetPlaybackDelayAsync(clamped, cancellationToken)
                         .ConfigureAwait(false);
                 }
                 catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
                 {
                     throw;
                 }
+                catch (ObjectDisposedException)
+                {
+                }
                 catch (Exception ex)
                 {
                     Logger.Error(
-                        $"Failed to update MiPlay TIME_OFFSET to {clampedMs:0} ms on {session.Device.FriendlyName}",
+                        $"Failed to update shared Rust MiPlay TIME_OFFSET to {effectiveMs:0} ms",
                         ex);
                 }
-            })).ConfigureAwait(false);
+            }
+
+            var standaloneSessions = updatedRustGroup && activeRustGroup is not null
+                ? activeSessions.Where(s => !IsSessionInRustGroup(s, activeRustGroup)).ToArray()
+                : activeSessions;
+
+            if (standaloneSessions.Length > 0)
+            {
+                await Task.WhenAll(standaloneSessions.Select(async session =>
+                {
+                    try
+                    {
+                        await session.Transmitter.SetPlaybackDelayAsync(clamped, cancellationToken)
+                            .ConfigureAwait(false);
+                    }
+                    catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+                    {
+                        throw;
+                    }
+                    catch (Exception ex)
+                    {
+                        Logger.Error(
+                            $"Failed to update MiPlay TIME_OFFSET to {effectiveMs:0} ms on {session.Device.FriendlyName}",
+                            ex);
+                    }
+                })).ConfigureAwait(false);
+            }
+        }
+        finally
+        {
+            _timeOffsetGate.Release();
         }
         RaiseStateChanged();
+    }
+
+    private async Task SyncRustGroupTimeOffsetAsync(
+        MiPlayRustSharedGroupSession? rustGroupSession,
+        CancellationToken cancellationToken)
+    {
+        if (rustGroupSession is null || rustGroupSession.IsDisposed) return;
+        await _timeOffsetGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            double effectiveMs;
+            lock (_sessionGate)
+            {
+                if (!ReferenceEquals(_activeRustSharedGroupSession, rustGroupSession) || rustGroupSession.IsDisposed)
+                {
+                    return;
+                }
+                effectiveMs = Math.Clamp(_miPlayTimeOffsetMilliseconds, 0, 2_000);
+            }
+            var expectedUs = checked((int)Math.Round(effectiveMs) * 1_000);
+            if (rustGroupSession.PlaybackDelayMicroseconds != expectedUs)
+            {
+                try
+                {
+                    await rustGroupSession.SetPlaybackDelayAsync(
+                        TimeSpan.FromMilliseconds(effectiveMs),
+                        cancellationToken).ConfigureAwait(false);
+                }
+                catch (ObjectDisposedException)
+                {
+                }
+            }
+        }
+        finally
+        {
+            _timeOffsetGate.Release();
+        }
     }
 
     public async Task<bool> ToggleMiPlayPlaybackAsync(CancellationToken cancellationToken = default)
@@ -1085,7 +1577,9 @@ public sealed class CastEngine : ICastEngine
         await _groupGate.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
+            var rejoinGen = Volatile.Read(ref _lifecycleGeneration);
             MiPlaySharedAudioSession? sharedSession;
+            MiPlayRustSharedGroupSession? rustGroupSession;
             bool isRustGroup;
             CaptureSelection? selection;
             string? encoderPath;
@@ -1095,6 +1589,7 @@ public sealed class CastEngine : ICastEngine
             {
                 if (!_pendingMiPlayRejoins.ContainsKey(device.Udn)) return false;
                 sharedSession = _activeMiPlaySharedSession;
+                rustGroupSession = _activeRustSharedGroupSession;
                 isRustGroup = _isRustMiPlayGroupActive;
                 selection = _activeMiPlayGroupSelection;
                 encoderPath = _activeMiPlayGroupEncoderPath;
@@ -1102,7 +1597,7 @@ public sealed class CastEngine : ICastEngine
                 speakerOnly = _isSpeakerOnlyPlayback;
             }
 
-            if ((sharedSession is null && !isRustGroup) || selection is null || encoderPath is null)
+            if ((sharedSession is null && rustGroupSession is null && !isRustGroup) || selection is null || encoderPath is null)
             {
                 lock (_sessionGate) _pendingMiPlayRejoins.Remove(device.Udn);
                 return false;
@@ -1119,7 +1614,9 @@ public sealed class CastEngine : ICastEngine
                 originalSelection: selection,
                 encoderPath: encoderPath,
                 waitUntilReady: true,
-                cancellationToken).ConfigureAwait(false);
+                cancellationToken,
+                rustSharedGroupSession: rustGroupSession,
+                expectedLifecycleGeneration: rejoinGen).ConfigureAwait(false);
 
             if (result.Error is not null)
             {
@@ -1150,8 +1647,10 @@ public sealed class CastEngine : ICastEngine
         await _groupGate.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
+            var recoveryGen = Volatile.Read(ref _lifecycleGeneration);
             MiPlaySessionHandle? failed;
             MiPlaySharedAudioSession? sharedSession;
+            MiPlayRustSharedGroupSession? rustGroupSession;
             bool isRustGroup;
             CaptureSelection? selection;
             string? encoderPath;
@@ -1166,6 +1665,7 @@ public sealed class CastEngine : ICastEngine
                     return;
                 }
                 sharedSession = failed.SharedAudioSession;
+                rustGroupSession = failed.RustSharedGroupSession ?? _activeRustSharedGroupSession;
                 isRustGroup = _isRustMiPlayGroupActive;
                 selection = _activeMiPlayGroupSelection;
                 encoderPath = _activeMiPlayGroupEncoderPath;
@@ -1176,7 +1676,7 @@ public sealed class CastEngine : ICastEngine
             try
             {
                 await StopAndDisposeAsync(failed).ConfigureAwait(false);
-                if ((sharedSession is null && !isRustGroup) || selection is null || encoderPath is null)
+                if ((sharedSession is null && rustGroupSession is null && !isRustGroup) || selection is null || encoderPath is null)
                 {
                     throw new InvalidOperationException(
                         "The stalled MiPlay receiver is not part of a recoverable shared group.");
@@ -1186,7 +1686,11 @@ public sealed class CastEngine : ICastEngine
                 foreach (var delayMs in new[] { 500, 1_000, 2_000, 3_000, 5_000 })
                 {
                     await Task.Delay(delayMs, cancellationToken).ConfigureAwait(false);
-                    if (!isStillAssigned(device, failed.ChannelRoute)) return;
+                    if (Volatile.Read(ref _lifecycleGeneration) != recoveryGen ||
+                        !isStillAssigned(device, failed.ChannelRoute))
+                    {
+                        return;
+                    }
 
                     var result = await StartMiPlayTargetInternalAsync(
                         device,
@@ -1199,7 +1703,9 @@ public sealed class CastEngine : ICastEngine
                         originalSelection: selection,
                         encoderPath: encoderPath,
                         waitUntilReady: true,
-                        cancellationToken).ConfigureAwait(false);
+                        cancellationToken,
+                        rustSharedGroupSession: rustGroupSession,
+                        expectedLifecycleGeneration: recoveryGen).ConfigureAwait(false);
                     if (result.Error is null)
                     {
                         MiPlayMemberRecovered?.Invoke(this, new MiPlayMemberEventArgs(
@@ -1217,10 +1723,11 @@ public sealed class CastEngine : ICastEngine
                 var waitsForRediscovery = false;
                 lock (_sessionGate)
                 {
-                    var hasRemainingGroup = sharedSession is not null
-                        ? ReferenceEquals(_activeMiPlaySharedSession, sharedSession) &&
-                          _miPlaySessions.Values.Any(s => ReferenceEquals(s.SharedAudioSession, sharedSession))
-                        : _isRustMiPlayGroupActive && _miPlaySessions.Count > 0;
+                    var hasRemainingGroup = Volatile.Read(ref _lifecycleGeneration) == recoveryGen &&
+                        (sharedSession is not null
+                            ? ReferenceEquals(_activeMiPlaySharedSession, sharedSession) &&
+                              _miPlaySessions.Values.Any(s => ReferenceEquals(s.SharedAudioSession, sharedSession))
+                            : _isRustMiPlayGroupActive && _miPlaySessions.Count > 0);
                     if (hasRemainingGroup)
                     {
                         _pendingMiPlayRejoins[device.Udn] = new PendingMiPlayRejoin(device, failed.ChannelRoute);
@@ -1246,7 +1753,52 @@ public sealed class CastEngine : ICastEngine
             }
             finally
             {
-                lock (_sessionGate) _recoveringMiPlayMembers.Remove(device.Udn);
+                MiPlaySharedAudioSession? orphanedShared = null;
+                MiPlayRustSharedGroupSession? orphanedRustGroup = null;
+                lock (_sessionGate)
+                {
+                    _recoveringMiPlayMembers.Remove(device.Udn);
+                    if (Volatile.Read(ref _lifecycleGeneration) == recoveryGen &&
+                        _recoveringMiPlayMembers.Count == 0)
+                    {
+                        if (sharedSession is not null &&
+                            ReferenceEquals(_activeMiPlaySharedSession, sharedSession) &&
+                            !_miPlaySessions.Values.Any(s => ReferenceEquals(s.SharedAudioSession, sharedSession)))
+                        {
+                            orphanedShared = _activeMiPlaySharedSession;
+                            _activeMiPlaySharedSession = null;
+                            _activeMiPlayGroupSelection = null;
+                            _activeMiPlayGroupEncoderPath = null;
+                            _pendingMiPlayRejoins.Clear();
+                        }
+                        if (rustGroupSession is not null &&
+                            ReferenceEquals(_activeRustSharedGroupSession, rustGroupSession) &&
+                            !_miPlaySessions.Values.Any(s => IsSessionRetainingRustGroup(s, rustGroupSession)))
+                        {
+                            orphanedRustGroup = _activeRustSharedGroupSession;
+                            _activeRustSharedGroupSession = null;
+                            if (_miPlaySessions.Count == 0)
+                            {
+                                _isRustMiPlayGroupActive = false;
+                                _activeMiPlayGroupSelection = null;
+                                _activeMiPlayGroupEncoderPath = null;
+                                _pendingMiPlayRejoins.Clear();
+                            }
+                        }
+                    }
+                }
+                if (orphanedShared is not null)
+                {
+                    try { await orphanedShared.DisposeAsync().ConfigureAwait(false); } catch { }
+                }
+                if (orphanedRustGroup is not null)
+                {
+                    try { await orphanedRustGroup.DisposeAsync().ConfigureAwait(false); } catch { }
+                }
+                if (Volatile.Read(ref _disposed) == 0)
+                {
+                    RaiseStateChanged();
+                }
             }
         }
         finally
@@ -1369,9 +1921,11 @@ public sealed class CastEngine : ICastEngine
         string? encoderPath,
         bool waitUntilReady,
         CancellationToken cancellationToken,
-        MiPlayPairSynchronization? pairSynchronization = null)
+        MiPlayPairSynchronization? pairSynchronization = null,
+        MiPlayRustSharedGroupSession? rustSharedGroupSession = null,
+        long? expectedLifecycleGeneration = null)
     {
-        var startGen = Volatile.Read(ref _lifecycleGeneration);
+        var startGen = expectedLifecycleGeneration ?? Volatile.Read(ref _lifecycleGeneration);
         var localOutputLease = preAcquiredLocalOutputLease;
         var targetGate = _targetStartGates.GetOrAdd(device.Udn, static _ => new SemaphoreSlim(1, 1));
         var gateAcquired = false;
@@ -1382,6 +1936,7 @@ public sealed class CastEngine : ICastEngine
 
             if (Volatile.Read(ref _disposed) != 0 || Volatile.Read(ref _lifecycleGeneration) != startGen)
             {
+                pairSynchronization?.Break(new OperationCanceledException("MiPlay group start was aborted."));
                 if (localOutputLease is not null)
                 {
                     await localOutputLease.DisposeAsync().ConfigureAwait(false);
@@ -1417,6 +1972,7 @@ public sealed class CastEngine : ICastEngine
 
             transmitter.DiagnosticsChanged += Handler;
             var sessionOriginalSelection = originalSelection ?? selection;
+            MiPlaySessionHandle? committedHandle = null;
             try
             {
                 if (speakerOnly && localOutputLease is null)
@@ -1433,7 +1989,8 @@ public sealed class CastEngine : ICastEngine
                     sessionOriginalSelection,
                     localOutputLease,
                     channelRoute,
-                    sharedAudioSession)
+                    sharedAudioSession,
+                    rustSharedGroupSession)
                 {
                     StartupInProgress = waitUntilReady,
                 };
@@ -1450,6 +2007,7 @@ public sealed class CastEngine : ICastEngine
                 }
                 if (!committed)
                 {
+                    pairSynchronization?.Break(new OperationCanceledException("MiPlay group start was aborted."));
                     transmitter.DiagnosticsChanged -= Handler;
                     try { await transmitter.DisposeAsync().ConfigureAwait(false); }
                     finally
@@ -1463,6 +2021,7 @@ public sealed class CastEngine : ICastEngine
                     return new CastTargetResult(device.Udn, device.FriendlyName, null);
                 }
                 localOutputLease = null;
+                committedHandle = handle;
                 if (replacedHandle is not null)
                 {
                     try { await StopAndDisposeAsync(replacedHandle).ConfigureAwait(false); } catch { }
@@ -1475,7 +2034,8 @@ public sealed class CastEngine : ICastEngine
                     channelRoute,
                     PairSynchronization: pairSynchronization,
                     sharedAudioSession,
-                    PlaybackDelayMicroseconds: checked((int)timeOffset.TotalMilliseconds * 1_000));
+                    PlaybackDelayMicroseconds: checked((int)Math.Round(Math.Clamp(timeOffset.TotalMilliseconds, 0, 2_000)) * 1_000),
+                    RustSharedGroupSession: rustSharedGroupSession);
                 if (waitUntilReady)
                 {
                     await transmitter.StartAsync(request, cancellationToken).ConfigureAwait(false);
@@ -1508,6 +2068,7 @@ public sealed class CastEngine : ICastEngine
             }
             catch (Exception ex)
             {
+                pairSynchronization?.Break(ex);
                 MiPlaySessionHandle? removedHandle = null;
                 lock (_sessionGate)
                 {
@@ -1521,6 +2082,14 @@ public sealed class CastEngine : ICastEngine
                 if (removedHandle is not null)
                 {
                     await StopAndDisposeAsync(removedHandle).ConfigureAwait(false);
+                }
+                else if (committedHandle is not null)
+                {
+                    await StopAndDisposeAsync(committedHandle).ConfigureAwait(false);
+                    if (ex is ObjectDisposedException or OperationCanceledException)
+                    {
+                        return new CastTargetResult(device.Udn, device.FriendlyName, null);
+                    }
                 }
                 else
                 {
@@ -1544,8 +2113,9 @@ public sealed class CastEngine : ICastEngine
                 return new CastTargetResult(device.Udn, device.FriendlyName, surfaced);
             }
         }
-        catch (OperationCanceledException) when (!gateAcquired)
+        catch (OperationCanceledException ex) when (!gateAcquired)
         {
+            pairSynchronization?.Break(ex);
             if (localOutputLease is not null)
             {
                 await localOutputLease.DisposeAsync().ConfigureAwait(false);
@@ -1567,6 +2137,7 @@ public sealed class CastEngine : ICastEngine
         {
             MiPlaySessionHandle? toDispose = null;
             MiPlaySharedAudioSession? orphanedSharedSession = null;
+            MiPlayRustSharedGroupSession? orphanedRustGroupSession = null;
             lock (_sessionGate)
             {
                 if (_miPlaySessions.TryGetValue(udn, out var current) &&
@@ -1582,7 +2153,15 @@ public sealed class CastEngine : ICastEngine
                         _activeMiPlayGroupSelection = null;
                         _activeMiPlayGroupEncoderPath = null;
                     }
-                    if (_miPlaySessions.Count == 0 && _activeMiPlaySharedSession is null)
+                    if (_activeRustSharedGroupSession is not null &&
+                        !IsRustGroupRetainedLocked(_activeRustSharedGroupSession))
+                    {
+                        orphanedRustGroupSession = _activeRustSharedGroupSession;
+                        _activeRustSharedGroupSession = null;
+                        _activeMiPlayGroupSelection = null;
+                        _activeMiPlayGroupEncoderPath = null;
+                    }
+                    if (_miPlaySessions.Count == 0 && _activeMiPlaySharedSession is null && _activeRustSharedGroupSession is null)
                     {
                         _isRustMiPlayGroupActive = false;
                     }
@@ -1595,6 +2174,10 @@ public sealed class CastEngine : ICastEngine
             if (orphanedSharedSession is not null)
             {
                 await orphanedSharedSession.DisposeAsync().ConfigureAwait(false);
+            }
+            if (orphanedRustGroupSession is not null)
+            {
+                await orphanedRustGroupSession.DisposeAsync().ConfigureAwait(false);
             }
             RaiseStateChanged();
         }
@@ -1638,14 +2221,79 @@ public sealed class CastEngine : ICastEngine
         }
     }
 
+    private void PinRustGroupLocked(MiPlayRustSharedGroupSession group)
+    {
+        _pinnedRustGroups.TryGetValue(group, out var count);
+        _pinnedRustGroups[group] = count + 1;
+    }
+
+    private MiPlayRustSharedGroupSession? UnpinRustGroupAndCollectOrphanLocked(MiPlayRustSharedGroupSession group)
+    {
+        if (_pinnedRustGroups.TryGetValue(group, out var count))
+        {
+            if (count <= 1) _pinnedRustGroups.Remove(group);
+            else _pinnedRustGroups[group] = count - 1;
+        }
+        if (IsRustGroupRetainedLocked(group))
+        {
+            return null;
+        }
+        if (ReferenceEquals(_activeRustSharedGroupSession, group))
+        {
+            _activeRustSharedGroupSession = null;
+            if (_miPlaySessions.Count == 0 && _activeMiPlaySharedSession is null)
+            {
+                _isRustMiPlayGroupActive = false;
+                _activeMiPlayGroupSelection = null;
+                _activeMiPlayGroupEncoderPath = null;
+            }
+        }
+        return group.IsDisposed ? null : group;
+    }
+
+    private bool IsRustGroupRetainedLocked(MiPlayRustSharedGroupSession group) =>
+        (_pinnedRustGroups.TryGetValue(group, out var pins) && pins > 0) ||
+        _miPlaySessions.Values.Any(s => IsSessionRetainingRustGroup(s, group));
+
+    private static bool IsSessionInRustGroup(MiPlaySessionHandle session, MiPlayRustSharedGroupSession group) =>
+        session.Transmitter.ReportsRustGroupMembership
+            ? ReferenceEquals(session.Transmitter.AttachedRustGroupSession, group)
+            : ReferenceEquals(session.RustSharedGroupSession, group);
+
+    /// <summary>
+    /// Resource-retention check: a session still connecting/handshaking holds ownership of
+    /// its requested <see cref="MiPlayRustSharedGroupSession"/> until negotiation completes
+    /// (preventing a concurrent StopTargetAsync on another speaker from prematurely disposing
+    /// the group while RTSP handshake is still in progress).
+    /// </summary>
+    private static bool IsSessionRetainingRustGroup(MiPlaySessionHandle session, MiPlayRustSharedGroupSession group) =>
+        session.Transmitter.Diagnostics.State == MiPlayCastState.Streaming
+            ? IsSessionInRustGroup(session, group)
+            : ReferenceEquals(session.RustSharedGroupSession, group);
+
     private static List<MiPlaySessionHandle> SelectMiPlayPlaybackControls(IEnumerable<MiPlaySessionHandle> sessions)
     {
         var controls = new List<MiPlaySessionHandle>();
         var sharedSessions = new HashSet<MiPlaySharedAudioSession>(ReferenceEqualityComparer.Instance);
+        var rustGroupSessions = new HashSet<MiPlayRustSharedGroupSession>(ReferenceEqualityComparer.Instance);
         foreach (var session in sessions)
         {
             if (session.Transmitter.Diagnostics.State != MiPlayCastState.Streaming) continue;
-            if (session.SharedAudioSession is null || sharedSessions.Add(session.SharedAudioSession))
+            if (session.SharedAudioSession is not null)
+            {
+                if (sharedSessions.Add(session.SharedAudioSession))
+                {
+                    controls.Add(session);
+                }
+            }
+            else if (session.RustSharedGroupSession is { } reqGroup && IsSessionInRustGroup(session, reqGroup))
+            {
+                if (rustGroupSessions.Add(reqGroup))
+                {
+                    controls.Add(session);
+                }
+            }
+            else
             {
                 controls.Add(session);
             }
@@ -1662,6 +2310,7 @@ public sealed class CastEngine : ICastEngine
 
     private static async Task StopAndDisposeAsync(MiPlaySessionHandle session)
     {
+        if (!session.TryBeginDispose()) return;
         session.Transmitter.DiagnosticsChanged -= session.Handler;
         try { await session.Transmitter.StopAsync().ConfigureAwait(false); }
         finally
@@ -1686,6 +2335,7 @@ public sealed class CastEngine : ICastEngine
         if (_ownsDiscovery) await _discovery.DisposeAsync().ConfigureAwait(false);
         if (_ownsController && _controller is IDisposable disposable) disposable.Dispose();
         _groupGate.Dispose();
+        _timeOffsetGate.Dispose();
     }
 
     private sealed record DlnaSessionHandle(
@@ -1701,7 +2351,8 @@ public sealed class CastEngine : ICastEngine
         CaptureSelection originalSelection,
         ILocalOutputLease? localMuteLease,
         AudioChannelRoute channelRoute,
-        MiPlaySharedAudioSession? sharedAudioSession)
+        MiPlaySharedAudioSession? sharedAudioSession,
+        MiPlayRustSharedGroupSession? rustSharedGroupSession = null)
     {
         public RendererDevice Device { get; } = device;
         public MiPlaySystemAudioTransmitter Transmitter { get; } = transmitter;
@@ -1710,8 +2361,11 @@ public sealed class CastEngine : ICastEngine
         public ILocalOutputLease? LocalMuteLease { get; set; } = localMuteLease;
         public AudioChannelRoute ChannelRoute { get; } = channelRoute;
         public MiPlaySharedAudioSession? SharedAudioSession { get; } = sharedAudioSession;
+        public MiPlayRustSharedGroupSession? RustSharedGroupSession { get; } = rustSharedGroupSession;
         public bool StartupInProgress { get; set; }
         public MiPlayCastDiagnostics Diagnostics { get; set; } = transmitter.Diagnostics;
+        private int _disposed;
+        public bool TryBeginDispose() => Interlocked.Exchange(ref _disposed, 1) == 0;
     }
 
     private sealed record PendingMiPlayRejoin(

@@ -63,7 +63,8 @@ public sealed record MiPlaySystemAudioRequest(
     AudioChannelRoute ChannelRoute = AudioChannelRoute.Stereo,
     MiPlayPairSynchronization? PairSynchronization = null,
     MiPlaySharedAudioSession? SharedAudioSession = null,
-    int PlaybackDelayMicroseconds = MiPlayProtocolConstants.OtherNetworkPlaybackDelayMicroseconds)
+    int PlaybackDelayMicroseconds = MiPlayProtocolConstants.OtherNetworkPlaybackDelayMicroseconds,
+    MiPlayRustSharedGroupSession? RustSharedGroupSession = null)
 {
     public void Validate()
     {

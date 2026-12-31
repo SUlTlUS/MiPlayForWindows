@@ -284,8 +284,22 @@ public sealed class CastEngineLifecycleAndTimeOffsetTests
         public IReadOnlyList<AudioSourceItem> GetOutputDevices() => [];
         public IReadOnlyList<AudioSourceItem> GetCandidateProcesses() => [];
         public AudioSourceItem? GetDefaultOutputDevice() => null;
-        public IAudioCaptureSource CreateCapture(CaptureSelection selection) =>
-            throw new NotSupportedException();
+        public IAudioCaptureSource CreateCapture(CaptureSelection selection) => new NoOpAudioCaptureSource(selection);
+    }
+
+    private sealed class NoOpAudioCaptureSource(CaptureSelection selection) : IAudioCaptureSource
+    {
+        public CaptureSelection Selection { get; } = selection;
+        public bool IsRunning { get; private set; }
+        public CaptureHealth Health { get; } = new(DateTimeOffset.UtcNow, null, null, 0);
+        public event EventHandler<Exception>? CaptureFailed { add { } remove { } }
+        public Task StartAsync(PcmFrameBuffer destination, CancellationToken cancellationToken)
+        {
+            IsRunning = true;
+            return Task.CompletedTask;
+        }
+        public Task StopAsync() { IsRunning = false; return Task.CompletedTask; }
+        public ValueTask DisposeAsync() { IsRunning = false; return ValueTask.CompletedTask; }
     }
 
     private sealed class EmptyDiscovery : IRendererDiscovery
