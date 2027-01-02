@@ -1,4 +1,5 @@
 using System.Buffers.Binary;
+using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Net;
 using System.Net.Sockets;
@@ -359,6 +360,657 @@ public sealed class MiPlayRustCoreInteropTests
                 MiPlayProtocolConstants.CloseDeviceCommand,
             },
             controlCommands);
+    }
+
+    [Fact]
+    public async Task RustSessionRunner_ReconnectingControlVolume_DoesNotBlockReceiverStateReaders()
+    {
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        using var ctrlListener = new TcpListener(IPAddress.Parse("127.0.0.2"), 0);
+        ctrlListener.Start();
+        var ctrlPort = ((IPEndPoint)ctrlListener.LocalEndpoint).Port;
+
+        var firstRtpReceived = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var controlClosed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        var receiverTask = Task.Run(async () =>
+        {
+            using var ctrlClient = await ctrlListener.AcceptTcpClientAsync(timeout.Token);
+            ctrlClient.LingerState = new LingerOption(enable: true, seconds: 0);
+            var ctrlStream = ctrlClient.GetStream();
+            var cbuf = new List<byte>();
+            var tmp = new byte[1024];
+            var rtspPort = 0;
+            var handshakeCount = 0;
+
+            while (handshakeCount < 4)
+            {
+                var n = await ctrlStream.ReadAsync(tmp, timeout.Token);
+                Assert.True(n > 0);
+                for (var i = 0; i < n; i++) cbuf.Add(tmp[i]);
+                while (MiPlayCommandFrameCodec.TryDecode(cbuf.ToArray(), out var frame, out var consumed) && frame is not null)
+                {
+                    cbuf.RemoveRange(0, consumed);
+                    handshakeCount++;
+                    if (frame.Command == MiPlayProtocolConstants.OpenDeviceCommand)
+                    {
+                        var text = Encoding.UTF8.GetString(frame.Payload).TrimEnd('\0');
+                        rtspPort = int.Parse(text.Split(':')[2].Split('?')[0]);
+                    }
+                    var ack = MiPlayRustCore.EncodeCommandFrame((ushort)(frame.Command + 1), frame.Sequence);
+                    await ctrlStream.WriteAsync(ack, timeout.Token);
+                }
+            }
+
+            using var rtspClient = new TcpClient();
+            await rtspClient.ConnectAsync(IPAddress.Loopback, rtspPort, timeout.Token);
+            await using var rtspStream = rtspClient.GetStream();
+            rtspStream.ReadTimeout = 5000;
+            var rbuf = new List<byte>();
+            string ReadRtsp()
+            {
+                var b = new byte[2048];
+                while (true)
+                {
+                    var span = System.Runtime.InteropServices.CollectionsMarshal.AsSpan(rbuf);
+                    var end = span.IndexOf("\r\n\r\n"u8);
+                    if (end >= 0)
+                    {
+                        var head = Encoding.ASCII.GetString(span[..end]);
+                        var len = 0;
+                        foreach (var l in head.Split("\r\n"))
+                        {
+                            if (l.StartsWith("Content-Length:", StringComparison.OrdinalIgnoreCase))
+                                len = int.Parse(l[(l.IndexOf(':') + 1)..].Trim());
+                        }
+                        if (rbuf.Count >= end + 4 + len)
+                        {
+                            var s = Encoding.ASCII.GetString(span[..(end + 4 + len)]);
+                            rbuf.RemoveRange(0, end + 4 + len);
+                            return s;
+                        }
+                    }
+                    var r = rtspStream.Read(b, 0, b.Length);
+                    Assert.True(r > 0);
+                    for (var i = 0; i < r; i++) rbuf.Add(b[i]);
+                }
+            }
+
+            _ = ReadRtsp();
+            await rtspStream.WriteAsync("RTSP/1.0 200 OK\r\nCSeq: 1\r\n\r\n"u8.ToArray(), timeout.Token);
+            await rtspStream.WriteAsync("OPTIONS * RTSP/1.0\r\nCSeq: 1\r\nRequire: org.wfa.wfd1.0\r\nlib_version: 2.0\r\n\r\n"u8.ToArray(), timeout.Token);
+            _ = ReadRtsp();
+            _ = ReadRtsp();
+            const string m3Body = "wfd_audio_codecs_v2: 3 3 0\r\nwfd_video_formats: none\r\nwfd_client_rtp_ports: RTP/AVP/TCP;interleaved mode=play\r\n";
+            await rtspStream.WriteAsync(Encoding.ASCII.GetBytes($"RTSP/1.0 200 OK\r\nCSeq: 2\r\nContent-Type: text/parameters\r\nContent-Length: {m3Body.Length}\r\n\r\n{m3Body}"), timeout.Token);
+            _ = ReadRtsp();
+            await rtspStream.WriteAsync("RTSP/1.0 200 OK\r\nCSeq: 3\r\n\r\n"u8.ToArray(), timeout.Token);
+            _ = ReadRtsp();
+            await rtspStream.WriteAsync("RTSP/1.0 200 OK\r\nCSeq: 4\r\n\r\n"u8.ToArray(), timeout.Token);
+            await rtspStream.WriteAsync("SETUP rtsp://127.0.0.1/wfd1.0/streamid=0 RTSP/1.0\r\nCSeq: 2\r\nTransport: RTP/AVP/TCP;interleaved=0-1\r\n\r\n"u8.ToArray(), timeout.Token);
+            var setupOk = ReadRtsp();
+            var session = setupOk.Split("\r\n").First(l => l.StartsWith("Session:", StringComparison.OrdinalIgnoreCase)).Split(':')[1].Split(';')[0].Trim();
+            await rtspStream.WriteAsync(Encoding.ASCII.GetBytes($"PLAY rtsp://127.0.0.1/wfd1.0/streamid=0 RTSP/1.0\r\nCSeq: 3\r\nSession: {session}\r\n\r\n"), timeout.Token);
+            _ = ReadRtsp();
+            _ = ReadRtsp();
+            await rtspStream.WriteAsync("RTSP/1.0 200 OK\r\nCSeq: 5\r\n\r\n"u8.ToArray(), timeout.Token);
+
+            while (rbuf.Count < 4)
+            {
+                var r = await rtspStream.ReadAsync(tmp, timeout.Token);
+                Assert.True(r > 0, "RTSP stream hit EOF before first interleaved RTP header.");
+                for (var i = 0; i < r; i++) rbuf.Add(tmp[i]);
+            }
+            Assert.Equal((byte)0x24, rbuf[0]);
+            var rtpLen = (rbuf[2] << 8) | rbuf[3];
+            Assert.True(rtpLen > 0, "Expected non-empty interleaved RTP payload.");
+            while (rbuf.Count < 4 + rtpLen)
+            {
+                var r = await rtspStream.ReadAsync(tmp, timeout.Token);
+                Assert.True(r > 0, "RTSP stream hit EOF before completing first interleaved RTP frame.");
+                for (var i = 0; i < r; i++) rbuf.Add(tmp[i]);
+            }
+            firstRtpReceived.TrySetResult();
+
+            // Simulate the receiver dropping the TCP control socket with an immediate RST
+            // (e.g. speaker rejecting a control frame or Wi-Fi drop), forcing Rust
+            // send_command -> reconnect_stream() to block for ~1-2 s inside native SetVolume.
+            ctrlStream.Dispose();
+            ctrlClient.Close();
+            ctrlListener.Stop();
+            controlClosed.TrySetResult();
+
+            // Keep RTSP open briefly so the streaming session stays alive during the probe.
+            try { await Task.Delay(TimeSpan.FromSeconds(5), timeout.Token); } catch (OperationCanceledException) { }
+        }, timeout.Token);
+
+        var runner = new MiPlayRustSessionRunner(
+            new SyntheticToneCatalog(),
+            controlPort: ctrlPort,
+            advertiseV2: true,
+            preference: MiPlayAudioCodecPreference.AutoPreferLowLatency,
+            bindAddressOverride: IPAddress.Loopback,
+            enableSmtcSync: false);
+        await using var transmitter = new MiPlaySystemAudioTransmitter(runner);
+
+        var uri = new Uri($"http://127.0.0.2:{ctrlPort}/control");
+        var ep = new UpnpServiceEndpoint("urn:schemas-upnp-org:service:AVTransport:1", uri, uri, uri);
+        var device = new RendererDevice("uuid:rust-v2-stall", "Virtual Sound Pro", "Tests", "SoundPro", IPAddress.Parse("127.0.0.2"), uri, ep, ep, ep, "http-get:*:*:*");
+        var req = new MiPlaySystemAudioRequest(
+            device,
+            new CaptureSelection.SystemMix("synthetic", "Synthetic"),
+            MiPlayMediaFoundationAacEncoder.InProcessEncoderSentinel,
+            PlaybackDelayMicroseconds: 0);
+
+        await transmitter.StartAsync(req, timeout.Token);
+        await firstRtpReceived.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        await controlClosed.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        // Give the Rust control reader loop a moment to observe the RST on port 5000.
+        await Task.Delay(80, timeout.Token);
+
+        long stalledApplyMs = 0;
+        long observedUiReadMs = -1;
+        var verifiedInsideStallWindow = false;
+
+        // Pre-warm a dedicated UI reader thread so ThreadPool queue latency is excluded from UI read timing.
+        using var uiThreadReady = new ManualResetEventSlim(false);
+        using var startUiRead = new ManualResetEventSlim(false);
+        using var uiReadDone = new ManualResetEventSlim(false);
+        var uiStop = 0;
+        long lastUiReadMs = -1;
+        Exception? uiReadException = null;
+        var uiReaderThread = new Thread(() =>
+        {
+            uiThreadReady.Set();
+            while (true)
+            {
+                startUiRead.Wait();
+                startUiRead.Reset();
+                if (Volatile.Read(ref uiStop) != 0)
+                {
+                    break;
+                }
+                try
+                {
+                    var sw = Stopwatch.StartNew();
+                    _ = transmitter.ReceiverPaused;
+                    _ = transmitter.ReceiverVolume;
+                    sw.Stop();
+                    Volatile.Write(ref lastUiReadMs, sw.ElapsedMilliseconds);
+                }
+                catch (Exception ex)
+                {
+                    uiReadException = ex;
+                }
+                finally
+                {
+                    uiReadDone.Set();
+                }
+            }
+        })
+        { IsBackground = true };
+        uiReaderThread.Start();
+        Assert.True(uiThreadReady.Wait(TimeSpan.FromSeconds(2)));
+
+        try
+        {
+            // A first tiny write may succeed into the local TCP send buffer before the OS
+            // delivers ECONNRESET; issuing up to 2 writes guarantees entering reconnect_stream().
+            for (var attempt = 0; attempt < 2; attempt++)
+            {
+                var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                var exited = new TaskCompletionSource<long>(TaskCreationOptions.RunContinuationsAsynchronously);
+                Stopwatch? nativeSw = null;
+
+                runner.OnNativeVolumeApplyEntered = _ =>
+                {
+                    nativeSw = Stopwatch.StartNew();
+                    entered.TrySetResult();
+                };
+                runner.OnNativeVolumeApplyExited = _ =>
+                {
+                    var elapsed = nativeSw?.ElapsedMilliseconds ?? 0;
+                    exited.TrySetResult(elapsed);
+                };
+
+                var volumeTask = transmitter.SetReceiverVolumeAsync(55 - attempt, timeout.Token);
+                var first = await Task.WhenAny(entered.Task, volumeTask).WaitAsync(TimeSpan.FromSeconds(5));
+                if (first == volumeTask && !entered.Task.IsCompleted)
+                {
+                    await volumeTask;
+                }
+                await entered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+                // Confirm this attempt stays blocked inside native reconnect_stream() (a fast
+                // first write into the local TCP buffer exits in <1 ms and falls through to attempt 2).
+                await Task.WhenAny(exited.Task, Task.Delay(50, timeout.Token));
+
+                var stillInNativeBefore = !exited.Task.IsCompleted;
+                var stillInNativeAfter = false;
+                long uiMsThisAttempt = -1;
+                if (stillInNativeBefore)
+                {
+                    uiReadDone.Reset();
+                    startUiRead.Set();
+                    Assert.True(
+                        uiReadDone.Wait(TimeSpan.FromMilliseconds(200)),
+                        "UI state read (ReceiverPaused/ReceiverVolume) was blocked > 200 ms during native SetVolume.");
+                    Assert.Null(uiReadException);
+                    uiMsThisAttempt = Volatile.Read(ref lastUiReadMs);
+                    stillInNativeAfter = !exited.Task.IsCompleted;
+                }
+
+                var failedInThisAttempt = false;
+                try
+                {
+                    await volumeTask.WaitAsync(TimeSpan.FromSeconds(6));
+                }
+                catch (InvalidOperationException)
+                {
+                    failedInThisAttempt = true;
+                }
+
+                var applyMs = await exited.Task.WaitAsync(TimeSpan.FromSeconds(1));
+                if (stillInNativeBefore && stillInNativeAfter && failedInThisAttempt && applyMs >= 400)
+                {
+                    verifiedInsideStallWindow = true;
+                    stalledApplyMs = applyMs;
+                    observedUiReadMs = uiMsThisAttempt;
+                    break;
+                }
+            }
+        }
+        finally
+        {
+            runner.OnNativeVolumeApplyEntered = null;
+            runner.OnNativeVolumeApplyExited = null;
+            Volatile.Write(ref uiStop, 1);
+            startUiRead.Set();
+            uiReaderThread.Join(TimeSpan.FromSeconds(2));
+        }
+
+        timeout.Cancel();
+        await transmitter.StopAsync();
+        try { await receiverTask; } catch (OperationCanceledException) { }
+
+        Assert.True(
+            verifiedInsideStallWindow,
+            $"UI state read did not occur strictly within a single >= 400 ms failing native SetVolume reconnect stall (stalledApplyMs={stalledApplyMs}, observedUiReadMs={observedUiReadMs}).");
+        Assert.True(
+            stalledApplyMs >= 400,
+            $"Expected native control reconnect stall >= 400 ms, observed {stalledApplyMs} ms.");
+        Assert.True(
+            observedUiReadMs >= 0 && observedUiReadMs < 100,
+            $"UI state read (ReceiverPaused/ReceiverVolume) was blocked for {observedUiReadMs} ms while SetReceiverVolumeAsync stalled for {stalledApplyMs} ms.");
+    }
+
+    [Fact]
+    public async Task RustSessionRunner_NativeVolumeApplyCallSite_NeverHoldsEngineGateAgainstUiReaders()
+    {
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        using var ctrlListener = new TcpListener(IPAddress.Parse("127.0.0.2"), 0);
+        ctrlListener.Start();
+        var ctrlPort = ((IPEndPoint)ctrlListener.LocalEndpoint).Port;
+
+        var firstRtpReceived = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        var receiverTask = Task.Run(async () =>
+        {
+            using var ctrlClient = await ctrlListener.AcceptTcpClientAsync(timeout.Token);
+            using var ctrlStream = ctrlClient.GetStream();
+            var cbuf = new List<byte>();
+            var tmp = new byte[1024];
+            var rtspPort = 0;
+            var handshakeCount = 0;
+
+            while (handshakeCount < 4)
+            {
+                var n = await ctrlStream.ReadAsync(tmp, timeout.Token);
+                Assert.True(n > 0);
+                for (var i = 0; i < n; i++) cbuf.Add(tmp[i]);
+                while (MiPlayCommandFrameCodec.TryDecode(cbuf.ToArray(), out var frame, out var consumed) && frame is not null)
+                {
+                    cbuf.RemoveRange(0, consumed);
+                    handshakeCount++;
+                    if (frame.Command == MiPlayProtocolConstants.OpenDeviceCommand)
+                    {
+                        var text = Encoding.UTF8.GetString(frame.Payload).TrimEnd('\0');
+                        rtspPort = int.Parse(text.Split(':')[2].Split('?')[0]);
+                    }
+                    var ack = MiPlayRustCore.EncodeCommandFrame((ushort)(frame.Command + 1), frame.Sequence);
+                    await ctrlStream.WriteAsync(ack, timeout.Token);
+                }
+            }
+
+            using var rtspClient = new TcpClient();
+            await rtspClient.ConnectAsync(IPAddress.Loopback, rtspPort, timeout.Token);
+            await using var rtspStream = rtspClient.GetStream();
+            rtspStream.ReadTimeout = 5000;
+            var rbuf = new List<byte>();
+            string ReadRtsp()
+            {
+                var b = new byte[2048];
+                while (true)
+                {
+                    var span = System.Runtime.InteropServices.CollectionsMarshal.AsSpan(rbuf);
+                    var end = span.IndexOf("\r\n\r\n"u8);
+                    if (end >= 0)
+                    {
+                        var head = Encoding.ASCII.GetString(span[..end]);
+                        var len = 0;
+                        foreach (var l in head.Split("\r\n"))
+                        {
+                            if (l.StartsWith("Content-Length:", StringComparison.OrdinalIgnoreCase))
+                                len = int.Parse(l[(l.IndexOf(':') + 1)..].Trim());
+                        }
+                        if (rbuf.Count >= end + 4 + len)
+                        {
+                            var s = Encoding.ASCII.GetString(span[..(end + 4 + len)]);
+                            rbuf.RemoveRange(0, end + 4 + len);
+                            return s;
+                        }
+                    }
+                    var r = rtspStream.Read(b, 0, b.Length);
+                    Assert.True(r > 0);
+                    for (var i = 0; i < r; i++) rbuf.Add(b[i]);
+                }
+            }
+
+            _ = ReadRtsp();
+            await rtspStream.WriteAsync("RTSP/1.0 200 OK\r\nCSeq: 1\r\n\r\n"u8.ToArray(), timeout.Token);
+            await rtspStream.WriteAsync("OPTIONS * RTSP/1.0\r\nCSeq: 1\r\nRequire: org.wfa.wfd1.0\r\nlib_version: 2.0\r\n\r\n"u8.ToArray(), timeout.Token);
+            _ = ReadRtsp();
+            _ = ReadRtsp();
+            const string m3Body = "wfd_audio_codecs_v2: 3 3 0\r\nwfd_video_formats: none\r\nwfd_client_rtp_ports: RTP/AVP/TCP;interleaved mode=play\r\n";
+            await rtspStream.WriteAsync(Encoding.ASCII.GetBytes($"RTSP/1.0 200 OK\r\nCSeq: 2\r\nContent-Type: text/parameters\r\nContent-Length: {m3Body.Length}\r\n\r\n{m3Body}"), timeout.Token);
+            _ = ReadRtsp();
+            await rtspStream.WriteAsync("RTSP/1.0 200 OK\r\nCSeq: 3\r\n\r\n"u8.ToArray(), timeout.Token);
+            _ = ReadRtsp();
+            await rtspStream.WriteAsync("RTSP/1.0 200 OK\r\nCSeq: 4\r\n\r\n"u8.ToArray(), timeout.Token);
+            await rtspStream.WriteAsync("SETUP rtsp://127.0.0.1/wfd1.0/streamid=0 RTSP/1.0\r\nCSeq: 2\r\nTransport: RTP/AVP/TCP;interleaved=0-1\r\n\r\n"u8.ToArray(), timeout.Token);
+            var setupOk = ReadRtsp();
+            var session = setupOk.Split("\r\n").First(l => l.StartsWith("Session:", StringComparison.OrdinalIgnoreCase)).Split(':')[1].Split(';')[0].Trim();
+            await rtspStream.WriteAsync(Encoding.ASCII.GetBytes($"PLAY rtsp://127.0.0.1/wfd1.0/streamid=0 RTSP/1.0\r\nCSeq: 3\r\nSession: {session}\r\n\r\n"), timeout.Token);
+            _ = ReadRtsp();
+            _ = ReadRtsp();
+            await rtspStream.WriteAsync("RTSP/1.0 200 OK\r\nCSeq: 5\r\n\r\n"u8.ToArray(), timeout.Token);
+
+            while (rbuf.Count < 4)
+            {
+                var r = await rtspStream.ReadAsync(tmp, timeout.Token);
+                Assert.True(r > 0, "RTSP stream hit EOF before first interleaved RTP header.");
+                for (var i = 0; i < r; i++) rbuf.Add(tmp[i]);
+            }
+            Assert.Equal((byte)0x24, rbuf[0]);
+            var rtpLen = (rbuf[2] << 8) | rbuf[3];
+            Assert.True(rtpLen > 0, "Expected non-empty interleaved RTP payload.");
+            while (rbuf.Count < 4 + rtpLen)
+            {
+                var r = await rtspStream.ReadAsync(tmp, timeout.Token);
+                Assert.True(r > 0, "RTSP stream hit EOF before completing first interleaved RTP frame.");
+                for (var i = 0; i < r; i++) rbuf.Add(tmp[i]);
+            }
+            firstRtpReceived.TrySetResult();
+
+            try { await Task.Delay(TimeSpan.FromSeconds(5), timeout.Token); } catch (OperationCanceledException) { }
+        }, timeout.Token);
+
+        var runner = new MiPlayRustSessionRunner(
+            new SyntheticToneCatalog(),
+            controlPort: ctrlPort,
+            advertiseV2: true,
+            preference: MiPlayAudioCodecPreference.AutoPreferLowLatency,
+            bindAddressOverride: IPAddress.Loopback,
+            enableSmtcSync: false);
+        await using var transmitter = new MiPlaySystemAudioTransmitter(runner);
+
+        var uri = new Uri($"http://127.0.0.2:{ctrlPort}/control");
+        var ep = new UpnpServiceEndpoint("urn:schemas-upnp-org:service:AVTransport:1", uri, uri, uri);
+        var device = new RendererDevice("uuid:rust-v2-barrier", "Virtual Sound Pro", "Tests", "SoundPro", IPAddress.Parse("127.0.0.2"), uri, ep, ep, ep, "http-get:*:*:*");
+        var req = new MiPlaySystemAudioRequest(
+            device,
+            new CaptureSelection.SystemMix("synthetic", "Synthetic"),
+            MiPlayMediaFoundationAacEncoder.InProcessEncoderSentinel,
+            PlaybackDelayMicroseconds: 0);
+
+        // Deterministic lock-scope barrier inside the exact ApplyNativeVolume call site:
+        // signals arrival from inside the blocking point and does NOT release until BOTH
+        // transmitter.ReceiverPaused and transmitter.ReceiverVolume have finished reading.
+        // If ApplyNativeVolume ever held _engineGate, uiReadDone would deterministically deadlock/timeout.
+        using var applyBarrierEntered = new ManualResetEventSlim(false);
+        using var releaseApplyBarrier = new ManualResetEventSlim(false);
+        using var uiThreadReady = new ManualResetEventSlim(false);
+        using var startUiRead = new ManualResetEventSlim(false);
+        using var uiReadDone = new ManualResetEventSlim(false);
+        long uiReadMs = -1;
+        Exception? uiReadException = null;
+
+        var uiReaderThread = new Thread(() =>
+        {
+            uiThreadReady.Set();
+            startUiRead.Wait();
+            try
+            {
+                var sw = Stopwatch.StartNew();
+                _ = transmitter.ReceiverPaused;
+                _ = transmitter.ReceiverVolume;
+                sw.Stop();
+                Volatile.Write(ref uiReadMs, sw.ElapsedMilliseconds);
+            }
+            catch (Exception ex)
+            {
+                uiReadException = ex;
+            }
+            finally
+            {
+                uiReadDone.Set();
+            }
+        })
+        { IsBackground = true };
+        uiReaderThread.Start();
+        Assert.True(uiThreadReady.Wait(TimeSpan.FromSeconds(2)));
+
+        runner.NativeVolumeApplyOverride = (invokeNative, vol) =>
+        {
+            applyBarrierEntered.Set();
+            Assert.True(releaseApplyBarrier.Wait(TimeSpan.FromSeconds(5)), "Apply barrier was not released in time.");
+            invokeNative(vol);
+        };
+
+        try
+        {
+            await transmitter.StartAsync(req, timeout.Token);
+            await firstRtpReceived.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+            var setVolTask = transmitter.SetReceiverVolumeAsync(55, timeout.Token);
+            Assert.True(applyBarrierEntered.Wait(TimeSpan.FromSeconds(5)), "ApplyNativeVolume barrier was never reached.");
+            Assert.False(setVolTask.IsCompleted);
+
+            startUiRead.Set();
+            Assert.True(
+                uiReadDone.Wait(TimeSpan.FromMilliseconds(200)),
+                "UI state read (ReceiverPaused/ReceiverVolume) deadlocked/stalled while ApplyNativeVolume was blocked at its barrier.");
+            Assert.Null(uiReadException);
+            Assert.False(setVolTask.IsCompleted, "ApplyNativeVolume exited before barrier release.");
+            Assert.True(Volatile.Read(ref uiReadMs) < 100, $"UI state read took {Volatile.Read(ref uiReadMs)} ms.");
+
+            releaseApplyBarrier.Set();
+            await setVolTask.WaitAsync(TimeSpan.FromSeconds(5));
+            Assert.Equal(55, transmitter.ReceiverVolume);
+        }
+        finally
+        {
+            releaseApplyBarrier.Set();
+            startUiRead.Set();
+            runner.NativeVolumeApplyOverride = null;
+            uiReaderThread.Join(TimeSpan.FromSeconds(2));
+            timeout.Cancel();
+            await transmitter.StopAsync();
+            try { await receiverTask; } catch (OperationCanceledException) { }
+        }
+    }
+
+    [Fact]
+    public async Task TransmitterStopAsync_DuringAwaitingReceiver_NeverConnectsOrReportsError()
+    {
+        // Reserve an unused loopback port (bound then immediately stopped) so any accidental
+        // engine.ConnectControl() call would fail with ECONNREFUSED (-2).
+        int closedPort;
+        using (var probe = new TcpListener(IPAddress.Parse("127.0.0.2"), 0))
+        {
+            probe.Start();
+            closedPort = ((IPEndPoint)probe.LocalEndpoint).Port;
+            probe.Stop();
+        }
+
+        var runner = new MiPlayRustSessionRunner(
+            new SyntheticToneCatalog(),
+            controlPort: closedPort,
+            advertiseV2: true,
+            preference: MiPlayAudioCodecPreference.AutoPreferLowLatency,
+            bindAddressOverride: IPAddress.Loopback,
+            enableSmtcSync: false);
+        await using var transmitter = new MiPlaySystemAudioTransmitter(runner);
+
+        var observedStates = new ConcurrentQueue<MiPlayCastState>();
+        Task? stopTask = null;
+        var stopTriggered = 0;
+        transmitter.DiagnosticsChanged += (_, diag) =>
+        {
+            observedStates.Enqueue(diag.State);
+            if (diag.State == MiPlayCastState.AwaitingReceiver && Interlocked.Exchange(ref stopTriggered, 1) == 0)
+            {
+                stopTask = transmitter.StopAsync();
+            }
+        };
+
+        var uri = new Uri($"http://127.0.0.2:{closedPort}/control");
+        var ep = new UpnpServiceEndpoint("urn:schemas-upnp-org:service:AVTransport:1", uri, uri, uri);
+        var device = new RendererDevice("uuid:rust-stop-awaiting", "Virtual Speaker", "Tests", "Model", IPAddress.Parse("127.0.0.2"), uri, ep, ep, ep, "http-get:*:*:*");
+        var req = new MiPlaySystemAudioRequest(
+            device,
+            new CaptureSelection.SystemMix("synthetic", "Synthetic"),
+            MiPlayMediaFoundationAacEncoder.InProcessEncoderSentinel,
+            PlaybackDelayMicroseconds: 0);
+
+        await transmitter.BeginStartAsync(req).WaitAsync(TimeSpan.FromSeconds(5));
+        var deadline = DateTime.UtcNow.AddSeconds(5);
+        while (Volatile.Read(ref stopTask) is null)
+        {
+            Assert.True(DateTime.UtcNow < deadline, "Never observed AwaitingReceiver diagnostic.");
+            await Task.Delay(5);
+        }
+
+        await stopTask!.WaitAsync(TimeSpan.FromSeconds(5));
+
+        Assert.False(transmitter.IsActive);
+        Assert.Equal(MiPlayCastState.Idle, transmitter.Diagnostics.State);
+        Assert.Null(transmitter.Diagnostics.LastError);
+        Assert.DoesNotContain(MiPlayCastState.Error, observedStates.ToArray());
+    }
+
+    [Fact]
+    public async Task TransmitterQueuePendingVolume_DuringConnectingCallback_PreservesZeroAcrossFirstStartAndRestart()
+    {
+        int closedPort;
+        using (var probe = new TcpListener(IPAddress.Parse("127.0.0.2"), 0))
+        {
+            probe.Start();
+            closedPort = ((IPEndPoint)probe.LocalEndpoint).Port;
+            probe.Stop();
+        }
+
+        var runner = new MiPlayRustSessionRunner(
+            new SyntheticToneCatalog(),
+            controlPort: closedPort,
+            advertiseV2: true,
+            preference: MiPlayAudioCodecPreference.AutoPreferLowLatency,
+            bindAddressOverride: IPAddress.Loopback,
+            enableSmtcSync: false);
+        await using var transmitter = new MiPlaySystemAudioTransmitter(runner);
+
+        var uri = new Uri($"http://127.0.0.2:{closedPort}/control");
+        var ep = new UpnpServiceEndpoint("urn:schemas-upnp-org:service:AVTransport:1", uri, uri, uri);
+        var device = new RendererDevice("uuid:rust-pending-handoff", "Virtual Speaker", "Tests", "Model", IPAddress.Parse("127.0.0.2"), uri, ep, ep, ep, "http-get:*:*:*");
+        var req = new MiPlaySystemAudioRequest(
+            device,
+            new CaptureSelection.SystemMix("synthetic", "Synthetic"),
+            MiPlayMediaFoundationAacEncoder.InProcessEncoderSentinel,
+            PlaybackDelayMicroseconds: 0);
+
+        // Run twice on the SAME transmitter + runner instance to verify both first start and restart.
+        for (var round = 0; round < 2; round++)
+        {
+            int? observedAtBootstrapping = null;
+            var bootstrappingSeen = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            using var cancelledCts = new CancellationTokenSource();
+            cancelledCts.Cancel();
+            EventHandler<MiPlayCastDiagnostics>? handler = null;
+            handler = (_, diag) =>
+            {
+                if (diag.State == MiPlayCastState.Connecting)
+                {
+                    transmitter.QueuePendingVolumeAsync(0, CancellationToken.None).GetAwaiter().GetResult();
+                    // A pre-cancelled request must throw and must NOT overwrite the valid 0% pending volume.
+                    Assert.ThrowsAny<OperationCanceledException>(
+                        () => transmitter.QueuePendingVolumeAsync(80, cancelledCts.Token).GetAwaiter().GetResult());
+                }
+                else if (diag.State == MiPlayCastState.Bootstrapping)
+                {
+                    observedAtBootstrapping = runner.PendingVolume;
+                    bootstrappingSeen.TrySetResult();
+                }
+            };
+
+            transmitter.DiagnosticsChanged += handler;
+            try
+            {
+                await transmitter.BeginStartAsync(req).WaitAsync(TimeSpan.FromSeconds(5));
+                await bootstrappingSeen.Task.WaitAsync(TimeSpan.FromSeconds(5));
+                Assert.Equal(0, observedAtBootstrapping);
+                await transmitter.StopAsync().WaitAsync(TimeSpan.FromSeconds(5));
+                Assert.Equal(MiPlayCastState.Idle, transmitter.Diagnostics.State);
+            }
+            finally
+            {
+                transmitter.DiagnosticsChanged -= handler;
+            }
+        }
+
+        // Round 3: Token cancelled right after queueing in Connecting must NOT leave a live pending volume
+        {
+            using var postCancelCts = new CancellationTokenSource();
+            int? observedAtBootstrapping = -1;
+            var bootstrappingSeen = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            EventHandler<MiPlayCastDiagnostics>? handler = null;
+            handler = (_, diag) =>
+            {
+                if (diag.State == MiPlayCastState.Connecting)
+                {
+                    transmitter.QueuePendingVolumeAsync(42, postCancelCts.Token).GetAwaiter().GetResult();
+                    postCancelCts.Cancel();
+                }
+                else if (diag.State == MiPlayCastState.Bootstrapping)
+                {
+                    observedAtBootstrapping = runner.PendingVolume;
+                    bootstrappingSeen.TrySetResult();
+                }
+            };
+
+            transmitter.DiagnosticsChanged += handler;
+            try
+            {
+                await transmitter.BeginStartAsync(req).WaitAsync(TimeSpan.FromSeconds(5));
+                await bootstrappingSeen.Task.WaitAsync(TimeSpan.FromSeconds(5));
+                Assert.Null(observedAtBootstrapping);
+                await transmitter.StopAsync().WaitAsync(TimeSpan.FromSeconds(5));
+                Assert.Equal(MiPlayCastState.Idle, transmitter.Diagnostics.State);
+            }
+            finally
+            {
+                transmitter.DiagnosticsChanged -= handler;
+            }
+        }
     }
 
     [Fact]
