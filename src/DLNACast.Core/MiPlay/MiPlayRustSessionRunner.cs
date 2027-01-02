@@ -36,11 +36,10 @@ public sealed class MiPlayRustSessionRunner :
     private readonly bool _enableSmtcSync;
     private readonly MiPlaySharedPcmCaptureHub? _sharedCaptureHub;
     private readonly Lock _engineGate = new();
+    private readonly MiPlaySessionVolumeCoordinator _volumeCoordinator;
     private MiPlayRustStreamEngine? _activeEngine;
     private Func<CaptureSelection, CancellationToken, Task>? _switchCapture;
     private PcmFrameBuffer? _activePcmBuffer;
-    private bool _isStreaming;
-    private int? _pendingVolume;
     private volatile bool _userPaused;
     private long _streamClockStartTicks;
     private long _streamClockPausedAtTicks;
@@ -61,6 +60,7 @@ public sealed class MiPlayRustSessionRunner :
         _bindAddressOverride = bindAddressOverride;
         _enableSmtcSync = enableSmtcSync;
         _sharedCaptureHub = sharedCaptureHub;
+        _volumeCoordinator = new MiPlaySessionVolumeCoordinator(_engineGate, () => ReceiverVolumeChanged, this);
     }
 
     public bool ReceiverPaused
@@ -81,6 +81,10 @@ public sealed class MiPlayRustSessionRunner :
     }
 
     public event EventHandler<MiPlayReceiverVolumeChangedEventArgs>? ReceiverVolumeChanged;
+
+    internal Action<int>? OnNativeVolumeApplyEntered { get; set; }
+    internal Action<int>? OnNativeVolumeApplyExited { get; set; }
+    internal Action<Action<int>, int>? NativeVolumeApplyOverride { get; set; }
 
     public Task PauseAsync(CancellationToken cancellationToken = default)
     {
@@ -129,64 +133,34 @@ public sealed class MiPlayRustSessionRunner :
     {
         cancellationToken.ThrowIfCancellationRequested();
         _userPaused = false;
-        lock (_engineGate)
-        {
-            _activeEngine?.Stop();
-        }
-        return Task.CompletedTask;
+        return _volumeCoordinator.CloseAsync(cancellationToken);
     }
 
-    public Task SetReceiverVolumeAsync(int volume, CancellationToken cancellationToken = default)
+    public async Task SetReceiverVolumeAsync(int volume, CancellationToken cancellationToken = default)
     {
-        cancellationToken.ThrowIfCancellationRequested();
-        var clamped = Math.Clamp(volume, 0, 100);
-        lock (_engineGate)
-        {
-            if (_activeEngine is null)
-            {
-                throw new InvalidOperationException("No active Rust MiPlay session.");
-            }
-            if (!_isStreaming)
-            {
-                _pendingVolume = clamped;
-                return Task.CompletedTask;
-            }
-            _activeEngine.SetVolume(clamped);
-        }
-        ReceiverVolumeChanged?.Invoke(this, new MiPlayReceiverVolumeChangedEventArgs(clamped));
-        return Task.CompletedTask;
+        _ = await _volumeCoordinator
+            .SetVolumeAsync(volume, requireActiveOwner: true, cancellationToken)
+            .ConfigureAwait(false);
     }
 
-    public Task QueuePendingVolumeAsync(int volume, CancellationToken cancellationToken = default)
+    public async Task QueuePendingVolumeAsync(int volume, CancellationToken cancellationToken = default)
     {
-        cancellationToken.ThrowIfCancellationRequested();
-        var clamped = Math.Clamp(volume, 0, 100);
-        var appliedLive = false;
-        lock (_engineGate)
-        {
-            if (_activeEngine is not null && _isStreaming)
-            {
-                _activeEngine.SetVolume(clamped);
-                appliedLive = true;
-            }
-            else
-            {
-                _pendingVolume = clamped;
-            }
-        }
-        if (appliedLive)
-        {
-            ReceiverVolumeChanged?.Invoke(this, new MiPlayReceiverVolumeChangedEventArgs(clamped));
-        }
-        return Task.CompletedTask;
+        _ = await _volumeCoordinator
+            .SetVolumeAsync(volume, requireActiveOwner: false, cancellationToken)
+            .ConfigureAwait(false);
     }
+
+    internal int? PendingVolume => _volumeCoordinator.PendingVolume;
+
+    internal Task WaitForVolumeNotificationsDrainedAsync(CancellationToken cancellationToken = default) =>
+        _volumeCoordinator.WaitForNotificationsDrainedAsync(cancellationToken);
 
     public Task SetPlaybackDelayAsync(TimeSpan delay, CancellationToken cancellationToken = default)
     {
         cancellationToken.ThrowIfCancellationRequested();
         lock (_engineGate)
         {
-            if (_activeEngine is { } engine && _isStreaming)
+            if (_activeEngine is { } engine && _volumeCoordinator.IsStreaming)
             {
                 var delayUs = (ulong)Math.Max(0, Math.Round(delay.TotalMilliseconds * 1_000.0));
                 engine.SetPlaybackDelayUs(delayUs);
@@ -213,7 +187,7 @@ public sealed class MiPlayRustSessionRunner :
         cancellationToken.ThrowIfCancellationRequested();
         lock (_engineGate)
         {
-            if (!_isStreaming || _activePcmBuffer is null)
+            if (!_volumeCoordinator.IsStreaming || _activePcmBuffer is null)
             {
                 throw new InvalidOperationException("Latency can be tested only while MiPlay is streaming.");
             }
@@ -226,7 +200,7 @@ public sealed class MiPlayRustSessionRunner :
         PcmFrameBuffer buffer;
         lock (_engineGate)
         {
-            if (!_isStreaming || _activePcmBuffer is null)
+            if (!_volumeCoordinator.IsStreaming || _activePcmBuffer is null)
             {
                 throw new InvalidOperationException("Latency can be tested only while MiPlay is streaming.");
             }
@@ -240,35 +214,57 @@ public sealed class MiPlayRustSessionRunner :
         MiPlaySystemAudioRequest request,
         Action receiverReady,
         Action<MiPlayCastDiagnostics> report,
+        CancellationToken cancellationToken) =>
+        RunWithInitialPendingVolumeAsync(
+            request,
+            receiverReady,
+            report,
+            initialPendingVolume: null,
+            initialPendingVolumeToken: default,
+            cancellationToken);
+
+    internal Task RunWithInitialPendingVolumeAsync(
+        MiPlaySystemAudioRequest request,
+        Action receiverReady,
+        Action<MiPlayCastDiagnostics> report,
+        int? initialPendingVolume,
+        CancellationToken initialPendingVolumeToken,
         CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(request);
         ArgumentNullException.ThrowIfNull(receiverReady);
         ArgumentNullException.ThrowIfNull(report);
 
-        // Clear any stale pending volume synchronously before returning the task so volume
-        // changes queued during Connecting/Bootstrapping are never overwritten on Task.Run start.
-        lock (_engineGate)
+        if (cancellationToken.IsCancellationRequested)
         {
-            _pendingVolume = null;
+            return Task.FromCanceled(cancellationToken);
         }
+
+        // Clear any stale pending volume (while seeding any Connecting-phase startup handoff volume),
+        // reject concurrent overlapping runs on this runner instance, and arm cooperative shutdown
+        // synchronously before returning the task so CloseAsync can cancel and await teardown immediately.
+        var (sessionGen, sessionCts, sessionExited) = _volumeCoordinator.PrepareSession(
+            cancellationToken,
+            initialPendingVolume,
+            initialPendingVolumeToken);
 
         // Always execute Media Foundation COM encoding and blocking socket setup on an MTA
         // ThreadPool thread rather than the caller's WinUI STA thread.
         return Task.Run(
-            () => RunCoreAsync(request, receiverReady, report, cancellationToken),
-            cancellationToken);
+            () => RunCoreAsync(request, receiverReady, report, cancellationToken, sessionGen, sessionCts, sessionExited),
+            CancellationToken.None);
     }
 
     private async Task RunCoreAsync(
         MiPlaySystemAudioRequest request,
         Action receiverReady,
         Action<MiPlayCastDiagnostics> report,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        long sessionGen,
+        CancellationTokenSource sessionCts,
+        TaskCompletionSource sessionExited)
     {
-        var bindAddress = _bindAddressOverride ?? ResolveLocalIpv4For(request.Renderer.Address);
-        var delayUs = (ulong)Math.Max(0, request.PlaybackDelayMicroseconds);
-        using var engine = new MiPlayRustStreamEngine(bindAddress, _advertiseV2, _preference, delayUs);
+        MiPlayRustStreamEngine? engine = null;
         PcmFrameBuffer? pcmBuffer = null;
         SwitchableAudioCaptureSource? standaloneCapture = null;
         IMiPlayPcmCaptureLease? sharedLease = null;
@@ -277,60 +273,102 @@ public sealed class MiPlayRustSessionRunner :
         var probeFlags = new ConcurrentQueue<bool>();
         bool IsProbeUnit() => probeFlags.TryDequeue(out var probe) && probe;
 
-        _userPaused = false;
-        Interlocked.Exchange(ref _streamClockStartTicks, 0);
-        lock (_engineGate)
-        {
-            _activeEngine = engine;
-            _switchCapture = null;
-            _activePcmBuffer = null;
-            _isStreaming = false;
-            _streamClockPausedAtTicks = 0;
-        }
-
         IMiPlayAacEncoder? aacEncoder = null;
         Task? aacReaderTask = null;
         var smtcGate = new Lock();
         WindowsSmtcMetadataWatcher? smtcWatcher = null;
         var smtcStopped = false;
+        var smtcInFlight = 0;
+        var smtcDrained = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         Task? smtcStartTask = null;
         var aacSendGate = new Lock();
         var sendTiming = new MiPlaySendTimingTracker();
         ulong aacFrameIndex = 0;
         var reachedStreaming = false;
-        using var sessionCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
 
-        void PushAacOrdered(byte[] au)
+        void ThrowIfStopping()
         {
-            lock (aacSendGate)
+            if (sessionCts.Token.IsCancellationRequested || _volumeCoordinator.IsClosingOrStale(sessionGen))
             {
-                AlignIndexToWallClock(
-                    ref aacFrameIndex,
-                    1_024UL,
-                    MiPlayProtocolConstants.SampleRate,
-                    Interlocked.Read(ref _streamClockStartTicks));
-                var ptsUs = ComputeAacPtsUs(aacFrameIndex, MiPlayProtocolConstants.SampleRate);
-                aacFrameIndex++;
-                var pushStartTicks = Stopwatch.GetTimestamp();
-                if (output is null) engine.PushAdts(au, ptsUs);
-                else output.Send(au, ptsUs, 1024, IsProbeUnit());
-                if (Interlocked.Read(ref _streamClockStartTicks) != 0)
-                {
-                    sendTiming.RecordPush(pushStartTicks, Stopwatch.GetTimestamp());
-                }
+                throw new OperationCanceledException(sessionCts.Token);
             }
         }
 
         try
         {
+            ThrowIfStopping();
+
+            var bindAddress = _bindAddressOverride ?? ResolveLocalIpv4For(request.Renderer.Address);
+            var delayUs = (ulong)Math.Max(0, request.PlaybackDelayMicroseconds);
+            engine = new MiPlayRustStreamEngine(bindAddress, _advertiseV2, _preference, delayUs);
+
+            var activeEngine = engine;
+            void ApplyNativeVolume(int vol)
+            {
+                var entered = OnNativeVolumeApplyEntered;
+                var exited = OnNativeVolumeApplyExited;
+                var applyOverride = NativeVolumeApplyOverride;
+                entered?.Invoke(vol);
+                try
+                {
+                    if (applyOverride is not null)
+                    {
+                        applyOverride(activeEngine.SetVolume, vol);
+                    }
+                    else
+                    {
+                        activeEngine.SetVolume(vol);
+                    }
+                }
+                finally
+                {
+                    exited?.Invoke(vol);
+                }
+            }
+
+            _userPaused = false;
+            Interlocked.Exchange(ref _streamClockStartTicks, 0);
+            lock (_engineGate)
+            {
+                if (!_volumeCoordinator.TryAttachOwner(sessionGen, engine, ApplyNativeVolume))
+                {
+                    throw new OperationCanceledException(sessionCts.Token);
+                }
+                _switchCapture = null;
+                _activePcmBuffer = null;
+                _streamClockPausedAtTicks = 0;
+            }
+
+            void PushAacOrdered(byte[] au)
+            {
+                lock (aacSendGate)
+                {
+                    AlignIndexToWallClock(
+                        ref aacFrameIndex,
+                        1_024UL,
+                        MiPlayProtocolConstants.SampleRate,
+                        Interlocked.Read(ref _streamClockStartTicks));
+                    var ptsUs = ComputeAacPtsUs(aacFrameIndex, MiPlayProtocolConstants.SampleRate);
+                    aacFrameIndex++;
+                    var pushStartTicks = Stopwatch.GetTimestamp();
+                    if (output is null) activeEngine.PushAdts(au, ptsUs);
+                    else output.Send(au, ptsUs, 1024, IsProbeUnit());
+                    if (Interlocked.Read(ref _streamClockStartTicks) != 0)
+                    {
+                        sendTiming.RecordPush(pushStartTicks, Stopwatch.GetTimestamp());
+                    }
+                }
+            }
             report(new MiPlayCastDiagnostics(
                 MiPlayCastState.Bootstrapping,
                 SystemLanguage.Select("正在启动 Rust MiPlay 内核…", "Starting Rust MiPlay core…")));
+            ThrowIfStopping();
 
             var inProcessFdkAvailable = MiPlayFdkAacEldEncoder.IsAvailable;
             var externalFdkAvailable = !inProcessFdkAvailable && MiPlayFfmpegAacEncoder.ProbeFdkAacSupport(request.FfmpegPath);
             engine.SetAacEldSupported(inProcessFdkAvailable || externalFdkAvailable);
             engine.Start();
+            ThrowIfStopping();
 
             if (!IPAddress.IsLoopback(request.Renderer.Address) && !IPAddress.IsLoopback(bindAddress))
             {
@@ -342,6 +380,7 @@ public sealed class MiPlayRustSessionRunner :
                         SystemLanguage.Select(
                             "检测到防火墙未放行专用/公用网络入站连接，正在请求放行…",
                             "Requesting Windows Firewall inbound access for reverse RTSP…")));
+                    ThrowIfStopping();
                     await WindowsFirewallHelper.EnsureCurrentProcessInboundAllowedAsync(sessionCts.Token)
                         .ConfigureAwait(false);
                 }
@@ -349,24 +388,36 @@ public sealed class MiPlayRustSessionRunner :
 
             if (request.PairSynchronization is not null)
             {
+                ThrowIfStopping();
                 await request.PairSynchronization.SynchronizeOpenAsync(sessionCts.Token)
                     .ConfigureAwait(false);
             }
 
+            ThrowIfStopping();
             report(new MiPlayCastDiagnostics(
                 MiPlayCastState.AwaitingReceiver,
                 SystemLanguage.Select("等待音箱反向连接 RTSP…", "Waiting for receiver reverse RTSP connection…")));
+            ThrowIfStopping();
 
             engine.ConnectControl(request.Renderer.Address, _controlPort);
+
+            // Publish _activeEngine for concurrent &self readers only after exclusive &mut
+            // initialization (Start + ConnectControl) has completed.
+            lock (_engineGate)
+            {
+                ThrowIfStopping();
+                _activeEngine = engine;
+            }
 
             var deadline = DateTime.UtcNow.AddSeconds(10);
             while (DateTime.UtcNow < deadline)
             {
-                sessionCts.Token.ThrowIfCancellationRequested();
+                ThrowIfStopping();
                 var st = engine.GetStats();
                 if (st.State == (uint)MiPlayRustEngineState.Streaming) break;
                 if (st.State is (uint)MiPlayRustEngineState.Error or (uint)MiPlayRustEngineState.Stopped)
                 {
+                    ThrowIfStopping();
                     var detail = engine.GetLastError();
                     throw new InvalidOperationException(string.IsNullOrEmpty(detail)
                         ? "Rust MiPlay engine failed during RTSP handshake."
@@ -374,6 +425,8 @@ public sealed class MiPlayRustSessionRunner :
                 }
                 await Task.Delay(10, sessionCts.Token).ConfigureAwait(false);
             }
+
+            ThrowIfStopping();
 
             var negotiated = engine.GetStats();
             if (negotiated.State != (uint)MiPlayRustEngineState.Streaming)
@@ -445,7 +498,7 @@ public sealed class MiPlayRustSessionRunner :
                         var ptsUs = eldFrameIndex * eldFrameSamples * 1_000_000UL / (ulong)Math.Max(1, sampleRate);
                         eldFrameIndex++;
                         var pushStartTicks = Stopwatch.GetTimestamp();
-                        if (output is null) engine.PushAacEld(au, sampleRate, ptsUs);
+                        if (output is null) activeEngine.PushAacEld(au, sampleRate, ptsUs);
                         else output.Send(au, ptsUs, (uint)eldFrameSamples, IsProbeUnit());
                         if (Interlocked.Read(ref _streamClockStartTicks) != 0)
                         {
@@ -507,6 +560,7 @@ public sealed class MiPlayRustSessionRunner :
                     MediaEncrypted: stAfterHandshake.MediaEncrypted != 0,
                     RecommendedBufferMilliseconds: (int)stAfterHandshake.RecommendedBufferMs));
             }
+            ThrowIfStopping();
 
             // Start live capture only once RTSP is Streaming (and all synchronized
             // group members are ready) so pcmBuffer never overflows or bursts stale audio.
@@ -538,21 +592,41 @@ public sealed class MiPlayRustSessionRunner :
                 {
                     var watcher = await WindowsSmtcMetadataWatcher.TryStartAsync(meta =>
                     {
-                        if (sessionCts.IsCancellationRequested) return;
+                        lock (smtcGate)
+                        {
+                            if (smtcStopped
+                                || sessionCts.IsCancellationRequested
+                                || _volumeCoordinator.IsClosingOrStale(sessionGen))
+                            {
+                                return;
+                            }
+                            smtcInFlight++;
+                        }
                         try
                         {
                             var sourceName = string.IsNullOrWhiteSpace(meta.SourceAppId) ? "MiPlay Cast" : meta.SourceAppId;
-                            engine.SendMediaMetadata(
+                            activeEngine.SendMediaMetadata(
                                 meta.Artist,
                                 meta.Album,
                                 meta.Title,
                                 meta.DurationMilliseconds,
                                 sourceName,
-                                engine.LastVolume ?? 24);
+                                activeEngine.LastVolume ?? 24);
                         }
                         catch
                         {
                             // Never interrupt audio streaming if receiver rejects or drops metadata updates.
+                        }
+                        finally
+                        {
+                            lock (smtcGate)
+                            {
+                                smtcInFlight--;
+                                if (smtcStopped && smtcInFlight == 0)
+                                {
+                                    smtcDrained.TrySetResult();
+                                }
+                            }
                         }
                     }, sessionCts.Token).ConfigureAwait(false);
 
@@ -578,21 +652,10 @@ public sealed class MiPlayRustSessionRunner :
 
             pcmBuffer.TrimToLatest(1);
             Interlocked.Exchange(ref _streamClockStartTicks, Stopwatch.GetTimestamp());
-            int? flushVolume;
-            lock (_engineGate)
-            {
-                _isStreaming = true;
-                flushVolume = _pendingVolume;
-                _pendingVolume = null;
-                if (flushVolume is int vol)
-                {
-                    engine.SetVolume(vol);
-                }
-            }
-            if (flushVolume is int appliedVol)
-            {
-                ReceiverVolumeChanged?.Invoke(this, new MiPlayReceiverVolumeChangedEventArgs(appliedVol));
-            }
+            _ = await _volumeCoordinator
+                .EnterStreamingAndFlushAsync(sessionGen, engine, sessionCts.Token)
+                .ConfigureAwait(false);
+            ThrowIfStopping();
             if (delayUs > 0)
             {
                 try
@@ -617,7 +680,14 @@ public sealed class MiPlayRustSessionRunner :
                     output = _sharedCaptureHub.AttachOutput(engine, request.ChannelRoute, firstPts);
                 }
             }
-            reachedStreaming = true;
+            lock (_engineGate)
+            {
+                if (sessionCts.Token.IsCancellationRequested || _volumeCoordinator.IsClosingOrStale(sessionGen))
+                {
+                    throw new OperationCanceledException(sessionCts.Token);
+                }
+                reachedStreaming = true;
+            }
             receiverReady();
 
             var maxQueuedFrames = (isAacEld || isLpcm) ? 2 : 1;
@@ -704,7 +774,7 @@ public sealed class MiPlayRustSessionRunner :
                 }
             }
         }
-        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        catch (OperationCanceledException) when (reachedStreaming && (cancellationToken.IsCancellationRequested || sessionCts.IsCancellationRequested))
         {
         }
         catch (Exception ex)
@@ -717,53 +787,88 @@ public sealed class MiPlayRustSessionRunner :
         }
         finally
         {
-            lock (_engineGate) _isStreaming = false;
-            sessionCts.Cancel();
-            WindowsSmtcMetadataWatcher? watcherToDispose;
-            lock (smtcGate)
+            try
             {
-                smtcStopped = true;
-                watcherToDispose = smtcWatcher;
-                smtcWatcher = null;
+                _volumeCoordinator.MarkStopping(sessionGen);
+                try { sessionCts.Cancel(); } catch { }
+                WindowsSmtcMetadataWatcher? watcherToDispose;
+                Task? waitSmtcDrain = null;
+                lock (smtcGate)
+                {
+                    smtcStopped = true;
+                    watcherToDispose = smtcWatcher;
+                    smtcWatcher = null;
+                    if (smtcInFlight > 0)
+                    {
+                        waitSmtcDrain = smtcDrained.Task;
+                    }
+                }
+                if (watcherToDispose is not null)
+                {
+                    try { await watcherToDispose.DisposeAsync().ConfigureAwait(false); } catch { }
+                }
+                if (smtcStartTask is not null)
+                {
+                    try { await smtcStartTask.ConfigureAwait(false); } catch { }
+                }
+                if (waitSmtcDrain is not null)
+                {
+                    try { await waitSmtcDrain.ConfigureAwait(false); } catch { }
+                }
+                if (aacEncoder is not null)
+                {
+                    try { await aacEncoder.CompleteInputAsync().ConfigureAwait(false); } catch { }
+                    try { await aacEncoder.DisposeAsync().ConfigureAwait(false); } catch { }
+                }
+                if (aacReaderTask is not null)
+                {
+                    try { await aacReaderTask.ConfigureAwait(false); } catch { }
+                }
+                if (output is not null)
+                {
+                    try { output.Dispose(); } catch { }
+                }
+                if (sharedLease is not null)
+                {
+                    try { await sharedLease.DisposeAsync().ConfigureAwait(false); } catch { }
+                }
+                if (standaloneCapture is not null)
+                {
+                    try { await standaloneCapture.StopAsync().ConfigureAwait(false); } catch { }
+                    try { await standaloneCapture.DisposeAsync().ConfigureAwait(false); } catch { }
+                }
+                lock (_engineGate)
+                {
+                    if (engine is not null && ReferenceEquals(_activeEngine, engine)) _activeEngine = null;
+                    if (!_volumeCoordinator.IsClosingOrStale(sessionGen) || ReferenceEquals(_activePcmBuffer, pcmBuffer))
+                    {
+                        if (pcmBuffer is not null && ReferenceEquals(_activePcmBuffer, pcmBuffer)) _activePcmBuffer = null;
+                    }
+                    if (_activeEngine is null)
+                    {
+                        _switchCapture = null;
+                        _userPaused = false;
+                        _streamClockPausedAtTicks = 0;
+                        Interlocked.Exchange(ref _streamClockStartTicks, 0);
+                    }
+                }
+                // Wait for any in-flight off-lock SetVolume call to finish before calling
+                // engine.Stop() (&mut self in Rust) and disposing the native handle on this
+                // single owner thread.
+                await _volumeCoordinator.DetachAndDrainAsync(sessionGen, engine).ConfigureAwait(false);
+                if (engine is not null)
+                {
+                    try { engine.Stop(); } catch { }
+                    try { engine.Dispose(); } catch { }
+                }
+                if (pcmBuffer is not null)
+                {
+                    try { await pcmBuffer.DisposeAsync().ConfigureAwait(false); } catch { }
+                }
             }
-            if (watcherToDispose is not null)
+            finally
             {
-                try { await watcherToDispose.DisposeAsync().ConfigureAwait(false); } catch { }
-            }
-            if (smtcStartTask is not null)
-            {
-                try { await smtcStartTask.ConfigureAwait(false); } catch { }
-            }
-            if (aacEncoder is not null)
-            {
-                try { await aacEncoder.CompleteInputAsync().ConfigureAwait(false); } catch { }
-                try { await aacEncoder.DisposeAsync().ConfigureAwait(false); } catch { }
-            }
-            if (aacReaderTask is not null)
-            {
-                try { await aacReaderTask.ConfigureAwait(false); } catch { }
-            }
-            output?.Dispose();
-            if (sharedLease is not null)
-            {
-                try { await sharedLease.DisposeAsync().ConfigureAwait(false); } catch { }
-            }
-            if (standaloneCapture is not null)
-            {
-                try { await standaloneCapture.StopAsync().ConfigureAwait(false); } catch { }
-                try { await standaloneCapture.DisposeAsync().ConfigureAwait(false); } catch { }
-            }
-            engine.Stop();
-            if (pcmBuffer is not null)
-            {
-                await pcmBuffer.DisposeAsync().ConfigureAwait(false);
-            }
-            lock (_engineGate)
-            {
-                if (ReferenceEquals(_activeEngine, engine)) _activeEngine = null;
-                _switchCapture = null;
-                _pendingVolume = null;
-                if (pcmBuffer is not null && ReferenceEquals(_activePcmBuffer, pcmBuffer)) _activePcmBuffer = null;
+                _volumeCoordinator.CompleteSession(sessionGen, sessionCts, sessionExited);
             }
         }
     }

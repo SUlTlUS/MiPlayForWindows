@@ -789,6 +789,7 @@
                                                         </StackPanel>
                                                     </StackPanel>
                                                     <TextBlock Grid.Column="1" Text="{Binding VolumeText}" FontWeight="SemiBold"
+                                                               MinWidth="40" TextAlignment="Right"
                                                                VerticalAlignment="Center" />
                                                 </Grid>
                                                 <Slider Margin="0" Minimum="0" Maximum="100"
@@ -811,6 +812,7 @@
                                                        FontWeight="SemiBold" />
                                             <TextBlock Text="{Binding StereoMasterVolumeText}"
                                                        HorizontalAlignment="Right"
+                                                       MinWidth="40" TextAlignment="Right"
                                                        FontWeight="SemiBold" />
                                         </Grid>
                                         <Slider Margin="0" Minimum="0" Maximum="100"
@@ -854,6 +856,7 @@
                                                                 <TextBlock Text="{Binding FriendlyName}" FontWeight="SemiBold" TextWrapping="Wrap" />
                                                             </StackPanel>
                                                             <TextBlock Grid.Column="2" Text="{Binding VolumeText}"
+                                                                       MinWidth="40" TextAlignment="Right"
                                                                        FontWeight="SemiBold" VerticalAlignment="Center" />
                                                         </Grid>
                                                         <Slider Margin="0" Minimum="0" Maximum="100"
@@ -894,6 +897,7 @@
                                                                 <TextBlock Text="{Binding FriendlyName}" FontWeight="SemiBold" TextWrapping="Wrap" />
                                                             </StackPanel>
                                                             <TextBlock Grid.Column="2" Text="{Binding VolumeText}"
+                                                                       MinWidth="40" TextAlignment="Right"
                                                                        FontWeight="SemiBold" VerticalAlignment="Center" />
                                                         </Grid>
                                                         <Slider Margin="0" Minimum="0" Maximum="100"

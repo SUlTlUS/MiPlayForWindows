@@ -120,18 +120,22 @@ public sealed class RendererController : IRendererController, IDisposable
             return Task.CompletedTask;
         }
 
+        cancellationToken.ThrowIfCancellationRequested();
+
         var clamped = Math.Clamp(volume, 0, 100);
         if (device.Udn.StartsWith("local:", StringComparison.OrdinalIgnoreCase))
         {
             var endpointId = device.Udn["local:".Length..];
             lock (WindowsLocalOutputManager.EndpointVolumeSyncGate)
             {
+                cancellationToken.ThrowIfCancellationRequested();
                 if (_isLocalEndpointMutedByCast?.Invoke(endpointId) == true)
                 {
                     return Task.CompletedTask;
                 }
                 using var enumerator = new MMDeviceEnumerator();
                 using var endpoint = enumerator.GetDevice(endpointId);
+                cancellationToken.ThrowIfCancellationRequested();
                 endpoint.AudioEndpointVolume.MasterVolumeLevelScalar = clamped / 100f;
                 if (clamped > 0 && endpoint.AudioEndpointVolume.Mute)
                 {

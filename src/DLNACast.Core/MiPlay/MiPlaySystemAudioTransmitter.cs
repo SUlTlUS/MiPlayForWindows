@@ -13,6 +13,11 @@ public sealed class MiPlaySystemAudioTransmitter : IAsyncDisposable
     private Task? sessionTask;
     private TaskCompletionSource? ready;
     private long sessionId;
+    private long stoppingSessionId;
+    private long startupHandoffSessionId;
+    private bool hasPendingStartupVolume;
+    private int pendingStartupVolume;
+    private CancellationToken pendingStartupVolumeToken;
     private MiPlayCastDiagnostics diagnostics = new(
         MiPlayCastState.Idle,
         SystemLanguage.Select("空闲", "Idle"));
@@ -79,6 +84,13 @@ public sealed class MiPlaySystemAudioTransmitter : IAsyncDisposable
             var sessionLifetime = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
             lifetime = sessionLifetime;
             ready = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            lock (stateGate)
+            {
+                startupHandoffSessionId = currentSessionId;
+                hasPendingStartupVolume = false;
+                pendingStartupVolume = 0;
+                pendingStartupVolumeToken = default;
+            }
             TryUpdate(currentSessionId, new MiPlayCastDiagnostics(
                 MiPlayCastState.Connecting,
                 SystemLanguage.Select("正在连接 MiPlay 音箱…", "Connecting to the MiPlay speaker…")));
@@ -118,6 +130,7 @@ public sealed class MiPlaySystemAudioTransmitter : IAsyncDisposable
             }
 
             var snapshot = Diagnostics;
+            Interlocked.Exchange(ref stoppingSessionId, currentSessionId);
             TryUpdate(currentSessionId, snapshot with
             {
                 State = MiPlayCastState.Stopping,
@@ -250,6 +263,26 @@ public sealed class MiPlaySystemAudioTransmitter : IAsyncDisposable
             throw new ArgumentOutOfRangeException(nameof(volume));
         }
 
+        cancellationToken.ThrowIfCancellationRequested();
+
+        lock (stateGate)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            var currentSessionId = Volatile.Read(ref sessionId);
+            if (startupHandoffSessionId == currentSessionId && currentSessionId != 0)
+            {
+                if (Volatile.Read(ref stoppingSessionId) == currentSessionId
+                    || diagnostics.State is MiPlayCastState.Stopping or MiPlayCastState.Idle or MiPlayCastState.Error)
+                {
+                    return Task.CompletedTask;
+                }
+                hasPendingStartupVolume = true;
+                pendingStartupVolume = volume;
+                pendingStartupVolumeToken = cancellationToken;
+                return Task.CompletedTask;
+            }
+        }
+
         if (runner is IMiPlayPendingVolumeController pendingController)
         {
             return pendingController.QueuePendingVolumeAsync(volume, cancellationToken);
@@ -374,29 +407,141 @@ public sealed class MiPlaySystemAudioTransmitter : IAsyncDisposable
         var cancellationToken = sessionLifetime.Token;
         try
         {
-            await runner.RunAsync(
-                request,
-                () =>
+            if (cancellationToken.IsCancellationRequested || Volatile.Read(ref stoppingSessionId) == currentSessionId)
+            {
+                throw new OperationCanceledException(cancellationToken);
+            }
+
+            Action onReady = () =>
+            {
+                var snapshot = Diagnostics;
+                TryUpdate(currentSessionId, snapshot with
                 {
-                    var snapshot = Diagnostics;
-                    TryUpdate(currentSessionId, snapshot with
+                    State = MiPlayCastState.Streaming,
+                    Message = SystemLanguage.Select(
+                        "MiPlay 音频正在投送",
+                        "MiPlay audio is casting"),
+                });
+                ready?.TrySetResult();
+            };
+            Action<MiPlayCastDiagnostics> onReport = value => TryUpdate(currentSessionId, value);
+
+            Task runTask;
+            if (runner is MiPlayRustSessionRunner rustRunner)
+            {
+                int? initialVol = null;
+                CancellationToken initialToken = default;
+                lock (stateGate)
+                {
+                    if (startupHandoffSessionId == currentSessionId && hasPendingStartupVolume)
                     {
-                        State = MiPlayCastState.Streaming,
-                        Message = SystemLanguage.Select(
-                            "MiPlay 音频正在投送",
-                            "MiPlay audio is casting"),
-                    });
-                    ready?.TrySetResult();
-                },
-                value => TryUpdate(currentSessionId, value),
-                cancellationToken).ConfigureAwait(false);
+                        hasPendingStartupVolume = false;
+                        if (!pendingStartupVolumeToken.IsCancellationRequested)
+                        {
+                            initialVol = pendingStartupVolume;
+                            initialToken = pendingStartupVolumeToken;
+                        }
+                        pendingStartupVolumeToken = default;
+                    }
+                }
+                runTask = rustRunner.RunWithInitialPendingVolumeAsync(
+                    request,
+                    onReady,
+                    onReport,
+                    initialVol,
+                    initialToken,
+                    cancellationToken);
+            }
+            else
+            {
+                runTask = runner.RunAsync(request, onReady, onReport, cancellationToken);
+            }
+
+            // Drain any Connecting-phase pending volume updates buffered during startup handoff
+            // in strict order before releasing subsequent calls directly to the runner.
+            // Once runTask is acquired, we MUST always keep ownership and await runTask to completion.
+            try
+            {
+                while (true)
+                {
+                    int? handoffVol = null;
+                    CancellationToken handoffToken = default;
+                    lock (stateGate)
+                    {
+                        if (startupHandoffSessionId != currentSessionId
+                            || Volatile.Read(ref sessionId) != currentSessionId
+                            || Volatile.Read(ref stoppingSessionId) == currentSessionId)
+                        {
+                            if (startupHandoffSessionId == currentSessionId)
+                            {
+                                startupHandoffSessionId = 0;
+                                hasPendingStartupVolume = false;
+                                pendingStartupVolumeToken = default;
+                            }
+                            break;
+                        }
+                        if (!hasPendingStartupVolume)
+                        {
+                            startupHandoffSessionId = 0;
+                            break;
+                        }
+                        hasPendingStartupVolume = false;
+                        if (!pendingStartupVolumeToken.IsCancellationRequested)
+                        {
+                            handoffVol = pendingStartupVolume;
+                            handoffToken = pendingStartupVolumeToken;
+                        }
+                        pendingStartupVolumeToken = default;
+                    }
+
+                    if (handoffVol is int queuedVol
+                        && !handoffToken.IsCancellationRequested
+                        && runner is IMiPlayPendingVolumeController pendingController)
+                    {
+                        try
+                        {
+                            await pendingController.QueuePendingVolumeAsync(queuedVol, handoffToken).ConfigureAwait(false);
+                        }
+                        catch
+                        {
+                            // Isolate startup pending-volume handoff failures (cancellation or transient
+                            // receiver/control write errors) so a volume error never abandons the live runTask.
+                        }
+                    }
+                }
+            }
+            finally
+            {
+                lock (stateGate)
+                {
+                    if (startupHandoffSessionId == currentSessionId)
+                    {
+                        startupHandoffSessionId = 0;
+                        hasPendingStartupVolume = false;
+                        pendingStartupVolumeToken = default;
+                    }
+                }
+            }
+
+            await runTask.ConfigureAwait(false);
             ready?.TrySetResult();
             TryUpdate(currentSessionId, new MiPlayCastDiagnostics(
                 MiPlayCastState.Idle,
                 SystemLanguage.Select("MiPlay 会话已结束", "The MiPlay session has ended")));
         }
-        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        catch (OperationCanceledException) when (
+            cancellationToken.IsCancellationRequested
+            || Volatile.Read(ref stoppingSessionId) == currentSessionId)
         {
+            ready?.TrySetCanceled(cancellationToken);
+            TryUpdate(currentSessionId, new MiPlayCastDiagnostics(
+                MiPlayCastState.Idle,
+                SystemLanguage.Select("MiPlay 已停止", "MiPlay stopped")));
+        }
+        catch (Exception) when (Volatile.Read(ref stoppingSessionId) == currentSessionId)
+        {
+            // StopAsync was explicitly requested for this session before this failure surfaced
+            // (e.g., an in-flight native control connect aborting during pre-stream stop).
             ready?.TrySetCanceled(cancellationToken);
             TryUpdate(currentSessionId, new MiPlayCastDiagnostics(
                 MiPlayCastState.Idle,
@@ -421,6 +566,15 @@ public sealed class MiPlaySystemAudioTransmitter : IAsyncDisposable
         }
         finally
         {
+            lock (stateGate)
+            {
+                if (startupHandoffSessionId == currentSessionId)
+                {
+                    startupHandoffSessionId = 0;
+                    hasPendingStartupVolume = false;
+                    pendingStartupVolumeToken = default;
+                }
+            }
             Interlocked.CompareExchange(ref lifetime, null, sessionLifetime);
             sessionLifetime.Dispose();
         }
@@ -514,8 +668,35 @@ public sealed class MiPlaySystemAudioTransmitter : IAsyncDisposable
 
     private void OnReceiverVolumeChanged(
         object? sender,
-        MiPlayReceiverVolumeChangedEventArgs eventArgs) =>
-        ReceiverVolumeChanged?.Invoke(this, eventArgs);
+        MiPlayReceiverVolumeChangedEventArgs eventArgs)
+    {
+        var currentSessionId = Volatile.Read(ref sessionId);
+        if (currentSessionId != 0
+            && (Volatile.Read(ref stoppingSessionId) == currentSessionId || !IsActive))
+        {
+            return;
+        }
+        var handler = ReceiverVolumeChanged;
+        if (handler is null) return;
+        foreach (var single in handler.GetInvocationList())
+        {
+            if (currentSessionId != 0
+                && (Volatile.Read(ref sessionId) != currentSessionId
+                    || Volatile.Read(ref stoppingSessionId) == currentSessionId
+                    || !IsActive))
+            {
+                break;
+            }
+            try
+            {
+                ((EventHandler<MiPlayReceiverVolumeChangedEventArgs>)single)(this, eventArgs);
+            }
+            catch
+            {
+                // Isolate individual subscriber exceptions when forwarding volume notifications.
+            }
+        }
+    }
 
     public async ValueTask DisposeAsync()
     {
